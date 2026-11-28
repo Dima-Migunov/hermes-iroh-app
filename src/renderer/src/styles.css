@@ -446,8 +446,9 @@ textarea:disabled {
   gap: 2px;
   width: 100%;
   padding: 8px 62px 8px 10px;
-  border: 1px solid transparent;
-  border-radius: 8px;
+  border: 0;
+  border-left: 2px solid transparent;
+  border-radius: 6px;
   background: transparent;
   color: var(--text);
   text-align: left;
@@ -455,12 +456,12 @@ textarea:disabled {
 }
 
 .session-button:hover:not(:disabled) {
-  background: var(--panel);
+  background: var(--panel-raised);
 }
 
 .session-button--active {
   background: var(--panel-raised);
-  border-color: var(--accent);
+  border-left-color: var(--accent);
 }
 
 .session-title-row {
