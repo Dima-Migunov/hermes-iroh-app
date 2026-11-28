@@ -22,6 +22,7 @@ export interface ChatState {
   connection: ConnectionStatus
   sessions: SessionSummary[]
   activeSessionId: string | null
+  sessionRevision: number
   transcripts: Record<string, StoredMessage[]>
   transcriptOrder: string[]
   activeRequestId: string | null
@@ -43,6 +44,7 @@ export const initialChatState: ChatState = {
   connection: { state: 'disconnected' },
   sessions: [],
   activeSessionId: null,
+  sessionRevision: 0,
   transcripts: {},
   transcriptOrder: [],
   activeRequestId: null,
@@ -133,6 +135,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         connection: action.connection,
         sessions: action.sessions,
         activeSessionId: sessionId,
+        sessionRevision: state.sessionRevision + 1,
         transcripts: cached.transcripts,
         transcriptOrder: cached.transcriptOrder,
         notices: mergeNotices(state.notices, action.notices),
@@ -159,6 +162,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         ...state,
         sessions: [action.session, ...state.sessions.filter((item) => item.id !== action.session.id)],
         activeSessionId: action.session.id,
+        sessionRevision: state.sessionRevision + 1,
         transcripts: cached.transcripts,
         transcriptOrder: cached.transcriptOrder,
         error: null,
@@ -176,6 +180,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return {
         ...state,
         activeSessionId: sessionId,
+        sessionRevision: state.sessionRevision + 1,
         transcripts: cached.transcripts,
         transcriptOrder: cached.transcriptOrder,
         error: null,
@@ -208,6 +213,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         ...state,
         sessions: action.result.sessions,
         activeSessionId: activeId,
+        sessionRevision: state.sessionRevision + 1,
         transcripts: cached.transcripts,
         transcriptOrder: cached.transcriptOrder,
         error: null,

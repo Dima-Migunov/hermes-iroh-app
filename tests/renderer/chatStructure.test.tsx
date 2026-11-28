@@ -176,4 +176,41 @@ describe('chat view structure', () => {
     expect(rail?.querySelectorAll('.transcript')).toHaveLength(0)
     expect(rail?.querySelectorAll('.user-message-rail__marker')).toHaveLength(1)
   })
+
+  it('keeps long content inside the single transcript scroller', async () => {
+    const longToken = `token-${'x'.repeat(512)}`
+    api.getActiveSession.mockResolvedValue({
+      session,
+      messages: [
+        {
+          id: 'long-user',
+          role: 'user',
+          content: longToken,
+          createdAt: '2026-01-01T00:00:01.000Z',
+          status: 'complete',
+        },
+        {
+          id: 'long-assistant',
+          role: 'assistant',
+          content: `\`\`\`ts\nconst value = "${'x'.repeat(256)}"\n\`\`\`\n\n| Name | Value |\n| --- | --- |\n| row | ${longToken} |`,
+          createdAt: '2026-01-01T00:00:02.000Z',
+          status: 'complete',
+        },
+      ],
+    })
+    const element = await mount()
+    const transcript = element.querySelector<HTMLElement>('.transcript-shell > .transcript')
+    expect(transcript).not.toBeNull()
+    Object.defineProperty(transcript, 'scrollHeight', { value: 1000, configurable: true })
+    Object.defineProperty(transcript, 'clientHeight', { value: 400, configurable: true })
+    await flushFrames()
+
+    expect(element.querySelectorAll('.transcript')).toHaveLength(1)
+    expect(element.querySelectorAll('[role="log"]')).toHaveLength(1)
+    expect(transcript?.querySelectorAll('.transcript')).toHaveLength(0)
+    expect(transcript?.querySelectorAll('.markdown').length).toBeGreaterThan(0)
+    expect(element.querySelector('.user-message-rail')?.parentElement).toBe(
+      transcript?.parentElement,
+    )
+  })
 })

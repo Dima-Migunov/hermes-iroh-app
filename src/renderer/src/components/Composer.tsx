@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type RefObject } from 'react'
 import type { ResponseMetadata } from '@shared/protocol'
 import { composerAction, isSubmittable } from '../composer'
 import { ComposerMetadata } from './ComposerMetadata'
@@ -9,9 +9,19 @@ interface ComposerProps {
   metadata?: ResponseMetadata
   onSend: (text: string) => Promise<boolean>
   onStop: () => void
+  inputRef?: RefObject<HTMLTextAreaElement | null>
+  inputId?: string
 }
 
-export function Composer({ disabled, generating, metadata, onSend, onStop }: ComposerProps) {
+export function Composer({
+  disabled,
+  generating,
+  metadata,
+  onSend,
+  onStop,
+  inputRef,
+  inputId = 'composer-input',
+}: ComposerProps) {
   const [text, setText] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
@@ -43,12 +53,13 @@ export function Composer({ disabled, generating, metadata, onSend, onStop }: Com
         void submit()
       }}
     >
-      <label className="visually-hidden" htmlFor="composer-input">
+      <label className="visually-hidden" htmlFor={inputId}>
         Message
       </label>
       <div className="composer-field">
         <textarea
-          id="composer-input"
+          ref={inputRef}
+          id={inputId}
           value={text}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {

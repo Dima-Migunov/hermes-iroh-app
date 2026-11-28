@@ -1,0 +1,863 @@
+import { act } from 'react'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type {
+  ConnectionStatus,
+  PromptEvent,
+  SessionSnapshot,
+  SessionSummary,
+  StoredMessage,
+} from '@shared/protocol'
+import App from '@renderer/App'
+import { toThreadMessages } from '@renderer/threadMessages'
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
+
+const session: SessionSummary = {
+  id: 'session-a',
+  title: 'Session A',
+  createdAt: '2026-01-01T00:00:00.000Z',
+  updatedAt: '2026-01-01T00:00:01.000Z',
+}
+
+const secondSession: SessionSummary = {
+  id: 'session-b',
+  title: 'Session B',
+  createdAt: '2026-01-01T00:00:02.000Z',
+  updatedAt: '2026-01-01T00:00:03.000Z',
+}
+
+const thirdSession: SessionSummary = {
+  id: 'session-c',
+  title: 'Session C',
+  createdAt: '2026-01-01T00:00:04.000Z',
+  updatedAt: '2026-01-01T00:00:05.000Z',
+}
+
+const runtimeReset = vi.hoisted(() => vi.fn())
+const runtimeAppend = vi.hoisted(() => vi.fn())
+const runtimeStartRun = vi.hoisted(() => vi.fn())
+const runtimeCancelRun = vi.hoisted(() => vi.fn())
+
+vi.mock('@assistant-ui/react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@assistant-ui/react')>()
+  const wrappedThreads = new WeakSet<object>()
+  return {
+    ...actual,
+    useLocalRuntime: (model: Parameters<typeof actual.useLocalRuntime>[0]) => {
+      const runtime = actual.useLocalRuntime(model)
+      if (!wrappedThreads.has(runtime.thread)) {
+        const reset = runtime.thread.reset.bind(runtime.thread)
+        const append = runtime.thread.append.bind(runtime.thread)
+        const startRun = runtime.thread.startRun.bind(runtime.thread)
+        const cancelRun = runtime.thread.cancelRun.bind(runtime.thread)
+        runtime.thread.reset = (messages) => {
+          runtimeReset(messages)
+          reset(messages)
+        }
+        runtime.thread.append = (message) => {
+          runtimeAppend(message)
+          return append(message)
+        }
+        runtime.thread.startRun = (options) => {
+          runtimeStartRun(options)
+          return startRun(options)
+        }
+        runtime.thread.cancelRun = () => {
+          runtimeCancelRun()
+          return cancelRun()
+        }
+        wrappedThreads.add(runtime.thread)
+      }
+      return runtime
+    },
+  }
+})
+
+const api = vi.hoisted(() => ({
+  getIdentity: vi.fn(),
+  getConfig: vi.fn(),
+  saveConfig: vi.fn(),
+  getConnectionStatus: vi.fn(),
+  connect: vi.fn(),
+  disconnect: vi.fn(),
+  listSessions: vi.fn(),
+  createSession: vi.fn(),
+  activateSession: vi.fn(),
+  renameSession: vi.fn(),
+  deleteSession: vi.fn(),
+  getSession: vi.fn(),
+  getActiveSession: vi.fn(),
+  getNotices: vi.fn(),
+  sendPrompt: vi.fn(),
+  cancelPrompt: vi.fn(),
+  copyText: vi.fn(),
+  onPromptEvent: vi.fn(),
+  onConnectionStatus: vi.fn(),
+  onHistoryChanged: vi.fn(),
+  onNotice: vi.fn(),
+}))
+
+vi.mock('@renderer/bridge', () => ({ bridge: api }))
+vi.mock('@tauri-apps/api/app', () => ({ getVersion: vi.fn(async () => '0.12.0') }))
+
+let viewportWidth = 721
+let promptListeners = new Set<(event: PromptEvent) => void>()
+const promptListener = (event: PromptEvent): void => {
+  for (const listener of promptListeners) listener(event)
+}
+let connectionListener: ((status: ConnectionStatus) => void) | null = null
+let mediaListeners = new Set<(event: MediaQueryListEvent) => void>()
+
+const mediaQueryList = {
+  media: '(max-width: 720px)',
+  get matches(): boolean {
+    return viewportWidth <= 720
+  },
+  addEventListener: (_type: 'change', listener: (event: MediaQueryListEvent) => void): void => {
+    mediaListeners.add(listener)
+  },
+  removeEventListener: (_type: 'change', listener: (event: MediaQueryListEvent) => void): void => {
+    mediaListeners.delete(listener)
+  },
+}
+
+function resize(width: number): void {
+  viewportWidth = width
+  for (const listener of mediaListeners) {
+    listener({ matches: mediaQueryList.matches } as MediaQueryListEvent)
+  }
+}
+
+function snapshot(messages: StoredMessage[] = [], selected = session): SessionSnapshot {
+  return { session: selected, messages }
+}
+
+function stored(id: string, content: string): StoredMessage {
+  return {
+    id,
+    role: 'assistant',
+    content,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    status: 'complete',
+  }
+}
+
+let root: Root | null = null
+let container: HTMLDivElement | null = null
+
+async function mount(): Promise<HTMLDivElement> {
+  container = document.createElement('div')
+  document.body.append(container)
+  root = createRoot(container)
+  await act(async () => {
+    root?.render(<App />)
+  })
+  await act(async () => {
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+  return container
+}
+
+function textarea(element: HTMLElement): HTMLTextAreaElement {
+  return element.querySelector<HTMLTextAreaElement>('#composer-input')!
+}
+
+function type(element: HTMLElement, value: string): void {
+  const field = textarea(element)
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+  act(() => {
+    setter?.call(field, value)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+async function pressEnter(element: HTMLElement): Promise<void> {
+  await act(async () => {
+    textarea(element).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+}
+
+async function flushRuntime(): Promise<void> {
+  await act(async () => {
+    for (let index = 0; index < 10; index += 1) await Promise.resolve()
+  })
+}
+
+async function selectSession(element: HTMLElement, title: string): Promise<void> {
+  const button = [...element.querySelectorAll<HTMLButtonElement>('.session-button')].find((item) =>
+    item.textContent?.includes(title),
+  )
+  if (!button) throw new Error(`Missing session row: ${title}`)
+  await act(async () => {
+    button.click()
+    await Promise.resolve()
+    await Promise.resolve()
+  })
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  viewportWidth = 721
+  mediaListeners = new Set()
+  promptListeners = new Set()
+  connectionListener = null
+  vi.stubGlobal('matchMedia', vi.fn(() => mediaQueryList))
+  vi.stubGlobal(
+    'requestAnimationFrame',
+    (callback: FrameRequestCallback) => window.setTimeout(() => callback(0), 0),
+  )
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => window.clearTimeout(id))
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe(): void {}
+      unobserve(): void {}
+      disconnect(): void {}
+    },
+  )
+  api.getIdentity.mockResolvedValue({ nodeId: 'client-node' })
+  api.getConfig.mockResolvedValue({ serverTicket: null, serverNodeId: null, relayUrl: null })
+  api.getConnectionStatus.mockResolvedValue({ state: 'connected' })
+  api.listSessions.mockResolvedValue([session, secondSession])
+  api.getActiveSession.mockResolvedValue(snapshot())
+  api.getNotices.mockResolvedValue([])
+  api.sendPrompt.mockResolvedValue({ requestId: 'request-a' })
+  api.cancelPrompt.mockResolvedValue(true)
+  api.createSession.mockResolvedValue(secondSession)
+  api.activateSession.mockImplementation(async (id: string) => ({
+    session: id === session.id ? session : secondSession,
+    messages: [],
+  }))
+  api.deleteSession.mockResolvedValue({
+    sessions: [session, secondSession],
+    activeSession: snapshot([], secondSession),
+  })
+  api.onPromptEvent.mockImplementation((listener: (event: PromptEvent) => void) => {
+    promptListeners.add(listener)
+    return () => {
+      promptListeners.delete(listener)
+    }
+  })
+  api.onConnectionStatus.mockImplementation((listener: (status: ConnectionStatus) => void) => {
+    connectionListener = listener
+    return () => undefined
+  })
+  api.onHistoryChanged.mockReturnValue(() => undefined)
+  api.onNotice.mockReturnValue(() => undefined)
+})
+
+afterEach(async () => {
+  await act(async () => {
+    root?.unmount()
+  })
+  container?.remove()
+  root = null
+  container = null
+  vi.unstubAllGlobals()
+})
+
+describe('responsive app state', () => {
+  it('uses the 720 px boundary without remounting chat state', async () => {
+    const element = await mount()
+    const app = element.querySelector<HTMLElement>('.app')!
+    const field = textarea(element)
+    const composer = element.querySelector<HTMLElement>('.composer')!
+
+    expect(app.classList.contains('app--compact')).toBe(false)
+
+    await act(async () => resize(720))
+    expect(app.classList.contains('app--compact')).toBe(true)
+
+    await act(async () => resize(721))
+    expect(app.classList.contains('app--compact')).toBe(false)
+    expect(textarea(element)).toBe(field)
+    expect(element.querySelector('.composer')).toBe(composer)
+  })
+
+  it('starts prompts through the runtime and renders streamed answers with metadata', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+
+    expect(runtimeAppend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        role: 'user',
+        content: [{ type: 'text', text: 'first prompt' }],
+        startRun: false,
+      }),
+    )
+    expect(runtimeStartRun).toHaveBeenCalledOnce()
+    expect(api.sendPrompt).toHaveBeenCalledWith({ sessionId: session.id, text: 'first prompt' })
+
+    await act(async () => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+      promptListener?.({ type: 'delta', requestId: 'request-a', content: 'hello' })
+    })
+    await flushRuntime()
+
+    expect(element.querySelector('.message--assistant .markdown')?.textContent).toContain('hello')
+
+    await act(async () => {
+      promptListener?.({
+        type: 'done',
+        requestId: 'request-a',
+        sessionId: session.id,
+        metadata: {
+          schema: 1,
+          generated_at: '2026-01-01T00:00:02.000Z',
+          latency_ms: 12,
+          model: 'hermes-test',
+        },
+      })
+    })
+    await flushRuntime()
+
+    expect(element.querySelector('button.copy-button')?.textContent).toBe('Copy answer')
+    expect(element.querySelector('.composer-metadata')?.textContent).toContain('hermes-test')
+  })
+
+  it('appends a present answer once and disables its controls while running', async () => {
+    api.getActiveSession.mockResolvedValue(
+      snapshot([
+        {
+          ...stored('present-assistant', 'Choose an option'),
+          toolCalls: [
+            {
+              id: 'present-1',
+              name: 'present',
+              arguments: {
+                _type: 'Button',
+                label: 'Yes',
+                _action: { type: 'answer', value: 'Yes' },
+              },
+              lineIndex: 0,
+            },
+          ],
+        },
+      ]),
+    )
+    let finishSend!: (result: { requestId: string }) => void
+    api.sendPrompt.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          finishSend = resolve
+        }),
+    )
+    const element = await mount()
+    runtimeAppend.mockClear()
+    runtimeStartRun.mockClear()
+    const button = element.querySelector<HTMLButtonElement>('button[data-aui="button"]')!
+
+    act(() => {
+      button.click()
+      button.click()
+    })
+    await flushRuntime()
+
+    const answer = '⟨answer⟩{"tool":"present","id":"present-1","value":"Yes"}'
+    expect(runtimeAppend).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        role: 'user',
+        content: [{ type: 'text', text: answer }],
+        startRun: false,
+      }),
+    )
+    expect(runtimeStartRun).toHaveBeenCalledOnce()
+    expect(api.sendPrompt).toHaveBeenCalledExactlyOnceWith({ sessionId: session.id, text: answer })
+    expect(element.querySelector<HTMLFieldSetElement>('.generative-ui__controls')?.disabled).toBe(
+      true,
+    )
+    expect(button.matches(':disabled')).toBe(true)
+
+    await act(async () => finishSend({ requestId: 'request-a' }))
+    await flushRuntime()
+    await act(async () => {
+      promptListener?.({ type: 'done', requestId: 'request-a', sessionId: session.id })
+    })
+    await flushRuntime()
+
+    expect(element.querySelector('.message--user .markdown')?.textContent).toBe('Answered: Yes')
+    expect(element.querySelector<HTMLFieldSetElement>('.generative-ui__controls')?.disabled).toBe(
+      true,
+    )
+  })
+
+  it('keeps a restored answered block read-only and shows a readable answer', async () => {
+    api.getActiveSession.mockResolvedValue(
+      snapshot([
+        {
+          ...stored('present-assistant', 'Choose an option'),
+          toolCalls: [
+            {
+              id: 'present-1',
+              name: 'present',
+              arguments: {
+                _type: 'Button',
+                label: 'Yes',
+                _action: { type: 'answer', value: 'Yes' },
+              },
+              lineIndex: 0,
+            },
+          ],
+        },
+        {
+          id: 'answer-1',
+          role: 'user',
+          content: '⟨answer⟩{"tool":"present","id":"present-1","value":"Yes"}',
+          createdAt: '2026-01-01T00:00:01.000Z',
+          status: 'complete',
+        },
+      ]),
+    )
+    const element = await mount()
+    await flushRuntime()
+
+    expect(element.querySelector('.message--user .markdown')?.textContent).toBe('Answered: Yes')
+    const controls = element.querySelector<HTMLFieldSetElement>('.generative-ui__controls')
+    expect(controls?.disabled).toBe(true)
+    const button = element.querySelector<HTMLButtonElement>('button[data-aui="button"]')!
+    expect(button.matches(':disabled')).toBe(true)
+
+    act(() => button.click())
+    expect(api.sendPrompt).not.toHaveBeenCalled()
+    expect(runtimeAppend).not.toHaveBeenCalled()
+  })
+
+  it('cancels an active run through the runtime', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+    await act(async () => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+    })
+    await flushRuntime()
+
+    await act(async () => {
+      element.querySelector<HTMLButtonElement>('button[aria-label="Stop"]')?.click()
+    })
+    await flushRuntime()
+
+    expect(runtimeCancelRun).toHaveBeenCalledOnce()
+    expect(api.cancelPrompt).toHaveBeenCalledOnce()
+    expect(element.querySelector('.message--assistant')).toBeNull()
+  })
+
+  it('handles a rejected submission without an empty assistant or unhandled rejection', async () => {
+    api.sendPrompt.mockRejectedValue(
+      Object.assign(new Error('connection closed'), { code: 'network' }),
+    )
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+
+    expect(element.querySelector('.message--assistant')).toBeNull()
+    expect(element.querySelector('.error-banner')?.textContent).toContain('connection closed')
+  })
+
+  it('preserves the active session, draft, generation, and connection across live resizes', async () => {
+    const element = await mount()
+    const field = textarea(element)
+    const transcript = element.querySelector('.transcript')
+
+    type(element, 'first prompt')
+    await pressEnter(element)
+    act(() => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+      connectionListener?.({ state: 'connecting', message: 'Reconnecting' })
+    })
+    type(element, 'draft while streaming')
+
+    expect(textarea(element).value).toBe('draft while streaming')
+    expect(element.querySelector('.session-row--active')?.textContent).toContain('Session A')
+    expect(element.querySelector('button[aria-label="Stop"]')).not.toBeNull()
+    expect(element.querySelector('.sidebar-status-label')?.textContent).toBe('Connecting…')
+
+    await act(async () => resize(720))
+
+    expect(element.querySelector('.app')?.classList.contains('app--compact')).toBe(true)
+    expect(element.querySelector('.session-row--active')?.textContent).toContain('Session A')
+    expect(textarea(element)).toBe(field)
+    expect(textarea(element).value).toBe('draft while streaming')
+    expect(element.querySelector('.transcript')).toBe(transcript)
+    expect(element.querySelector('button[aria-label="Stop"]')).not.toBeNull()
+    expect(element.querySelector('.sidebar-status-label')?.textContent).toBe('Connecting…')
+    expect(api.getActiveSession).toHaveBeenCalledTimes(1)
+    expect(api.onPromptEvent).toHaveBeenCalledTimes(1)
+
+    await act(async () => resize(721))
+
+    expect(element.querySelector('.app')?.classList.contains('app--compact')).toBe(false)
+    expect(textarea(element)).toBe(field)
+    expect(textarea(element).value).toBe('draft while streaming')
+    expect(element.querySelector('.transcript')).toBe(transcript)
+    expect(element.querySelector('button[aria-label="Stop"]')).not.toBeNull()
+    expect(element.querySelector('.sidebar-status-label')?.textContent).toBe('Connecting…')
+    expect(api.getActiveSession).toHaveBeenCalledTimes(1)
+    expect(api.onPromptEvent).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a streaming session alive while another session is active', async () => {
+    api.sendPrompt.mockResolvedValueOnce({ requestId: 'request-a' })
+    const element = await mount()
+
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+    await act(async () => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+      promptListener?.({ type: 'delta', requestId: 'request-a', content: 'streaming A' })
+    })
+    await flushRuntime()
+
+    await selectSession(element, 'Session B')
+    expect(element.querySelector('.session-row--active')?.textContent).toContain('Session B')
+    expect(
+      element.querySelector('[data-session-id="session-a"]')?.hasAttribute('hidden'),
+    ).toBe(true)
+
+    await act(async () => {
+      promptListener?.({ type: 'delta', requestId: 'request-a', content: ' and more' })
+    })
+    await flushRuntime()
+
+    await selectSession(element, 'Session A')
+    const activeWorkspace = element.querySelector<HTMLElement>('.chat-view:not([hidden])')!
+    expect(activeWorkspace.getAttribute('data-session-id')).toBe('session-a')
+    expect(activeWorkspace.querySelector('.message--assistant .markdown')?.textContent).toContain(
+      'streaming A and more',
+    )
+    expect(activeWorkspace.querySelector('button[aria-label="Stop"]')).not.toBeNull()
+    expect(runtimeCancelRun).not.toHaveBeenCalled()
+  })
+
+  it('runs two sessions in parallel, cancels only the active one, and clears each badge', async () => {
+    api.sendPrompt
+      .mockResolvedValueOnce({ requestId: 'request-a' })
+      .mockResolvedValueOnce({ requestId: 'request-b' })
+    const element = await mount()
+
+    type(element, 'prompt for A')
+    await pressEnter(element)
+    await flushRuntime()
+    await act(async () => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+    })
+    await flushRuntime()
+
+    await selectSession(element, 'Session B')
+    type(element, 'prompt for B')
+    await pressEnter(element)
+    await flushRuntime()
+    await act(async () => {
+      promptListener?.({ type: 'start', requestId: 'request-b', sessionId: secondSession.id })
+    })
+    await flushRuntime()
+
+    expect(element.querySelectorAll('.session-working')).toHaveLength(2)
+    const rowA = [...element.querySelectorAll<HTMLLIElement>('.session-row')].find((row) =>
+      row.textContent?.includes('Session A'),
+    )!
+    expect(rowA.querySelector('.session-button')?.textContent).toContain('Working')
+
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    await act(async () => {
+      window.dispatchEvent(escape)
+      await Promise.resolve()
+    })
+    await flushRuntime()
+
+    expect(escape.defaultPrevented).toBe(true)
+    expect(api.cancelPrompt).toHaveBeenCalledExactlyOnceWith({ sessionId: secondSession.id })
+    expect(element.querySelectorAll('.session-working')).toHaveLength(1)
+    expect(rowA.querySelector('.session-working')).not.toBeNull()
+
+    await act(async () => {
+      promptListener?.({ type: 'done', requestId: 'request-a', sessionId: session.id })
+    })
+    await flushRuntime()
+
+    expect(element.querySelectorAll('.session-working')).toHaveLength(0)
+    expect(api.cancelPrompt).toHaveBeenCalledTimes(1)
+  })
+
+  it('clears the working badge after a failed run', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+    act(() => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+    })
+    await flushRuntime()
+
+    expect(element.querySelectorAll('.session-working')).toHaveLength(1)
+
+    await act(async () => {
+      promptListener?.({
+        type: 'error',
+        requestId: 'request-a',
+        sessionId: session.id,
+        code: 'internal',
+        message: 'boom',
+      })
+    })
+    await flushRuntime()
+
+    expect(element.querySelectorAll('.session-working')).toHaveLength(0)
+    expect(api.cancelPrompt).not.toHaveBeenCalled()
+  })
+
+  it('keeps a separate composer draft for every visited session', async () => {
+    const element = await mount()
+
+    type(element, 'draft for A')
+    await selectSession(element, 'Session B')
+    expect(textarea(element).value).toBe('')
+
+    type(element, 'draft for B')
+    await selectSession(element, 'Session A')
+    expect(textarea(element).value).toBe('draft for A')
+
+    await selectSession(element, 'Session B')
+    expect(textarea(element).value).toBe('draft for B')
+  })
+})
+
+describe('compact drawer accessibility', () => {
+  async function openDrawer(element: HTMLElement): Promise<HTMLElement> {
+    await act(async () => resize(720))
+    const toggle = element.querySelector<HTMLButtonElement>('.sidebar-toggle')!
+    await act(async () => {
+      toggle.focus()
+      toggle.click()
+    })
+    return element.querySelector<HTMLElement>('#app-sidebar')!
+  }
+
+  it('marks the workspace inert while the compact drawer is open', async () => {
+    const element = await mount()
+    const drawer = await openDrawer(element)
+
+    expect(drawer.getAttribute('role')).toBe('dialog')
+    expect(drawer.getAttribute('aria-modal')).toBe('true')
+    expect(element.querySelector<HTMLElement>('.workspace')?.hasAttribute('inert')).toBe(true)
+    expect(drawer.contains(document.activeElement)).toBe(true)
+
+    await act(async () => element.querySelector<HTMLButtonElement>('.sidebar-backdrop')!.click())
+
+    expect(element.querySelector<HTMLElement>('.workspace')?.hasAttribute('inert')).toBe(false)
+  })
+
+  it('contains Tab and Shift+Tab within the open drawer', async () => {
+    const element = await mount()
+    const drawer = await openDrawer(element)
+    const settings = drawer.querySelector<HTMLButtonElement>('.settings-action')!
+    const first = drawer.querySelector<HTMLButtonElement>('.sidebar-toggle')!
+
+    await act(async () => settings.focus())
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+    await act(async () => {
+      settings.dispatchEvent(tab)
+    })
+    expect(tab.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(first)
+
+    await act(async () => first.focus())
+    const shiftTab = new KeyboardEvent('keydown', {
+      key: 'Tab',
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    })
+    await act(async () => {
+      first.dispatchEvent(shiftTab)
+    })
+    expect(shiftTab.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(settings)
+  })
+
+  it('leaves Escape for browser/default behavior while idle without closing the drawer', async () => {
+    const element = await mount()
+    const drawer = await openDrawer(element)
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+
+    await act(async () => {
+      drawer.dispatchEvent(escape)
+    })
+
+    expect(escape.defaultPrevented).toBe(false)
+    expect(api.cancelPrompt).not.toHaveBeenCalled()
+    expect(drawer.getAttribute('aria-modal')).toBe('true')
+  })
+
+  it('cancels an active response on Escape without closing the compact drawer', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    act(() => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+    })
+    const drawer = await openDrawer(element)
+    const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+
+    await act(async () => {
+      window.dispatchEvent(escape)
+      await Promise.resolve()
+    })
+
+    expect(escape.defaultPrevented).toBe(true)
+    expect(api.cancelPrompt).toHaveBeenCalledTimes(1)
+    expect(drawer.getAttribute('aria-modal')).toBe('true')
+  })
+
+  it('contains drawer focus while generation keeps session actions available', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    act(() => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+    })
+    const drawer = await openDrawer(element)
+    const settings = drawer.querySelector<HTMLButtonElement>('.settings-action')!
+    const first = drawer.querySelector<HTMLButtonElement>('.sidebar-toggle')!
+    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
+
+    await act(async () => {
+      settings.focus()
+      settings.dispatchEvent(tab)
+    })
+
+    const sessionButton = drawer.querySelector<HTMLButtonElement>('.session-button')!
+    expect(sessionButton.disabled).toBe(false)
+    expect(sessionButton.textContent).toContain('Working')
+    expect(drawer.querySelector<HTMLButtonElement>('.new-chat-button')?.disabled).toBe(false)
+    expect(tab.defaultPrevented).toBe(true)
+    expect(document.activeElement).toBe(first)
+  })
+
+  it('restores focus to the toggle after toggle and backdrop closes', async () => {
+    const element = await mount()
+    const drawer = await openDrawer(element)
+    const toggle = drawer.querySelector<HTMLButtonElement>('.sidebar-toggle')!
+
+    await act(async () => toggle.click())
+    expect(document.activeElement).toBe(toggle)
+
+    await act(async () => toggle.click())
+    await act(async () => element.querySelector<HTMLButtonElement>('.sidebar-backdrop')!.click())
+    expect(document.activeElement).toBe(toggle)
+  })
+
+  it('returns focus to the composer after creating or selecting a session', async () => {
+    const element = await mount()
+    let drawer = await openDrawer(element)
+
+    await act(async () => {
+      drawer.querySelector<HTMLButtonElement>('.new-chat-button')!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(document.activeElement).toBe(textarea(element))
+    expect(element.querySelector('.session-row--active')?.textContent).toContain('Session B')
+
+    drawer = element.querySelector<HTMLElement>('#app-sidebar')!
+    await act(async () => drawer.querySelector<HTMLButtonElement>('.sidebar-toggle')!.click())
+    await act(async () => {
+      const second = [...drawer.querySelectorAll<HTMLButtonElement>('.session-button')].find(
+        (button) => button.textContent?.includes('Session A'),
+      )!
+      second.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(document.activeElement).toBe(textarea(element))
+    expect(element.querySelector('.session-row--active')?.textContent).toContain('Session A')
+  })
+
+  it('resets the runtime thread with only the selected session history', async () => {
+    const first = stored('message-a', 'Only session A')
+    const second = stored('message-b', 'Only session B')
+    const restored = stored('message-b-restored', 'Restored session B')
+    api.getActiveSession.mockResolvedValue(snapshot([first]))
+    api.activateSession.mockResolvedValue(snapshot([second], secondSession))
+    api.createSession.mockResolvedValue(thirdSession)
+    api.deleteSession.mockResolvedValue({
+      sessions: [session, secondSession],
+      activeSession: snapshot([restored], secondSession),
+    })
+
+    const element = await mount()
+    expect(runtimeReset).toHaveBeenLastCalledWith(toThreadMessages([first]))
+
+    let drawer = await openDrawer(element)
+    await act(async () => {
+      const button = [...drawer.querySelectorAll<HTMLButtonElement>('.session-button')].find(
+        (item) => item.textContent?.includes('Session B'),
+      )!
+      button.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(runtimeReset).toHaveBeenLastCalledWith(toThreadMessages([second]))
+
+    drawer = await openDrawer(element)
+    await act(async () => {
+      drawer.querySelector<HTMLButtonElement>('.new-chat-button')!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(runtimeReset).toHaveBeenLastCalledWith([])
+
+    drawer = await openDrawer(element)
+    const activeRow = drawer.querySelector<HTMLLIElement>('.session-row--active')!
+    await act(async () => {
+      activeRow.querySelector<HTMLButtonElement>('.session-actions-trigger')!.click()
+    })
+    await act(async () => {
+      activeRow.querySelector<HTMLButtonElement>('[aria-label="Delete session"]')!.click()
+    })
+    await act(async () => {
+      activeRow.querySelector<HTMLButtonElement>('.session-delete-confirm-button')!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(runtimeReset).toHaveBeenLastCalledWith(toThreadMessages([restored]))
+
+    runtimeReset.mockClear()
+    drawer = await openDrawer(element)
+    const inactiveRow = [...drawer.querySelectorAll<HTMLLIElement>('.session-row')].find(
+      (row) => row.textContent?.includes('Session A'),
+    )!
+    await act(async () => {
+      inactiveRow.querySelector<HTMLButtonElement>('.session-actions-trigger')!.click()
+    })
+    await act(async () => {
+      inactiveRow.querySelector<HTMLButtonElement>('[aria-label="Delete session"]')!.click()
+    })
+    await act(async () => {
+      inactiveRow.querySelector<HTMLButtonElement>('.session-delete-confirm-button')!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(runtimeReset).not.toHaveBeenCalled()
+  })
+
+  it('moves focus to the Settings heading after drawer navigation', async () => {
+    const element = await mount()
+    const drawer = await openDrawer(element)
+
+    await act(async () => drawer.querySelector<HTMLButtonElement>('.settings-action')!.click())
+
+    const heading = element.querySelector<HTMLHeadingElement>('#settings-page-heading')!
+    expect(heading).not.toBeNull()
+    expect(document.activeElement).toBe(heading)
+    expect(element.querySelector<HTMLElement>('.workspace')?.hasAttribute('inert')).toBe(false)
+  })
+})

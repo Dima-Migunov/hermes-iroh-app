@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type RefObject } from 'react'
 import type { ClientConfig, ConnectionStatus } from '@shared/protocol'
 import { SettingsPanel } from './SettingsPanel'
 import { StatusIndicator } from './StatusIndicator'
@@ -10,6 +10,7 @@ interface SettingsPageProps {
   onSaveConnect: (config: ClientConfig) => Promise<ClientConfig>
   onCopy: (text: string) => Promise<void>
   onBack: () => void
+  headingRef?: RefObject<HTMLHeadingElement | null>
 }
 
 export function SettingsPage({
@@ -19,12 +20,13 @@ export function SettingsPage({
   onSaveConnect,
   onCopy,
   onBack,
+  headingRef,
 }: SettingsPageProps) {
-  const headingRef = useRef<HTMLHeadingElement>(null)
+  const localHeadingRef = useRef<HTMLHeadingElement>(null)
 
   useEffect(() => {
-    headingRef.current?.focus()
-  }, [])
+    (headingRef ?? localHeadingRef).current?.focus()
+  }, [headingRef])
 
   return (
     <section className="settings-page" aria-labelledby="settings-page-heading">
@@ -33,7 +35,7 @@ export function SettingsPage({
           <button type="button" className="secondary-button" onClick={onBack}>
             Back
           </button>
-          <h2 id="settings-page-heading" ref={headingRef} tabIndex={-1}>
+          <h2 id="settings-page-heading" ref={headingRef ?? localHeadingRef} tabIndex={-1}>
             Settings
           </h2>
         </div>

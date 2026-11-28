@@ -30,6 +30,13 @@ pub struct PromptPayload {
     text: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptCancelPayload {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
 /// A configuration field that must be present and is either a string or `null`.
 /// The inner option holds the value; the outer flag records whether the key was present.
 #[derive(Debug, Default)]
@@ -171,6 +178,17 @@ fn parse_prompt(payload: PromptPayload) -> Result<PromptSubmission, AppError> {
         session_id: payload.session_id,
         text: payload.text,
     })
+}
+
+fn parse_prompt_cancel(payload: Option<PromptCancelPayload>) -> Result<Option<String>, AppError> {
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let Some(session_id) = payload.session_id else {
+        return Ok(None);
+    };
+    validate_session_id(&session_id)?;
+    Ok(Some(session_id))
 }
 
 fn parse_clipboard_text(value: Value) -> Result<String, AppError> {
@@ -325,7 +343,7 @@ pub async fn sessions_delete(
 ) -> Result<SessionDeletionResult, AppError> {
     ensure_main_window(&window)?;
     let session_id = parse_session_id(session_id)?;
-    if state.coordinator.is_busy().await {
+    if state.coordinator.is_session_busy(&session_id).await {
         return Err(AppError::new(
             ErrorCode::Busy,
             "A response is in progress. Wait for it to finish before deleting a session.",
@@ -349,9 +367,11 @@ pub async fn prompt_send(
 pub async fn prompt_cancel(
     window: WebviewWindow,
     state: State<'_, AppState>,
+    payload: Option<PromptCancelPayload>,
 ) -> Result<bool, AppError> {
     ensure_main_window(&window)?;
-    Ok(state.coordinator.cancel_prompt().await)
+    let session_id = parse_prompt_cancel(payload)?;
+    Ok(state.coordinator.cancel_prompt(session_id.as_deref()).await)
 }
 
 #[tauri::command]
@@ -492,6 +512,62 @@ mod tests {
 
         assert!(handlers.contains("commands::sessions_rename"));
         assert!(handlers.contains("commands::sessions_delete"));
+    }
+
+    #[test]
+    fn parses_a_prompt_cancel_target_or_cancel_all() {
+        assert_eq!(parse_prompt_cancel(None).expect("cancel all"), None);
+        assert_eq!(
+            parse_prompt_cancel(Some(
+                serde_json::from_value::<PromptCancelPayload>(json!({})).expect("empty target")
+            ))
+            .expect("cancel all"),
+            None
+        );
+        assert_eq!(
+            parse_prompt_cancel(Some(
+                serde_json::from_value::<PromptCancelPayload>(json!({
+                    "sessionId": "session-1"
+                }))
+                .expect("targeted")
+            ))
+            .expect("targeted"),
+            Some("session-1".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_cancel_fields_and_invalid_session_ids() {
+        assert!(serde_json::from_value::<PromptCancelPayload>(json!({
+            "sessionId": "session-1",
+            "extra": true
+        }))
+        .is_err());
+
+        for id in ["../escape", "with space", ""] {
+            let payload = serde_json::from_value::<PromptCancelPayload>(json!({
+                "sessionId": id
+            }))
+            .expect("payload");
+            assert_eq!(
+                parse_prompt_cancel(Some(payload))
+                    .expect_err("invalid target")
+                    .code,
+                ErrorCode::Configuration
+            );
+        }
+    }
+
+    #[test]
+    fn wires_cancellation_and_busy_target_deletion_without_adding_commands() {
+        let handlers = include_str!("lib.rs");
+        let source = include_str!("commands.rs");
+
+        assert!(handlers.contains("commands::prompt_cancel"));
+        assert!(handlers.contains("commands::sessions_delete"));
+        assert_eq!(handlers.matches("commands::").count(), 17);
+        assert!(source.contains("is_session_busy(&session_id)"));
+        assert!(source.contains("cancel_prompt(session_id.as_deref())"));
     }
 
     #[test]

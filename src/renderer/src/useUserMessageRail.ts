@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import type { StoredMessage } from '@shared/protocol'
+import { answerMessageSummary } from './answerMessage'
 import type { RailMarker } from './components/UserMessageRail'
 import {
   MESSAGE_TOP_INSET_PX,
@@ -81,12 +82,13 @@ export function useUserMessageRail(
       const anchor = anchors.get(message.id)
       if (!anchor) return
       const offset = Math.max(0, anchor.getBoundingClientRect().top - contentTop)
+      const displayContent = answerMessageSummary(message.content) ?? message.content
       destinations.push(messageScrollDestination(offset, MESSAGE_TOP_INSET_PX, maxScroll))
       markers.push({
         id: message.id,
         ordinal: index + 1,
-        preview: previewOf(message.content),
-        text: message.content.trim(),
+        preview: previewOf(displayContent),
+        text: displayContent.trim(),
         top: 0,
       })
     })

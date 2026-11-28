@@ -87,6 +87,22 @@ describe('renderer bridge', () => {
     expect(vi.mocked(invoke)).toHaveBeenCalledWith('prompt_cancel', undefined)
   })
 
+  it('dispatches targeted prompt cancellation as the payload argument', async () => {
+    vi.mocked(invoke).mockResolvedValue(true)
+
+    await expect(bridge.cancelPrompt({ sessionId: 'session-a' })).resolves.toBe(true)
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('prompt_cancel', {
+      payload: { sessionId: 'session-a' },
+    })
+  })
+
+  it('rejects an empty cancellation target before dispatch', async () => {
+    vi.mocked(invoke).mockClear()
+
+    await expect(bridge.cancelPrompt({ sessionId: '' })).rejects.toBeInstanceOf(TypeError)
+    expect(vi.mocked(invoke)).not.toHaveBeenCalled()
+  })
+
   it('rejects malformed configuration before dispatch', async () => {
     vi.mocked(invoke).mockClear()
 

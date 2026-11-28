@@ -89,4 +89,31 @@ describe('useSidebarState', () => {
     render(true)
     expect(state.expanded).toBe(false)
   })
+
+  it('resets an open drawer on every entry to compact while preserving the wide preference', () => {
+    render(false)
+    act(() => state.toggle())
+    expect(state.expanded).toBe(false)
+
+    render(true)
+    expect(state.expanded).toBe(false)
+
+    act(() => state.toggle())
+    expect(state.expanded).toBe(true)
+
+    render(false)
+    expect(state.expanded).toBe(false)
+
+    render(true)
+    expect(state.expanded).toBe(false)
+
+    act(() => state.toggle())
+    expect(state.expanded).toBe(true)
+
+    render(false)
+    expect(state.expanded).toBe(false)
+
+    render(true)
+    expect(state.expanded).toBe(false)
+  })
 })

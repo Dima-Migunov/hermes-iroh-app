@@ -33,13 +33,20 @@ Rust with the Android target, JDK 21, and the Android SDK/NDK:
 ```bash
 docker build -t hermes-iroh-builder container
 mkdir -p .cache/home .cache/cargo .cache/target .cache/gradle
-docker run --rm -v "$PWD:/work" -w /work --user "$(id -u):$(id -g)" \
+docker run --rm --entrypoint npm -v "$PWD:/work" -w /work \
+  --user "$(id -u):$(id -g)" \
   -e HOME=/work/.cache/home \
   -e CARGO_HOME=/work/.cache/cargo \
   -e CARGO_TARGET_DIR=/work/.cache/target \
   -e GRADLE_USER_HOME=/work/.cache/gradle \
-  hermes-iroh-builder npm test
+  hermes-iroh-builder test
 ```
+
+Run `npm ci` once in a fresh checkout, then repeat the same command shape with
+`--entrypoint npm ... run typecheck`, `... run tauri:check`, or `... run build`. For Rust checks,
+use `--entrypoint cargo` with the same mounts and run `test`, `clippy -- -D warnings`, and
+`fmt --check` against `src-tauri/Cargo.toml`. Override the image's shell entrypoint as shown;
+otherwise the command arguments are not executed.
 
 On Debian/Ubuntu, install the Linux build dependencies with:
 
@@ -231,7 +238,7 @@ src/shared/          renderer-facing TypeScript protocol and bridge types
 src-tauri/src/       Rust backend:
   iroh/              endpoint, connection supervision, retry policy, and prompt streaming
   protocol.rs        JSON Lines framing and the response state machine
-  prompt.rs          single-prompt lock, cancellation, and persistence
+  prompt.rs          per-session prompt locks, cancellation, and persistence
   sessions.rs        session and transcript store
   storage/           atomic files, key, config, and history stores
   commands.rs        the 17 registered commands and their validation
@@ -242,7 +249,7 @@ src-tauri/gen/android/
 src-tauri/tests/     Rust unit and integration tests, plus the legacy data fixture
 ```
 
-On desktop, the window is 1180×780 with an 800×600 minimum and the background `#101418`. It
+On desktop, the window is 1180×780 with a 360×600 minimum and the background `#101418`. It
 stays hidden until the page finishes loading. The native title follows the connection state,
 macOS gets a minimal application/edit menu, and other platforms have no application menu.
 Clipboard writes and startup error dialogs are handled by native plugins from Rust.
@@ -253,6 +260,16 @@ the mobile entry point and selects desktop or mobile setup, window creation, men
 startup handling, and exit handling at compile time. The mobile window keeps the navigation and
 new-window denial handlers but omits the desktop size, minimum size, hidden-until-loaded,
 background-color, and page-load show options.
+
+Desktop and Android share one adaptive renderer. At 720 CSS px and below, the sidebar becomes a
+64 px rail with a modal overlay drawer, controls keep at least 44×44 px touch targets, and typing
+inputs use at least 16 px text. Long Markdown, code, tables, and Settings values stay inside
+bounded local scrollers; the transcript remains the only vertical message scroller. Dynamic
+viewport units, safe-area insets, and short-height rules keep the navigation, composer, and status
+reachable when system bars, cutouts, or the on-screen keyboard reduce the usable area. Crossing
+the 720/721 px boundary does not remount the chat or lose the active session, draft, generation,
+or connection state. Each visited session keeps its own runtime, transcript, and composer draft,
+so switching away during a response does not interrupt it or discard unsent text.
 
 ## Connect to a server
 
@@ -277,7 +294,8 @@ background-color, and page-load show options.
 6. Send a message. The reply streams in token by token, renders Markdown and highlighted code,
    and can be copied as raw Markdown from the completed message. To stop it — from submission
    while waiting for the first reply through streaming — choose the square stop button in place of
-   the send arrow (↑) or press `Escape`.
+   the send arrow (↑) or press `Escape`. You can send one prompt per session and keep several
+   sessions generating at once; each row shows a `Working` badge until its response ends.
 
 Provide a server target: either an endpoint ticket or a server NodeId. A ticket is preferred and
 wins when both fields are filled in, in which case the NodeId is dropped. A save with neither
@@ -303,18 +321,21 @@ reconnects immediately and continues the backoff if that attempt fails.
 
 From the moment a prompt is submitted — including while waiting for the assistant's first
 frame — the composer's primary action shows a square stop icon in place of the send arrow (↑),
-and `Escape` triggers the same action from anywhere in the window. The action stays enabled
-even when the field is empty; activating it with no submittable text sends nothing. The message
-field keeps focus and stays editable while a response is in flight, so the next message can be
-drafted; pressing `Enter` does not submit it until generation ends. Stopping closes the receive
-side of the prompt stream, releases the client's single-prompt lock immediately, and ignores
-every later frame from that request. The partial answer stays in the transcript with status
-`interrupted`, no error banner is shown, and the composer is available again right away.
+and `Escape` triggers the same action from anywhere in the window. Both apply only to the session
+on screen; other sessions keep streaming in the background. The action stays enabled even when
+the field is empty; activating it with no submittable text sends nothing. The message field keeps
+focus and stays editable while a response is in flight, so the next message can be drafted;
+pressing `Enter` does not submit it until that session's generation ends, and other sessions
+remain available. Stopping closes the receive side of that prompt stream, releases that
+session's lock immediately, and ignores every later frame from that request. The partial answer
+stays in the transcript with status `interrupted`, no error banner is shown, and the composer is
+available again right away.
 
 The Hermes turn may continue on the server after a stop; its output is discarded and never
 reaches the client. If a prompt sent immediately after a stop is rejected with `session_busy`,
 wait a moment and send it again. The client lock is already free; only the server's session slot
-is still settling.
+is still settling. Deletion is rejected only while the named session is generating; idle sessions
+can be deleted even when another session is streaming.
 
 ### Relay configuration
 
@@ -365,9 +386,10 @@ original as `*.corrupt-<timestamp>` and the affected session starts empty with a
 
 Renaming a session updates only its index metadata and sets `customTitle`; the timestamp and
 list position stay unchanged, and later first-message title derivation never overwrites the
-choice. Deleting a session removes its index entry and transcript. If it was active, the most
-recently updated remaining session becomes active; deleting the last session creates a fresh
-empty one, so history always keeps at least one session. A failed index write restores the
+choice. Deleting a session removes its index entry and transcript; deletion is blocked only when
+that session has a prompt in flight, not when another session is generating. If it was active,
+the most recently updated remaining session becomes active; deleting the last session creates a
+fresh empty one, so history always keeps at least one session. A failed index write restores the
 previous in-memory state and leaves the transcript intact.
 
 ## Security model
@@ -389,9 +411,9 @@ previous in-memory state and leaves the transcript intact.
   File permissions plus full-disk encryption are the local confidentiality boundary.
 - The Iroh endpoint is closed when the application quits, after pending history is flushed.
 - On Android the app requests only the Internet permission, renders through the system WebView,
-  and keeps identity and history in app-private storage. Suspending the app cancels an in-flight
-  prompt, flushes history, and closes the Iroh endpoint; no foreground service runs in the
-  background.
+  and keeps identity and history in app-private storage. Suspending the app cancels every
+  in-flight prompt, joins their tasks, flushes history, and closes the Iroh endpoint; no foreground
+  service runs in the background.
 
 ## Protocol summary
 
@@ -446,9 +468,44 @@ describe a tool call that the assistant is about to explain in its answer:
 - A tool frame before `start` or after the terminal frame is ignored. Calls that never match a
   line are discarded when the response ends.
 - Tool frames are presentation-only: the stored content is exactly the concatenated delta text,
-  and the terminal outcome is unchanged. The client renders a focusable progress row with a
-  tooltip for each matched line. A server that sends no tool frames produces the same text-only
-  transcript as before.
+  and the terminal outcome is unchanged. Ordinary calls render as focusable progress rows with
+  tooltips. The reserved `present` call renders an interactive block instead, as described below.
+  A server that sends no tool frames produces the same text-only transcript as before.
+
+### Interactive `present` blocks
+
+A `present` tool frame uses the same line association and storage as other tools, but its
+`arguments` are untrusted display data. The client renders a restricted declarative UI instead
+of a progress row or tooltip:
+
+```json
+{"type":"tool","name":"present","id":"present-1","arguments":{"_type":"Card","title":"Choose","children":[{"_type":"Text","value":"Continue?"},{"_type":"Button","label":"Yes","_action":{"type":"answer","value":"Yes"}}]}}
+```
+
+- The canonical payload is a flat component node using `_type`, optional props, and `children`.
+  `$type` and legacy `component` nodes are accepted too. The Iroh-channel plugin's
+  `{"content":"…","components":[…]}` wrapper is also accepted, including its lowercase `type`,
+  nested `props`, and text `content` dialect; the wrapper text becomes a `Text` child before the
+  components. A `present` call without a usable text-line association is rendered as a trailing
+  block (or fallback) rather than dropped.
+- Supported components are `Text`, `Card`, `Table`, `Chart`, `Form`, `Input`, `Select`,
+  `RadioGroup`, `CheckboxGroup`, `DatePicker`, `Slider`, and `Button`. Map, image, Markdown, HTML,
+  script, and network-resource components are not in the client vocabulary.
+- The encoded payload is limited to 256 KiB and nesting to 32 levels. Truncated, invalid,
+  oversized, or unrenderable payloads show a visible fallback. Unsupported component subtrees
+  are omitted while supported siblings remain visible.
+- Buttons dispatch their `_action`; a form submit adds the named control values under `$input`.
+  A successful action appends an ordinary user message in this exact wire form:
+  `⟨answer⟩{"tool":"present","id":"<toolCallId>","value":<answer>}`. The transcript and user-message
+  rail show a readable `Answered: …` summary instead of the marker.
+- Repeated actions are ignored, all controls are disabled while a response is running or after
+  their block is answered, and restored answer markers keep the matching block read-only after
+  restart. A missing tool-call id also disables the block and shows why it cannot submit an answer.
+- Rendering `present` is an app capability, not Hermes tool registration. The server plugin must
+  expose and register the tool with Hermes before the model can emit it. On Hermes hosts without
+  the required callable `ctx.register_tool` API, the plugin can still provide plain-text Iroh
+  behavior but leaves interactive blocks and the answer-marker hint disabled; the desktop app
+  cannot repair that server-side registration.
 
 ### Response metadata
 
@@ -476,10 +533,13 @@ A successful `done` frame may include `metadata` describing the turn. The server
 - The client stores recognized metadata with the completed assistant message, so the composer
   status survives session switches and restarts.
 - EOF before a terminal frame becomes a `connection-closed` error that mentions the allowlist.
-- A user-initiated stop closes the receive side of the active stream and adds no protocol frame.
-  Late `delta`, `done`, or `error` frames from that request are ignored, the single-prompt lock
-  is released immediately, and the partial message is stored as `interrupted`.
-- At most one prompt is in flight. A second submission is rejected as busy.
+- A user-initiated stop closes the receive side of that session's active stream and adds no
+  protocol frame. Late `delta`, `done`, or `error` frames from that request are ignored, that
+  session's lock is released immediately, and the partial message is stored as `interrupted`.
+- Each session allows one prompt in flight. A second submission in the same session is rejected
+  as busy, while prompts in different sessions run concurrently with independent terminals.
+- `prompt_cancel` accepts an optional `{"sessionId":"<id>"}` payload to cancel only that session;
+  without a payload it cancels every active request.
 - Connection reuse is attempted across prompts; if the server closes the connection, the next
   prompt reconnects before sending. While automatic reconnection is active, a closed connection
   is also re-established without waiting for the next prompt.
@@ -528,7 +588,7 @@ Matched tool calls are persisted with the assistant message as an additive optio
 | `startup reports an identity error` | `client.key` is unreadable or not 32 bytes. Restore the backup or deliberately delete it to create a new identity. |
 | Window does not start on Linux | Install the WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`) and a GTK-compatible desktop session. |
 | Settings will not save | A target is required and the ticket/NodeId must parse. If both fields are filled the ticket wins and the NodeId is dropped. The last valid settings remain active. |
-| `session_busy` after stopping | The server has not released its session slot yet. Wait a moment and send the prompt again; the client lock is already free. |
+| `session_busy` after stopping | The server has not released that session's slot yet. Wait a moment and send the prompt again; the client lock is already free. |
 | History notice after launch | A history file was invalid; it was preserved as `*.corrupt-*` and that session starts empty. |
 | Installer rejected for size | Every installer must be at most 25 MB. The release workflow fails instead of publishing an oversized asset. |
 | No Android asset for the device | Only an arm64 APK for Android 7.0 (API 24) and newer is published. 32-bit ARM and x86 devices are not supported. |
@@ -639,9 +699,10 @@ git tag --delete v0.2.1
 10. Stop the server and send another prompt. Expected: the request fails with a timeout or
     connection error, the user message remains marked failed, and the composer becomes
     available again.
-11. Create enough chats to overflow the session list, then resize the window to 800×600 and tab
-    through the sidebar **Settings** action, the settings page controls, the session list, message
-    copy buttons, and the composer. Expected: only the Sessions area scrolls; the brand and the
+11. Create enough chats to overflow the session list, then resize the window to 360×600 and cross
+    the 720/721 px boundary while a draft is present. Tab through the sidebar **Settings** action,
+    the settings page controls, the session list, message copy buttons, and the composer. Expected:
+    the draft survives, only the Sessions area scrolls; the brand and the
     connection-status/**Settings** footer stay anchored. Every control is reachable, focus is
     visible, and the connection state is conveyed by text in the settings status indicator and
     the window title as well as color.
@@ -651,7 +712,7 @@ git tag --delete v0.2.1
     `Collapse sidebar` and `Expand sidebar`. At 360 px and 720 px widths the sidebar starts as a
     drawer over a backdrop. With enough sessions to overflow, only the Sessions area scrolls while
     the drawer, brand, footer, and backdrop stay positioned; selecting a session or the backdrop
-    closes it. At 1180 px it starts expanded.
+    closes it. At 721 px and 1180 px it starts expanded.
 13. Start a long response, then choose the stop button; repeat with `Escape`. Expected: the
     primary action shows the square stop icon while generating, the partial answer stays visible and
     is marked interrupted, no error banner appears, and another prompt can be sent immediately.
@@ -671,7 +732,8 @@ git tag --delete v0.2.1
 17. Hover the `...` area at the end of a session row, focus it with the keyboard, and tap it in a
     touch-emulated viewport. Expected: **Rename** and **Delete** cross-fade into the same fixed
     slot, only one row is open at a time, `Escape` closes it and returns focus to the trigger, and
-    actions are unavailable while a response is generating.
+    the trigger and **Rename** stay available while responses generate. **Delete** is disabled
+    only on a row whose session is currently `Working`.
 18. Choose **Rename**, edit the prefilled title, and press `Enter`; try an empty title and `Escape`.
     Expected: empty input shows an inline message and stays open, cancel restores the old title,
     save updates the row immediately without reordering it, and the custom title survives the
@@ -681,7 +743,8 @@ git tag --delete v0.2.1
     **Cancel**, confirming removes the session and its transcript, deleting the active session
     selects the most recently updated remainder, deleting the last session creates a new empty
     chat, and focus moves to the newly active row. A failed delete keeps the row and shows a
-    warning.
+    warning. Deleting a session while it is `Working` is rejected; an idle session can be deleted
+    while another session generates.
 20. Open a conversation with at least three user messages and enough content to overflow the
     transcript, then hover, focus with `Tab`, and activate markers in the rail at the trailing
     edge. Expected: one short marker per user message appears in the gutter left of the scrollbar;
@@ -695,6 +758,26 @@ git tag --delete v0.2.1
     activation jumps immediately with no smooth scroll, the rail stays usable without covering
     message text at compact widths, and a dense conversation keeps every marker visible and
     focusable in order.
+22. With a Hermes host that supports `present` registration, request a card with a button and
+    activate it. Expected: the block appears without a tool progress row; one ordinary user
+    message is appended, the transcript and rail show `Answered: …`, and repeated clicks do
+    nothing. Restart and reopen the session: the block remains read-only.
+23. Submit a form with several named controls while its session is idle and then while another
+    session's response is running. Expected: the readable summary contains the submitted field
+    values, controls are disabled only while their own session is generating, and no raw answer
+    marker or tool id appears in the transcript or rail.
+24. Exercise truncated, invalid, unknown-only, and oversized `present` payloads with a protocol
+    test server. Expected: each shows a visible interactive-block fallback; surrounding Markdown,
+    the composer, and ordinary tool rows remain usable.
+25. On a Hermes host without the required tool-registration API, connect and send an ordinary
+    prompt. Expected: plain-text Iroh chat still works; the server does not claim interactive
+    `present` support, and the desktop app does not attempt to register the Hermes tool itself.
+26. Send a long response in one session, switch to another session, and send a second prompt.
+    Expected: both rows show `Working`, both transcripts keep streaming while hidden, unsent
+    drafts survive switching, and **New chat**, row selection, and **Rename** stay available.
+    Press `Escape` or use the stop button: only the session on screen stops; the other keeps its
+    badge. Let both finish, cancel one, and fail one with a protocol test server; each badge
+    disappears on its own terminal outcome.
 
 ### Android end-to-end checklist
 

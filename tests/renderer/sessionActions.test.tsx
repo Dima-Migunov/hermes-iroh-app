@@ -41,7 +41,7 @@ async function render(
   overrides: {
     sessions?: SessionSummary[]
     activeSessionId?: string | null
-    disabled?: boolean
+    workingSessionIds?: ReadonlySet<string>
   } = {},
 ): Promise<void> {
   if (!container) {
@@ -54,7 +54,7 @@ async function render(
       <SessionList
         sessions={overrides.sessions ?? [sessionA, sessionB]}
         activeSessionId={overrides.activeSessionId ?? 'session-a'}
-        disabled={overrides.disabled ?? false}
+        workingSessionIds={overrides.workingSessionIds ?? new Set()}
         onCreate={() => undefined}
         onSelect={() => undefined}
         onRename={async () => true}
@@ -193,26 +193,53 @@ describe('session action reveal', () => {
   })
 })
 
-describe('disabled session actions', () => {
-  it('closes an open row when generation disables the actions', async () => {
-    await click(element('.session-actions-trigger'))
+describe('working session actions', () => {
+  it('keeps the trigger and rename available while a session works', async () => {
+    await render({ workingSessionIds: new Set(['session-a']) })
+
+    const triggers = [
+      ...container!.querySelectorAll<HTMLButtonElement>('.session-actions-trigger'),
+    ]
+    expect(triggers[0]!.disabled).toBe(false)
+    expect(triggers[1]!.disabled).toBe(false)
+    await act(async () => triggers[0]!.focus())
+
+    const renames = [
+      ...container!.querySelectorAll<HTMLButtonElement>('[aria-label="Rename session"]'),
+    ]
+    expect(renames[0]!.disabled).toBe(false)
+    expect(renames[1]!.disabled).toBe(false)
     expect(openCount()).toBe(1)
-
-    await render({ disabled: true })
-
-    expect(openCount()).toBe(0)
+    expect(
+      container!.querySelector<HTMLButtonElement>('.new-chat-button')?.disabled,
+    ).toBe(false)
   })
 
-  it('does not open and disables every action while generating', async () => {
-    await render({ disabled: true })
+  it('disables delete only for the working row and does not open its confirmation', async () => {
+    await render({ workingSessionIds: new Set(['session-a']) })
 
-    const trigger = element<HTMLButtonElement>('.session-actions-trigger')
-    expect(trigger.disabled).toBe(true)
-    await act(async () => trigger.focus())
-    await pointerEnter(actionAreas()[0]!)
+    const workArea = actionAreas()[0]!
+    const idleArea = actionAreas()[1]!
+    await pointerEnter(workArea)
+    const workDelete = workArea.querySelector<HTMLButtonElement>('[aria-label="Delete session"]')!
+    expect(workDelete.disabled).toBe(true)
+    await click(workDelete)
+    expect(container?.querySelector('.session-delete-confirm')).toBeNull()
 
-    expect(openCount()).toBe(0)
-    expect(element<HTMLButtonElement>('[aria-label="Rename session"]').disabled).toBe(true)
-    expect(element<HTMLButtonElement>('[aria-label="Delete session"]').disabled).toBe(true)
+    await pointerEnter(idleArea)
+    const idleDelete = idleArea.querySelector<HTMLButtonElement>('[aria-label="Delete session"]')!
+    expect(idleDelete.disabled).toBe(false)
+  })
+
+  it('removes the delete block when the session stops working', async () => {
+    await render({ workingSessionIds: new Set(['session-a']) })
+    expect(
+      actionAreas()[0]!.querySelector<HTMLButtonElement>('[aria-label="Delete session"]')!.disabled,
+    ).toBe(true)
+
+    await render({ workingSessionIds: new Set() })
+    expect(
+      actionAreas()[0]!.querySelector<HTMLButtonElement>('[aria-label="Delete session"]')!.disabled,
+    ).toBe(false)
   })
 })

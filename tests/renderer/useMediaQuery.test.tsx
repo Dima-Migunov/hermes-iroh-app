@@ -116,4 +116,26 @@ describe('useMediaQuery', () => {
     expect(second.listenerCount).toBe(1)
     expect(container?.textContent).toBe('wide')
   })
+
+  it('keeps the 720 px compact query in sync across repeated boundary crossings', () => {
+    const mediaQueryList = new FakeMediaQueryList('(max-width: 720px)', true)
+    const matchMedia = vi.fn(() => mediaQueryList)
+    vi.stubGlobal('matchMedia', matchMedia)
+
+    renderProbe()
+    expect(container?.textContent).toBe('compact')
+
+    // 721 px is outside max-width: 720px; 720 px is inside it.
+    act(() => mediaQueryList.setMatches(false))
+    expect(container?.textContent).toBe('wide')
+
+    act(() => mediaQueryList.setMatches(true))
+    expect(container?.textContent).toBe('compact')
+
+    act(() => mediaQueryList.setMatches(false))
+    expect(container?.textContent).toBe('wide')
+
+    expect(matchMedia).toHaveBeenCalledWith('(max-width: 720px)')
+    expect(mediaQueryList.listenerCount).toBe(1)
+  })
 })

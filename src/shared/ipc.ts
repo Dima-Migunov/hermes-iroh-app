@@ -17,6 +17,10 @@ export interface PromptSubmissionResult {
   requestId: string
 }
 
+export interface PromptCancelTarget {
+  sessionId: string
+}
+
 export interface IpcApi {
   getIdentity(): Promise<{ nodeId: string }>
   getConfig(): Promise<ClientConfig>
@@ -33,7 +37,7 @@ export interface IpcApi {
   getActiveSession(): Promise<SessionSnapshot>
   getNotices(): Promise<AppNotice[]>
   sendPrompt(input: PromptSubmission): Promise<PromptSubmissionResult>
-  cancelPrompt(): Promise<boolean>
+  cancelPrompt(target?: PromptCancelTarget): Promise<boolean>
   copyText(text: string): Promise<void>
   onPromptEvent(handler: (event: PromptEvent) => void): () => void
   onConnectionStatus(handler: (status: ConnectionStatus) => void): () => void

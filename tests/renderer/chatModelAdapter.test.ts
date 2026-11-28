@@ -1,0 +1,326 @@
+import {
+  fromThreadMessageLike,
+  type ChatModelRunOptions,
+  type ChatModelRunResult,
+} from '@assistant-ui/react'
+import type { IpcApi } from '@shared/ipc'
+import type { PromptEvent } from '@shared/protocol'
+import { describe, expect, it, vi } from 'vitest'
+import { createChatModelAdapter } from '@renderer/chatModelAdapter'
+import { fromThreadMessages } from '@renderer/threadMessages'
+
+type PromptBridge = Pick<IpcApi, 'sendPrompt' | 'cancelPrompt' | 'onPromptEvent'>
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+function fakeBridge() {
+  let handler: ((event: PromptEvent) => void) | null = null
+  const unsubscribe = vi.fn()
+  const sendPrompt = vi.fn<PromptBridge['sendPrompt']>()
+  const cancelPrompt = vi.fn<PromptBridge['cancelPrompt']>()
+  const onPromptEvent = vi.fn<PromptBridge['onPromptEvent']>((next) => {
+    handler = next
+    return unsubscribe
+  })
+  const api: PromptBridge = { sendPrompt, cancelPrompt, onPromptEvent }
+
+  return {
+    api,
+    sendPrompt,
+    cancelPrompt,
+    unsubscribe,
+    emit(event: PromptEvent): void {
+      if (!handler) throw new Error('The prompt listener was not registered.')
+      handler(event)
+    },
+  }
+}
+
+function runOptions(
+  text = 'hello',
+  abortSignal = new AbortController().signal,
+): ChatModelRunOptions {
+  const user = fromThreadMessageLike(
+    { role: 'user', id: 'user-1', content: text },
+    'user-1',
+    { type: 'complete', reason: 'unknown' },
+  )
+  return {
+    messages: [user],
+    runConfig: {},
+    abortSignal,
+    context: {} as ChatModelRunOptions['context'],
+    unstable_getMessage: () => user,
+  }
+}
+
+async function collect(
+  stream: AsyncGenerator<ChatModelRunResult, void>,
+): Promise<ChatModelRunResult[]> {
+  const updates: ChatModelRunResult[] = []
+  for await (const update of stream) updates.push(update)
+  return updates
+}
+
+describe('createChatModelAdapter', () => {
+  it('subscribes before send and yields cumulative text through done', async () => {
+    const bridge = fakeBridge()
+    const submission = deferred<{ requestId: string }>()
+    bridge.sendPrompt.mockReturnValue(submission.promise)
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const stream = adapter.run(runOptions())
+    const first = stream.next()
+
+    bridge.emit({ requestId: 'request-1', type: 'start', sessionId: 'session-a' })
+    bridge.emit({ requestId: 'request-1', type: 'delta', content: 'hel' })
+    bridge.emit({ requestId: 'request-1', type: 'delta', content: 'lo' })
+    bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
+    submission.resolve({ requestId: 'request-1' })
+
+    const firstResult = await first
+    expect(firstResult.done).toBe(false)
+    const updates = [firstResult.value as ChatModelRunResult]
+    for await (const update of stream) updates.push(update)
+
+    expect(bridge.sendPrompt).toHaveBeenCalledWith({ sessionId: 'session-a', text: 'hello' })
+    expect(updates).toEqual([
+      { content: [], status: { type: 'running' } },
+      { content: [{ type: 'text', text: 'hel' }], status: { type: 'running' } },
+      { content: [{ type: 'text', text: 'hello' }], status: { type: 'running' } },
+      {
+        content: [{ type: 'text', text: 'hello' }],
+        status: { type: 'complete', reason: 'stop' },
+      },
+    ])
+    expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('preserves response metadata on the completed turn', async () => {
+    const bridge = fakeBridge()
+    bridge.sendPrompt.mockResolvedValue({ requestId: 'request-1' })
+    const metadata = {
+      schema: 1,
+      generated_at: '2026-11-28T12:00:00Z',
+      latency_ms: 42,
+      model: 'hermes',
+      usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+    }
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const updatesPromise = collect(adapter.run(runOptions()))
+
+    bridge.emit({ requestId: 'request-1', type: 'delta', content: 'answer' })
+    bridge.emit({
+      requestId: 'request-1',
+      type: 'done',
+      sessionId: 'session-a',
+      metadata,
+    })
+
+    expect((await updatesPromise).at(-1)).toEqual({
+      content: [{ type: 'text', text: 'answer' }],
+      status: { type: 'complete', reason: 'stop' },
+      metadata: { custom: metadata },
+    })
+  })
+
+  it('inserts tool parts after their text line and preserves tool arrival order', async () => {
+    const bridge = fakeBridge()
+    bridge.sendPrompt.mockResolvedValue({ requestId: 'request-1' })
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const updatesPromise = collect(adapter.run(runOptions()))
+
+    bridge.emit({ requestId: 'request-1', type: 'delta', content: 'before\n' })
+    bridge.emit({
+      requestId: 'request-1',
+      type: 'tool',
+      sessionId: 'session-a',
+      id: 'call-1',
+      name: 'search',
+      arguments: { query: 'docs' },
+      truncated: false,
+      lineIndex: 0,
+    })
+    bridge.emit({
+      requestId: 'request-1',
+      type: 'tool',
+      sessionId: 'session-a',
+      id: 'call-2',
+      name: 'fetch',
+      arguments: { url: 'https://example.com' },
+      truncated: true,
+      lineIndex: 0,
+    })
+    bridge.emit({ requestId: 'request-1', type: 'delta', content: 'after\n' })
+    bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
+
+    const updates = await updatesPromise
+    expect(updates.at(-1)).toEqual({
+      content: [
+        { type: 'text', text: 'before\n' },
+        {
+          type: 'tool-call',
+          toolCallId: 'call-1',
+          toolName: 'search',
+          args: { query: 'docs' },
+          argsText: '{"query":"docs"}',
+          providerMetadata: { hermes: { lineIndex: 0, truncated: false } },
+        },
+        {
+          type: 'tool-call',
+          toolCallId: 'call-2',
+          toolName: 'fetch',
+          args: { url: 'https://example.com' },
+          argsText: '{"url":"https://example.com"}',
+          providerMetadata: { hermes: { lineIndex: 0, truncated: true } },
+        },
+        { type: 'text', text: 'after\n' },
+      ],
+      status: { type: 'complete', reason: 'stop' },
+    })
+  })
+
+  it('keeps a server-missing tool id missing after a live snapshot conversion', async () => {
+    const bridge = fakeBridge()
+    bridge.sendPrompt.mockResolvedValue({ requestId: 'request-1' })
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const updatesPromise = collect(adapter.run(runOptions()))
+
+    bridge.emit({
+      requestId: 'request-1',
+      type: 'tool',
+      sessionId: 'session-a',
+      name: 'present',
+      arguments: { _type: 'Button', label: 'Yes' },
+      truncated: false,
+      lineIndex: 0,
+    })
+    bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
+
+    const update = (await updatesPromise).at(-1)!
+    expect(update.content?.[0]).toMatchObject({
+      providerMetadata: { hermes: { idMissing: true } },
+    })
+    const restored = fromThreadMessages([
+      {
+        id: 'assistant-1',
+        role: 'assistant',
+        content: update.content ?? [],
+        status: update.status,
+        createdAt: new Date('2026-01-01T00:00:00.000Z'),
+      },
+    ])
+    expect(restored[0]?.toolCalls?.[0]?.id).toBeUndefined()
+  })
+
+  it('finishes a cancelled turn without an error', async () => {
+    const bridge = fakeBridge()
+    bridge.sendPrompt.mockResolvedValue({ requestId: 'request-1' })
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const updatesPromise = collect(adapter.run(runOptions()))
+
+    bridge.emit({ requestId: 'request-1', type: 'delta', content: 'partial' })
+    bridge.emit({ requestId: 'request-1', type: 'cancelled', sessionId: 'session-a' })
+
+    const updates = await updatesPromise
+    expect(updates.at(-1)).toEqual({
+      content: [{ type: 'text', text: 'partial' }],
+      status: { type: 'incomplete', reason: 'cancelled' },
+    })
+    expect(bridge.cancelPrompt).not.toHaveBeenCalled()
+    expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('throws backend errors with their code and unsubscribes', async () => {
+    const bridge = fakeBridge()
+    bridge.sendPrompt.mockResolvedValue({ requestId: 'request-1' })
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const updatesPromise = collect(adapter.run(runOptions()))
+
+    bridge.emit({
+      requestId: 'request-1',
+      type: 'error',
+      sessionId: 'session-a',
+      code: 'network',
+      message: 'connection closed',
+    })
+
+    await expect(updatesPromise).rejects.toMatchObject({
+      message: 'connection closed',
+      code: 'network',
+    })
+    expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('cancels the backend prompt when the run is aborted', async () => {
+    const bridge = fakeBridge()
+    bridge.cancelPrompt.mockResolvedValue(true)
+    bridge.sendPrompt.mockResolvedValue({ requestId: 'request-1' })
+    const controller = new AbortController()
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const stream = adapter.run(runOptions('hello', controller.signal))
+    const first = stream.next()
+
+    bridge.emit({ requestId: 'request-1', type: 'delta', content: 'partial' })
+    expect((await first).value).toEqual({
+      content: [{ type: 'text', text: 'partial' }],
+      status: { type: 'running' },
+    })
+
+    controller.abort()
+    expect((await stream.next()).value).toEqual({
+      content: [{ type: 'text', text: 'partial' }],
+      status: { type: 'incomplete', reason: 'cancelled' },
+    })
+    expect((await stream.next()).done).toBe(true)
+    expect(bridge.cancelPrompt).toHaveBeenCalledOnce()
+    expect(bridge.cancelPrompt).toHaveBeenCalledWith({ sessionId: 'session-a' })
+    expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('does not submit a pre-aborted run', async () => {
+    const bridge = fakeBridge()
+    bridge.cancelPrompt.mockResolvedValue(true)
+    const controller = new AbortController()
+    controller.abort()
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+
+    const updates = await collect(adapter.run(runOptions('hello', controller.signal)))
+
+    expect(updates).toEqual([
+      { content: [], status: { type: 'incomplete', reason: 'cancelled' } },
+    ])
+    expect(bridge.sendPrompt).not.toHaveBeenCalled()
+    expect(bridge.cancelPrompt).not.toHaveBeenCalled()
+    expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('waits for submission before cancelling an aborted run', async () => {
+    const bridge = fakeBridge()
+    const submission = deferred<{ requestId: string }>()
+    bridge.sendPrompt.mockReturnValue(submission.promise)
+    bridge.cancelPrompt.mockResolvedValue(true)
+    const controller = new AbortController()
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const stream = adapter.run(runOptions('hello', controller.signal))
+    const first = stream.next()
+
+    controller.abort()
+    expect(bridge.cancelPrompt).not.toHaveBeenCalled()
+    submission.resolve({ requestId: 'request-1' })
+
+    expect((await first).value).toEqual({
+      content: [],
+      status: { type: 'incomplete', reason: 'cancelled' },
+    })
+    expect((await stream.next()).done).toBe(true)
+    expect(bridge.cancelPrompt).toHaveBeenCalledOnce()
+    expect(bridge.cancelPrompt).toHaveBeenCalledWith({ sessionId: 'session-a' })
+    expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+  })
+})

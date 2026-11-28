@@ -177,7 +177,14 @@ const api: IpcApi = {
       payload: requirePromptSubmission(input),
     }),
 
-  cancelPrompt: async () => call<boolean>('prompt_cancel'),
+  cancelPrompt: async (target) => {
+    if (target === undefined) {
+      return call<boolean>('prompt_cancel')
+    }
+    return call<boolean>('prompt_cancel', {
+      payload: { sessionId: requireNonEmptyString(target.sessionId, 'cancel.sessionId') },
+    })
+  },
 
   copyText: async (text: string) => {
     await call('clipboard_write', { text: requireString(text, 'text') })

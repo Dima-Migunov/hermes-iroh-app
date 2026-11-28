@@ -14,6 +14,7 @@ import rehypeSanitize from 'rehype-sanitize'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
 import type { StoredMessage, ToolCall } from '@shared/protocol'
+import { answerMessageSummary } from '../answerMessage'
 import {
   TOOLTIP_MARGIN_PX,
   TOOLTIP_MAX_WIDTH_PX,
@@ -27,14 +28,26 @@ import {
   formatToolArguments,
 } from '../toolCalls'
 import { CopyButton } from './CopyButton'
+import { PresentBlock } from './PresentBlock'
 
 interface MessageItemProps {
   message: StoredMessage
+  generating?: boolean
+  answeredPresentIds?: ReadonlySet<string>
   onCopy: (text: string) => Promise<void>
+  onAnswer?: (toolCallId: string, value: unknown) => boolean
 }
 
 const REMARK_PLUGINS: MarkdownOptions['remarkPlugins'] = [remarkGfm, remarkBreaks]
 const REHYPE_PLUGINS: MarkdownOptions['rehypePlugins'] = [rehypeSanitize, rehypeHighlight]
+const MARKDOWN_COMPONENTS: MarkdownOptions['components'] = {
+  pre: ({ children }) => <pre className="markdown-code-block">{children}</pre>,
+  table: ({ children }) => (
+    <div className="markdown-table-wrap">
+      <table>{children}</table>
+    </div>
+  ),
+}
 
 const TIME_FORMAT = new Intl.DateTimeFormat(undefined, {
   hour: '2-digit',
@@ -82,20 +95,36 @@ function ToolProgressLine({ call, text, open, onOpen, onClose }: ToolProgressLin
     if (!row || !tooltip) return
 
     const shell = row.closest('.transcript-shell')
-    const viewport = shell?.getBoundingClientRect() ?? fallbackViewport()
-    const availableWidth = Math.max(
-      0,
-      viewport.right - viewport.left - TOOLTIP_MARGIN_PX * 2,
-    )
-    // Constrain the width before measuring so wrapped height, not the
-    // unwrapped single-line height, decides which side the card fits on.
-    tooltip.style.maxWidth = `${Math.min(TOOLTIP_MAX_WIDTH_PX, availableWidth)}px`
-    setPlacement(
-      placeTooltip(row.getBoundingClientRect(), viewport, {
-        width: tooltip.offsetWidth,
-        height: tooltip.offsetHeight,
-      }),
-    )
+    const updatePlacement = (): void => {
+      const viewport = shell?.getBoundingClientRect() ?? fallbackViewport()
+      const availableWidth = Math.max(
+        0,
+        viewport.right - viewport.left - TOOLTIP_MARGIN_PX * 2,
+      )
+      // Constrain the width before measuring so wrapped height, not the
+      // unwrapped single-line height, decides which side the card fits on.
+      tooltip.style.maxWidth = `${Math.min(TOOLTIP_MAX_WIDTH_PX, availableWidth)}px`
+      const previousMaxHeight = tooltip.style.maxHeight
+      tooltip.style.maxHeight = 'none'
+      const height = tooltip.offsetHeight
+      tooltip.style.maxHeight = previousMaxHeight
+      setPlacement(
+        placeTooltip(row.getBoundingClientRect(), viewport, {
+          width: tooltip.offsetWidth,
+          height,
+        }),
+      )
+    }
+
+    updatePlacement()
+    const observer =
+      shell && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updatePlacement) : null
+    if (shell) observer?.observe(shell)
+    window.addEventListener('resize', updatePlacement)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', updatePlacement)
+    }
   }, [open])
 
   useEffect(() => {
@@ -175,8 +204,17 @@ function ToolProgressLine({ call, text, open, onOpen, onClose }: ToolProgressLin
   )
 }
 
-export const MessageItem = memo(function MessageItem({ message, onCopy }: MessageItemProps) {
+export const MessageItem = memo(function MessageItem({
+  message,
+  generating = false,
+  answeredPresentIds,
+  onCopy,
+  onAnswer,
+}: MessageItemProps) {
   const isUser = message.role === 'user'
+  const displayContent = isUser
+    ? (answerMessageSummary(message.content) ?? message.content)
+    : message.content
   const segments = useMemo(
     () => (isUser ? [] : buildMessageSegments(message.content, message.toolCalls)),
     [isUser, message.content, message.toolCalls],
@@ -203,10 +241,23 @@ export const MessageItem = memo(function MessageItem({ message, onCopy }: Messag
           {segments.map((segment, index) =>
             segment.kind === 'markdown' ? (
               <div className="markdown" key={`markdown-${index}`}>
-                <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
+                <ReactMarkdown
+                  remarkPlugins={REMARK_PLUGINS}
+                  rehypePlugins={REHYPE_PLUGINS}
+                  components={MARKDOWN_COMPONENTS}
+                >
                   {segment.content}
                 </ReactMarkdown>
               </div>
+            ) : segment.call.name === 'present' ? (
+              <PresentBlock
+                key={`tool-${segment.lineIndex}-${segment.call.id ?? index}`}
+                call={segment.call}
+                generating={generating}
+                answered={segment.call.id ? answeredPresentIds?.has(segment.call.id) : false}
+                status={message.status === 'streaming' ? 'streaming' : 'done'}
+                onAnswer={onAnswer}
+              />
             ) : (
               <ToolProgressLine
                 key={`tool-${segment.lineIndex}-${segment.call.id ?? index}`}
@@ -223,8 +274,12 @@ export const MessageItem = memo(function MessageItem({ message, onCopy }: Messag
         </div>
       ) : (
         <div className="markdown">
-          <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
-            {message.content}
+          <ReactMarkdown
+            remarkPlugins={REMARK_PLUGINS}
+            rehypePlugins={REHYPE_PLUGINS}
+            components={MARKDOWN_COMPONENTS}
+          >
+            {displayContent}
           </ReactMarkdown>
         </div>
       )}

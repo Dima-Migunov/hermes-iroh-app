@@ -1,4 +1,4 @@
-import type { WheelEvent } from 'react'
+import { useMemo, type WheelEvent } from 'react'
 import type { StoredMessage } from '@shared/protocol'
 import { useTranscriptScroll } from '../useTranscriptScroll'
 import { useUserMessageRail } from '../useUserMessageRail'
@@ -9,10 +9,30 @@ interface TranscriptProps {
   messages: StoredMessage[]
   generating: boolean
   sessionId: string | null
+  answeredPresentIds?: ReadonlySet<string>
   onCopy: (text: string) => Promise<void>
+  onAnswer?: (toolCallId: string, value: unknown) => boolean
 }
 
-export function Transcript({ messages, generating, sessionId, onCopy }: TranscriptProps) {
+export function Transcript({
+  messages,
+  generating,
+  sessionId,
+  answeredPresentIds,
+  onCopy,
+  onAnswer,
+}: TranscriptProps) {
+  const visibleMessages = useMemo(
+    () =>
+      messages.filter(
+        (message) =>
+          message.role !== 'assistant' ||
+          message.status === 'streaming' ||
+          message.content.length > 0 ||
+          (message.toolCalls?.length ?? 0) > 0,
+      ),
+    [messages],
+  )
   const {
     containerRef,
     contentRef,
@@ -21,9 +41,9 @@ export function Transcript({ messages, generating, sessionId, onCopy }: Transcri
     hasUnseenActivity,
     returnToLatest,
     jumpToMessage,
-  } = useTranscriptScroll(messages, sessionId)
+  } = useTranscriptScroll(visibleMessages, sessionId)
   const { markers, railRight, railHeight } = useUserMessageRail(
-    messages,
+    visibleMessages,
     sessionId,
     containerRef,
     contentRef,
@@ -61,15 +81,22 @@ export function Transcript({ messages, generating, sessionId, onCopy }: Transcri
         aria-busy={generating}
       >
         <div className="transcript-content" ref={contentRef}>
-          {messages.length === 0 ? (
+          {visibleMessages.length === 0 ? (
             <div className="empty-state">
               <h2>No messages yet</h2>
               <p>Connect to the server, then start the conversation below.</p>
             </div>
           ) : (
             <ol className="message-list">
-              {messages.map((message) => (
-                <MessageItem key={message.id} message={message} onCopy={onCopy} />
+              {visibleMessages.map((message) => (
+                <MessageItem
+                  key={message.id}
+                  message={message}
+                  generating={generating}
+                  answeredPresentIds={answeredPresentIds}
+                  onCopy={onCopy}
+                  onAnswer={onAnswer}
+                />
               ))}
             </ol>
           )}

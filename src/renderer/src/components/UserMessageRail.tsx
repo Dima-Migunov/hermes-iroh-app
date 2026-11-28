@@ -6,13 +6,13 @@ import type {
 import {
   RAIL_MARKER_HEIGHT_PX,
   TOOLTIP_MARGIN_PX,
+  TOOLTIP_MAX_HEIGHT_RATIO,
   clampTooltipTop,
 } from '../transcriptGeometry'
 
 const RAIL_WIDTH_PX = 16
 const TOOLTIP_GAP_PX = 8
 const TOOLTIP_MAX_WIDTH_PX = 360
-const TOOLTIP_MIN_WIDTH_PX = 160
 
 export interface RailMarker {
   id: string
@@ -32,6 +32,7 @@ interface UserMessageRailProps {
 interface TooltipLayout {
   top: number
   maxWidth: number
+  maxHeight: number
 }
 
 type InputModality = 'pointer' | 'keyboard'
@@ -80,20 +81,45 @@ export function UserMessageRail({
       return
     }
     const shell = nav.parentElement ?? nav
-    const availableWidth = Math.max(
-      TOOLTIP_MIN_WIDTH_PX,
-      shell.clientWidth - railRight - RAIL_WIDTH_PX - TOOLTIP_GAP_PX,
-    )
-    setTooltipLayout({
-      top: clampTooltipTop(
-        active.top + RAIL_MARKER_HEIGHT_PX / 2,
-        element.offsetHeight,
-        shell.clientHeight,
-        TOOLTIP_MARGIN_PX,
-      ),
-      maxWidth: Math.min(TOOLTIP_MAX_WIDTH_PX, availableWidth),
-    })
-  }, [active, railRight])
+    const updateLayout = (): void => {
+      const availableWidth = Math.max(
+        0,
+        shell.clientWidth - railRight - RAIL_WIDTH_PX - TOOLTIP_GAP_PX - TOOLTIP_MARGIN_PX,
+      )
+      const maxWidth = Math.min(TOOLTIP_MAX_WIDTH_PX, availableWidth)
+      const maxHeight = Math.max(
+        0,
+        Math.min(
+          shell.clientHeight * TOOLTIP_MAX_HEIGHT_RATIO,
+          shell.clientHeight - TOOLTIP_MARGIN_PX * 2,
+        ),
+      )
+      // Apply the bounds before measuring so wrapped height and the short-chat
+      // limit determine the final vertical position.
+      element.style.maxWidth = `${maxWidth}px`
+      element.style.maxHeight = `${maxHeight}px`
+      setTooltipLayout({
+        top: clampTooltipTop(
+          active.top + RAIL_MARKER_HEIGHT_PX / 2,
+          element.offsetHeight,
+          shell.clientHeight,
+          TOOLTIP_MARGIN_PX,
+        ),
+        maxWidth,
+        maxHeight,
+      })
+    }
+
+    updateLayout()
+    const observer =
+      typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(updateLayout)
+    observer?.observe(shell)
+    window.addEventListener('resize', updateLayout)
+    return () => {
+      observer?.disconnect()
+      window.removeEventListener('resize', updateLayout)
+    }
+  }, [active, railHeight, railRight])
 
   if (markers.length === 0) return null
 
@@ -165,6 +191,7 @@ export function UserMessageRail({
           style={{
             top: tooltipLayout ? `${tooltipLayout.top}px` : undefined,
             maxWidth: tooltipLayout ? `${tooltipLayout.maxWidth}px` : undefined,
+            maxHeight: tooltipLayout ? `${tooltipLayout.maxHeight}px` : undefined,
             visibility: tooltipLayout ? 'visible' : 'hidden',
           }}
         >

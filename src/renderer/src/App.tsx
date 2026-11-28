@@ -1,30 +1,79 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { getVersion } from '@tauri-apps/api/app'
-import { Composer } from './components/Composer'
+import type { StoredMessage } from '@shared/protocol'
 import { SettingsPage } from './components/SettingsPage'
+import { SessionWorkspace } from './components/SessionWorkspace'
 import { Sidebar } from './components/Sidebar'
-import { Transcript } from './components/Transcript'
-import { isCancelKey } from './composer'
 import { formatWindowTitle } from './connection'
 import { useChatController } from './useChatController'
 import { useMediaQuery } from './useMediaQuery'
 import { useSidebarState } from './useSidebarState'
 
 type ActiveView = 'chat' | 'settings'
+type FocusTarget = 'toggle' | 'composer' | 'settings'
 
 const COMPACT_BREAKPOINT = '(max-width: 720px)'
+const NO_MESSAGES: StoredMessage[] = []
 
 export default function App() {
   const chat = useChatController()
-  const { state, cancelPrompt } = chat
+  const { state } = chat
+  const [visitedSessionIds, setVisitedSessionIds] = useState<string[]>([])
+  const [workingSessionIds, setWorkingSessionIds] = useState<ReadonlySet<string>>(() => new Set())
+
+  useEffect(() => {
+    const sessionId = state.activeSessionId
+    if (!sessionId) return
+    setVisitedSessionIds((current) =>
+      current.includes(sessionId) ? current : [...current, sessionId],
+    )
+  }, [state.activeSessionId])
+
+  useEffect(() => {
+    const existing = new Set(state.sessions.map((session) => session.id))
+    setVisitedSessionIds((current) => {
+      const next = current.filter((id) => existing.has(id))
+      return next.length === current.length ? current : next
+    })
+  }, [state.sessions])
+
+  const handleWorkingChange = useCallback((sessionId: string, working: boolean): void => {
+    setWorkingSessionIds((current) => {
+      if (current.has(sessionId) === working) return current
+      const next = new Set(current)
+      if (working) next.add(sessionId)
+      else next.delete(sessionId)
+      return next
+    })
+  }, [])
+
   const [activeView, setActiveView] = useState<ActiveView>('chat')
   const [version, setVersion] = useState<string | null>(null)
   const compact = useMediaQuery(COMPACT_BREAKPOINT)
   const sidebar = useSidebarState(compact)
   const settingsButtonRef = useRef<HTMLButtonElement>(null)
+  const settingsHeadingRef = useRef<HTMLHeadingElement>(null)
   const sidebarToggleRef = useRef<HTMLButtonElement>(null)
+  const composerInputRef = useRef<HTMLTextAreaElement>(null)
   const returnFocusToSettingsRef = useRef(false)
+  const focusIntentRef = useRef<FocusTarget | null>(null)
+  const [focusRequest, setFocusRequest] = useState(0)
   const wasExpandedRef = useRef(sidebar.expanded)
+
+  const existingSessionIds = new Set(state.sessions.map((session) => session.id))
+  const workspaceIds = visitedSessionIds.filter((id) => existingSessionIds.has(id))
+  if (
+    state.activeSessionId &&
+    existingSessionIds.has(state.activeSessionId) &&
+    !workspaceIds.includes(state.activeSessionId)
+  ) {
+    workspaceIds.push(state.activeSessionId)
+  }
+
+  const requestFocus = useCallback((target: FocusTarget): void => {
+    focusIntentRef.current = target
+    setFocusRequest((request) => request + 1)
+  }, [])
 
   useEffect(() => {
     let active = true
@@ -52,23 +101,24 @@ export default function App() {
   useEffect(() => {
     const wasExpanded = wasExpandedRef.current
     wasExpandedRef.current = sidebar.expanded
-    if (wasExpanded && !sidebar.expanded) {
-      sidebarToggleRef.current?.focus()
+    if (wasExpanded && !sidebar.expanded && compact && !focusIntentRef.current) {
+      requestFocus('toggle')
     }
-  }, [sidebar.expanded])
+  }, [compact, sidebar.expanded, requestFocus])
 
   useEffect(() => {
-    if (!state.generating) return
-
-    const handleKeyDown = (event: KeyboardEvent): void => {
-      if (!isCancelKey({ key: event.key, isComposing: event.isComposing })) return
-      event.preventDefault()
-      void cancelPrompt()
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [state.generating, cancelPrompt])
+    const target = focusIntentRef.current
+    if (!target) return
+    const element =
+      target === 'toggle'
+        ? sidebarToggleRef.current
+        : target === 'composer'
+          ? composerInputRef.current
+          : settingsHeadingRef.current
+    if (!element) return
+    element.focus()
+    focusIntentRef.current = null
+  }, [activeView, focusRequest, state.activeSessionId])
 
   const closeSettings = useCallback((): void => {
     returnFocusToSettingsRef.current = true
@@ -76,23 +126,31 @@ export default function App() {
   }, [])
 
   const openSettings = useCallback((): void => {
+    requestFocus('settings')
     sidebar.close()
     setActiveView('settings')
-  }, [sidebar])
+  }, [requestFocus, sidebar])
+
+  const handleToggle = useCallback((): void => {
+    if (sidebar.expanded) requestFocus('toggle')
+    sidebar.toggle()
+  }, [requestFocus, sidebar])
 
   const handleSessionCreate = useCallback((): void => {
+    focusIntentRef.current = 'composer'
     sidebar.close()
     setActiveView('chat')
-    void chat.createSession()
-  }, [sidebar, chat])
+    void chat.createSession().then(() => requestFocus('composer'))
+  }, [requestFocus, sidebar, chat])
 
   const handleSessionSelect = useCallback(
     (id: string): void => {
+      focusIntentRef.current = 'composer'
       sidebar.close()
       setActiveView('chat')
-      void chat.activateSession(id)
+      void chat.activateSession(id).then(() => requestFocus('composer'))
     },
-    [sidebar, chat],
+    [requestFocus, sidebar, chat],
   )
 
   const handleSessionRename = useCallback(
@@ -105,10 +163,10 @@ export default function App() {
     [chat],
   )
 
-  const handleSessionBackdrop = useCallback((): void => sidebar.close(), [sidebar])
-  const handleCancel = useCallback((): void => {
-    void cancelPrompt()
-  }, [cancelPrompt])
+  const handleSessionBackdrop = useCallback((): void => {
+    requestFocus('toggle')
+    sidebar.close()
+  }, [requestFocus, sidebar])
 
   return (
     <div className={`app${compact ? ' app--compact' : ''}`}>
@@ -117,12 +175,12 @@ export default function App() {
         compact={compact}
         sessions={state.sessions}
         activeSessionId={state.activeSessionId}
-        disabled={state.generating}
+        workingSessionIds={workingSessionIds}
         version={version}
         status={state.connection}
         toggleRef={sidebarToggleRef}
         settingsButtonRef={settingsButtonRef}
-        onToggle={sidebar.toggle}
+        onToggle={handleToggle}
         onCreate={handleSessionCreate}
         onSelect={handleSessionSelect}
         onRename={handleSessionRename}
@@ -131,49 +189,34 @@ export default function App() {
         onBackdrop={handleSessionBackdrop}
       />
 
-      <main className="workspace">
-        <div className="chat-view" hidden={activeView !== 'chat'}>
-          <div className="notices">
-            {state.notices.map((notice) => (
-              <div key={notice.id} className="notice" role="status">
-                <span>{notice.message}</span>
-                <button
-                  type="button"
-                  className="notice-dismiss"
-                  aria-label="Dismiss notice"
-                  onClick={() => chat.dismissNotice(notice.id)}
-                >
-                  ×
-                </button>
-              </div>
-            ))}
-          </div>
-
-          {state.error ? (
-            <div className="error-banner" role="alert">
-              <span>{state.error.message}</span>
-              <button type="button" className="secondary-button" onClick={chat.dismissError}>
-                Dismiss
+      <main className="workspace" inert={compact && sidebar.expanded}>
+        <div className="notices" hidden={activeView !== 'chat'}>
+          {state.notices.map((notice) => (
+            <div key={notice.id} className="notice" role="status">
+              <span>{notice.message}</span>
+              <button
+                type="button"
+                className="notice-dismiss"
+                aria-label="Dismiss notice"
+                onClick={() => chat.dismissNotice(notice.id)}
+              >
+                ×
               </button>
             </div>
-          ) : null}
+          ))}
+        </div>
 
-          <Transcript
-            messages={chat.messages}
-            generating={state.generating}
-            sessionId={state.activeSessionId}
+        {workspaceIds.map((sessionId) => (
+          <SessionWorkspace
+            key={sessionId}
+            sessionId={sessionId}
+            active={activeView === 'chat' && sessionId === state.activeSessionId}
+            history={state.transcripts[sessionId] ?? NO_MESSAGES}
+            inputRef={sessionId === state.activeSessionId ? composerInputRef : undefined}
+            onWorkingChange={handleWorkingChange}
             onCopy={chat.copyText}
           />
-
-          <Composer
-            key={state.activeSessionId ?? 'empty'}
-            disabled={state.activeSessionId === null}
-            generating={state.generating}
-            metadata={chat.latestMetadata}
-            onSend={chat.sendPrompt}
-            onStop={handleCancel}
-          />
-        </div>
+        ))}
 
         {activeView === 'settings' ? (
           <SettingsPage
@@ -183,6 +226,7 @@ export default function App() {
             onSaveConnect={chat.saveAndConnect}
             onCopy={chat.copyText}
             onBack={closeSettings}
+            headingRef={settingsHeadingRef}
           />
         ) : null}
       </main>

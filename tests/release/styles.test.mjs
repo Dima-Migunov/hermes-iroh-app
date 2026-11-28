@@ -17,6 +17,192 @@ function reducedMotionBlock() {
   return css.slice(start)
 }
 
+function compactBlock() {
+  const start = css.indexOf('@media (max-width: 720px)')
+  expect(start).toBeGreaterThan(-1)
+  const end = css.indexOf('@media (prefers-reduced-motion: reduce)', start)
+  expect(end).toBeGreaterThan(start)
+  return css.slice(start, end)
+}
+
+describe('compact touch targets', () => {
+  it('gives primary compact controls at least 44 px hit areas', () => {
+    const block = compactBlock()
+
+    for (const selector of [
+      '.sidebar-toggle',
+      '.settings-action',
+      '.new-chat-button',
+      '.session-actions-trigger',
+      '.composer-send-button',
+      '.copy-button',
+      '.notice-dismiss',
+    ]) {
+      expect(block, `${selector} is missing from the compact rules`).toContain(selector)
+    }
+
+    expect(block).toMatch(/min-width:\s*44px/)
+    expect(block).toMatch(/min-height:\s*44px/)
+  })
+
+  it('keeps compact text inputs at or above the 16 px iOS zoom threshold', () => {
+    expect(compactBlock()).toMatch(/font-size:\s*16px/)
+  })
+})
+
+describe('compact session rows', () => {
+  it('reserves enough room for two touch-sized row actions', () => {
+    const block = compactBlock()
+
+    expect(block).toMatch(
+      /\.app--compact \.session-actions\s*\{[^}]*width:\s*96px;[^}]*height:\s*44px/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.session-button\s*\{[^}]*padding-right:\s*108px/,
+    )
+  })
+
+  it('keeps row action and inline editor controls touch-sized', () => {
+    const block = compactBlock()
+
+    expect(block).toMatch(
+      /\.app--compact \.session-icon-button\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.session-rename-input\s*\{[^}]*min-height:\s*44px/,
+    )
+  })
+})
+
+describe('compact composer, settings, and notices', () => {
+  it('lets composer hints and metadata wrap within the narrow workspace', () => {
+    const block = compactBlock()
+
+    expect(block).toMatch(
+      /\.app--compact \.composer-hint,\s*\.app--compact \.composer-metadata\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.composer-metadata\s*\{[^}]*margin-left:\s*0;[^}]*text-align:\s*left/,
+    )
+  })
+
+  it('allows settings content and inputs to shrink without page overflow', () => {
+    const block = compactBlock()
+
+    expect(block).toMatch(
+      /\.app--compact \.settings-page-content,\s*\.app--compact \.identity,\s*\.app--compact \.settings-form\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.settings-form input\s*\{[^}]*min-width:\s*0/,
+    )
+  })
+
+  it('wraps long notices while keeping dismissal controls anchored', () => {
+    const block = compactBlock()
+
+    expect(block).toMatch(
+      /\.app--compact \.notice,\s*\.app--compact \.error-banner\s*\{[^}]*align-items:\s*flex-start;[^}]*gap:\s*8px/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.notice > span,\s*\.app--compact \.error-banner > span\s*\{[^}]*min-width:\s*0;[^}]*overflow-wrap:\s*anywhere/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.notice-dismiss,\s*\.app--compact \.error-banner \.secondary-button\s*\{[^}]*flex:\s*none/,
+    )
+  })
+})
+
+describe('viewport resilience', () => {
+  it('keeps the compact drawer on the dynamic viewport with a legacy fallback', () => {
+    const drawer = cssRule('.sidebar--compact.sidebar--expanded')
+
+    expect(drawer).toMatch(/height:\s*100vh/)
+    expect(drawer).toMatch(/height:\s*100dvh/)
+  })
+
+  it('keeps notices and settings clear of display cutouts', () => {
+    const block = compactBlock()
+
+    expect(block).toMatch(
+      /\.app--compact \.notice,\s*\.app--compact \.error-banner\s*\{[^}]*padding-left:\s*max\(16px,\s*env\(safe-area-inset-left\)\);[^}]*padding-right:\s*max\(16px,\s*env\(safe-area-inset-right\)\)/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.settings-page\s*\{[^}]*padding-top:\s*max\(20px,\s*env\(safe-area-inset-top\)\);[^}]*padding-bottom:\s*max\(32px,\s*env\(safe-area-inset-bottom\)\)/,
+    )
+  })
+
+  it('pins the composer while letting the transcript absorb keyboard height', () => {
+    expect(cssRule('.composer')).toMatch(/flex:\s*none/)
+    expect(cssRule('.transcript-shell')).toMatch(/flex:\s*1/)
+    expect(cssRule('.transcript-shell')).toMatch(/min-height:\s*0/)
+  })
+
+  it('bounds stacked banners so the composer stays on screen', () => {
+    for (const selector of ['.notices', '.error-banner']) {
+      const rule = cssRule(selector)
+
+      expect(rule).toMatch(/flex:\s*none/)
+      expect(rule).toMatch(/max-height:\s*30vh/)
+      expect(rule).toMatch(/max-height:\s*30dvh/)
+      expect(rule).toMatch(/overflow-y:\s*auto/)
+    }
+  })
+
+  it('compacts composer chrome on short landscape viewports', () => {
+    const start = css.indexOf('@media (max-height: 520px)')
+    expect(start).toBeGreaterThan(-1)
+
+    const block = css.slice(start, css.indexOf('@media (max-width: 720px)', start))
+    expect(block).toMatch(
+      /\.composer\s*\{[^}]*gap:\s*6px;[^}]*padding-top:\s*8px;[^}]*padding-bottom:\s*max\(8px,\s*env\(safe-area-inset-bottom\)\)/,
+    )
+    expect(block).toMatch(
+      /\.composer textarea\s*\{[^}]*min-height:\s*44px/,
+    )
+  })
+})
+
+describe('bounded message overflow', () => {
+  it('lets message layout children shrink and wraps long inline content', () => {
+    expect(cssRule('.message')).toMatch(/min-width:\s*0/)
+    expect(cssRule('.message-body')).toMatch(/min-width:\s*0/)
+    expect(cssRule('.markdown')).toMatch(/min-width:\s*0/)
+    expect(cssRule('.markdown')).toMatch(/max-width:\s*100%/)
+    expect(cssRule('.markdown')).toMatch(/overflow-wrap:\s*anywhere/)
+  })
+
+  it('keeps fenced code in a horizontal-only local scroller', () => {
+    const rule = cssRule('.markdown-code-block')
+
+    expect(rule).toMatch(/max-width:\s*100%/)
+    expect(rule).toMatch(/overflow-x:\s*auto/)
+    expect(rule).toMatch(/overflow-y:\s*hidden/)
+    expect(cssRule('.markdown pre code')).toMatch(/overflow:\s*visible/)
+  })
+
+  it('wraps tables in a bounded horizontal scroller', () => {
+    const wrapper = cssRule('.markdown-table-wrap')
+
+    expect(wrapper).toMatch(/max-width:\s*100%/)
+    expect(wrapper).toMatch(/overflow-x:\s*auto/)
+    expect(wrapper).toMatch(/overflow-y:\s*hidden/)
+    expect(cssRule('.markdown-table-wrap table')).toMatch(/min-width:\s*max-content/)
+  })
+
+  it('bounds long Settings identity and input values', () => {
+    expect(cssRule('.identity')).toMatch(/min-width:\s*0/)
+    expect(cssRule('.identity-value')).toMatch(/max-width:\s*100%/)
+    expect(cssRule('.settings-form input')).toMatch(/min-width:\s*0/)
+  })
+
+  it('wraps long inline message errors inside the transcript', () => {
+    const rule = cssRule('.message-status')
+
+    expect(rule).toMatch(/min-width:\s*0/)
+    expect(rule).toMatch(/overflow-wrap:\s*anywhere/)
+  })
+})
+
 describe('reduced motion styles', () => {
   it('disables the streaming caret animation', () => {
     const block = reducedMotionBlock()

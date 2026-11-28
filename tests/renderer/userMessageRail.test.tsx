@@ -381,6 +381,70 @@ describe('user message rail', () => {
     pointerOver(markerButton(1))
     expect(tooltip()?.style.top).toBe('688px')
   })
+
+  it('clamps tooltip width to the visible chat at 360 px', () => {
+    renderRail({ railRight: 16 })
+    const shell = container!.querySelector<HTMLElement>('.transcript-shell')!
+    Object.defineProperty(shell, 'clientWidth', { configurable: true, value: 296 })
+    Object.defineProperty(shell, 'clientHeight', { configurable: true, value: 651 })
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(100)
+
+    pointerOver(markerButton(0))
+
+    expect(tooltip()?.style.maxWidth).toBe('244px')
+  })
+
+  it('limits tooltip height to half of a short visible chat', () => {
+    renderRail({ railRight: 16 })
+    const shell = container!.querySelector<HTMLElement>('.transcript-shell')!
+    Object.defineProperty(shell, 'clientWidth', { configurable: true, value: 296 })
+    Object.defineProperty(shell, 'clientHeight', { configurable: true, value: 120 })
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const limit = Number.parseFloat(this.style.maxHeight)
+      return Number.isFinite(limit) ? Math.min(100, limit) : 100
+    })
+
+    pointerOver(markerButton(0))
+
+    expect(tooltip()?.style.maxHeight).toBe('60px')
+    expect(tooltip()?.style.top).toBe('12px')
+    expect(12 + 60).toBeLessThanOrEqual(120 - 12)
+  })
+
+  it('reclamps an open tooltip when the visible chat resizes', () => {
+    renderRail({ railRight: 16 })
+    const shell = container!.querySelector<HTMLElement>('.transcript-shell')!
+    let shellWidth = 1000
+    let shellHeight = 800
+    Object.defineProperty(shell, 'clientWidth', {
+      configurable: true,
+      get: () => shellWidth,
+    })
+    Object.defineProperty(shell, 'clientHeight', {
+      configurable: true,
+      get: () => shellHeight,
+    })
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const limit = Number.parseFloat(this.style.maxHeight)
+      return Number.isFinite(limit) ? Math.min(100, limit) : 100
+    })
+
+    pointerOver(markerButton(0))
+    expect(tooltip()?.style.maxWidth).toBe('360px')
+    expect(tooltip()?.style.maxHeight).toBe('400px')
+
+    shellWidth = 296
+    shellHeight = 200
+    fireResize()
+
+    expect(tooltip()?.style.maxWidth).toBe('244px')
+    expect(tooltip()?.style.maxHeight).toBe('100px')
+    expect(Number.parseFloat(tooltip()!.style.top) + 100).toBeLessThanOrEqual(200 - 12)
+  })
 })
 
 describe('rail data', () => {

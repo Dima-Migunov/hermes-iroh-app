@@ -242,12 +242,21 @@ fn load_identity_for_startup(
 }
 
 #[cfg(desktop)]
+const DESKTOP_INITIAL_WIDTH: f64 = 1180.0;
+#[cfg(desktop)]
+const DESKTOP_INITIAL_HEIGHT: f64 = 780.0;
+#[cfg(desktop)]
+const DESKTOP_MIN_WIDTH: f64 = 360.0;
+#[cfg(desktop)]
+const DESKTOP_MIN_HEIGHT: f64 = 600.0;
+
+#[cfg(desktop)]
 fn create_main_window(app: &tauri::App) -> Result<(), AppError> {
     let version = app.package_info().version.to_string();
     WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title(format!("Hermes Iroh: {version} - Disconnected"))
-        .inner_size(1180.0, 780.0)
-        .min_inner_size(800.0, 600.0)
+        .inner_size(DESKTOP_INITIAL_WIDTH, DESKTOP_INITIAL_HEIGHT)
+        .min_inner_size(DESKTOP_MIN_WIDTH, DESKTOP_MIN_HEIGHT)
         .visible(false)
         .background_color(tauri::window::Color(0x10, 0x14, 0x18, 0xff))
         .on_navigation(navigation_allowed)
@@ -407,7 +416,6 @@ fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
         return;
     };
     let coordinator = Arc::clone(&state.coordinator);
-    let sessions = state.sessions.clone();
     let supervisor = Arc::clone(&state.supervisor);
     let has_target = state.has_server_target();
     let lock = Arc::clone(&state.lifecycle);
@@ -416,8 +424,8 @@ fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
         let _guard = lock.lock().await;
         match lifecycle {
             Lifecycle::Suspend => {
-                let _ = coordinator.cancel_prompt().await;
-                let _ = sessions.flush_all().await;
+                // Cancel every session, join every run task, then flush.
+                let _ = coordinator.shutdown().await;
                 supervisor.close().await;
             }
             Lifecycle::Resume => {
@@ -427,4 +435,26 @@ fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
             }
         }
     });
+}
+
+#[cfg(all(test, desktop))]
+mod window_size_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_initial_window_is_1180_by_780() {
+        assert_eq!(DESKTOP_INITIAL_WIDTH, 1180.0);
+        assert_eq!(DESKTOP_INITIAL_HEIGHT, 780.0);
+    }
+
+    #[test]
+    fn desktop_minimum_window_is_360_by_600() {
+        assert_eq!(DESKTOP_MIN_WIDTH, 360.0);
+        assert_eq!(DESKTOP_MIN_HEIGHT, 600.0);
+    }
+
+    #[test]
+    fn desktop_minimum_width_is_below_the_compact_breakpoint() {
+        assert!(DESKTOP_MIN_WIDTH < 720.0);
+    }
 }

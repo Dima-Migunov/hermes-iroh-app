@@ -312,7 +312,7 @@ describe('reading history', () => {
     settleAtBottom()
     scrollAway()
 
-    render({ messages: [message('a', 'a'), message('b', '')] })
+    render({ messages: [message('a', 'a'), { ...message('b', ''), status: 'streaming' }] })
     expect(newMessagesButton()?.getAttribute('aria-label')).toBe('New messages, 1 new')
 
     render({ messages: [message('a', 'a'), message('b', 'b')] })

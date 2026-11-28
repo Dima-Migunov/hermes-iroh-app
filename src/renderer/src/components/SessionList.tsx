@@ -4,7 +4,7 @@ import type { SessionDeletionResult, SessionSummary } from '@shared/protocol'
 interface SessionListProps {
   sessions: SessionSummary[]
   activeSessionId: string | null
-  disabled: boolean
+  workingSessionIds: ReadonlySet<string>
   onCreate: () => void
   onSelect: (id: string) => void
   onRename: (id: string, title: string) => Promise<boolean>
@@ -86,7 +86,7 @@ function CloseIcon() {
 export const SessionList = memo(function SessionList({
   sessions,
   activeSessionId,
-  disabled,
+  workingSessionIds,
   onCreate,
   onSelect,
   onRename,
@@ -123,12 +123,6 @@ export const SessionList = memo(function SessionList({
   const focusTrigger = (id: string): void => {
     setFocusTriggerId(id)
   }
-
-  useEffect(() => {
-    if (!disabled) return
-    closeActions()
-    setPending(false)
-  }, [disabled])
 
   useEffect(() => {
     if (!openRowId) return
@@ -186,7 +180,7 @@ export const SessionList = memo(function SessionList({
   }
 
   const startRename = (session: SessionSummary): void => {
-    if (disabled) return
+    if (pending) return
     setMode('rename')
     setRenameDraft(session.title)
     setRenameError(null)
@@ -204,7 +198,7 @@ export const SessionList = memo(function SessionList({
     sessionId: string,
   ): Promise<void> => {
     event.preventDefault()
-    if (disabled || pending) return
+    if (pending) return
 
     const title = renameDraft.trim()
     if (title.length === 0) {
@@ -229,8 +223,8 @@ export const SessionList = memo(function SessionList({
     focusTrigger(sessionId)
   }
 
-  const startDelete = (): void => {
-    if (disabled) return
+  const startDelete = (sessionId: string): void => {
+    if (pending || workingSessionIds.has(sessionId)) return
     setMode('confirm')
   }
 
@@ -241,7 +235,7 @@ export const SessionList = memo(function SessionList({
   }
 
   const confirmDelete = async (sessionId: string): Promise<void> => {
-    if (disabled || pending) return
+    if (pending || workingSessionIds.has(sessionId)) return
     setPending(true)
     const result = await onDelete(sessionId)
     setPending(false)
@@ -263,7 +257,6 @@ export const SessionList = memo(function SessionList({
           type="button"
           className="secondary-button new-chat-button"
           onClick={onCreate}
-          disabled={disabled}
           aria-label="New chat"
           title="New chat"
         >
@@ -282,6 +275,7 @@ export const SessionList = memo(function SessionList({
       <ul className="session-list">
         {sessions.map((session) => {
           const isActive = session.id === activeSessionId
+          const isWorking = workingSessionIds.has(session.id)
           const isOpen = openRowId === session.id && mode === 'actions'
           const isRenaming = openRowId === session.id && mode === 'rename'
           const isConfirming = openRowId === session.id && mode === 'confirm'
@@ -396,13 +390,19 @@ export const SessionList = memo(function SessionList({
                       closeActions()
                       onSelect(session.id)
                     }}
-                    disabled={disabled}
                     ref={(node) => {
                       if (node) buttonRefs.current.set(session.id, node)
                       else buttonRefs.current.delete(session.id)
                     }}
                   >
-                    <span className="session-title">{session.title}</span>
+                    <span className="session-title-row">
+                      <span className="session-title">{session.title}</span>
+                      {isWorking ? (
+                        <span className="session-working" title="Response in progress">
+                          Working
+                        </span>
+                      ) : null}
+                    </span>
                     <time className="session-time" dateTime={session.updatedAt}>
                       {formatTimestamp(session.updatedAt)}
                     </time>
@@ -411,7 +411,7 @@ export const SessionList = memo(function SessionList({
                   <div
                     className={`session-actions${isOpen ? ' session-actions--open' : ''}`}
                     onPointerEnter={(event) => {
-                      if (event.pointerType === 'touch' || disabled) return
+                      if (event.pointerType === 'touch') return
                       if (!isOpen) openActions(session.id)
                     }}
                     onPointerLeave={(event) => handlePointerLeave(event, session.id)}
@@ -433,12 +433,10 @@ export const SessionList = memo(function SessionList({
                       aria-label="Session actions"
                       aria-expanded={isOpen}
                       title="Session actions"
-                      disabled={disabled}
                       onFocus={() => {
-                        if (!disabled) openActions(session.id)
+                        openActions(session.id)
                       }}
                       onClick={() => {
-                        if (disabled) return
                         if (isOpen) closeActions()
                         else openActions(session.id)
                       }}
@@ -466,7 +464,7 @@ export const SessionList = memo(function SessionList({
                         className="session-icon-button"
                         aria-label="Rename session"
                         title="Rename session"
-                        disabled={disabled || pending}
+                        disabled={pending}
                         onClick={() => startRename(session)}
                       >
                         <PencilIcon />
@@ -476,8 +474,8 @@ export const SessionList = memo(function SessionList({
                         className="session-icon-button session-icon-button--danger"
                         aria-label="Delete session"
                         title="Delete session"
-                        disabled={disabled || pending}
-                        onClick={startDelete}
+                        disabled={pending || isWorking}
+                        onClick={() => startDelete(session.id)}
                       >
                         <TrashIcon />
                       </button>

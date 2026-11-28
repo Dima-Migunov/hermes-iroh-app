@@ -25,7 +25,7 @@ function render(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}): string 
       compact={false}
       sessions={sessions}
       activeSessionId="session-1"
-      disabled={false}
+      workingSessionIds={new Set()}
       version="0.7.2"
       status={{ state: 'connected' }}
       onToggle={() => undefined}
@@ -79,12 +79,24 @@ describe('Sidebar session actions', () => {
     expect(html).toMatch(/aria-current="true"/)
   })
 
-  it('marks both action buttons disabled while generation runs', () => {
-    const html = render({ disabled: true })
+  it('keeps creation, selection, and rename enabled while a session is working', () => {
+    const html = render({ workingSessionIds: new Set(['session-1']) })
+    const [, workingRow = '', idleRow = ''] = html.split('class="session-row')
 
-    expect(html).toMatch(/aria-label="Rename session"[^>]*disabled=""/)
-    expect(html).toMatch(/aria-label="Delete session"[^>]*disabled=""/)
-    expect(html).toMatch(/class="session-button[^"]*"[^>]*disabled=""/)
+    expect(html).toMatch(/class="secondary-button new-chat-button"(?![^>]*disabled)/)
+    expect(workingRow).not.toMatch(/class="session-button[^"]*"[^>]*disabled/)
+    expect(workingRow).toMatch(/aria-label="Rename session"(?![^>]*disabled)/)
+    expect(workingRow).toMatch(/aria-label="Delete session"[^>]*disabled=""/)
+    expect(idleRow).toMatch(/aria-label="Delete session"(?![^>]*disabled)/)
+  })
+
+  it('shows the working badge only on working sessions and includes it in the row text', () => {
+    const html = render({ workingSessionIds: new Set(['session-1']) })
+    const [, workingRow = '', idleRow = ''] = html.split('class="session-row')
+
+    expect(workingRow).toContain('class="session-working"')
+    expect(workingRow).toContain('>Working</span>')
+    expect(idleRow).not.toContain('session-working')
   })
 })
 
@@ -111,6 +123,21 @@ describe('Sidebar drawer state', () => {
     expect(html).toContain('aria-label="Close sidebar"')
     expect(html).toContain('>Sessions</h2>')
     expect(html).toContain('First session')
+  })
+
+  it('exposes the expanded compact drawer as a modal dialog with a non-tabbable backdrop', () => {
+    const html = render({ compact: true, expanded: true })
+
+    expect(html).toMatch(/<aside[^>]*role="dialog"[^>]*aria-modal="true"/)
+    expect(html).toMatch(/class="sidebar-backdrop"[^>]*tabindex="-1"/)
+    expect(html).toMatch(/class="sidebar-backdrop"[^>]*aria-hidden="true"/)
+  })
+
+  it('does not apply dialog semantics to the wide sidebar or compact rail', () => {
+    expect(render()).not.toContain('aria-modal="true"')
+    const rail = render({ compact: true, expanded: false })
+    expect(rail).not.toContain('aria-modal="true"')
+    expect(rail).not.toContain('role="dialog"')
   })
 
   it('shows only the rail when compact and closed', () => {

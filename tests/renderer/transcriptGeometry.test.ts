@@ -112,12 +112,26 @@ describe('placeTooltip', () => {
   const viewport = { top: 0, bottom: 800, left: 0, right: 1000 }
   const anchor = { top: 100, bottom: 120, left: 200, right: 300 }
 
-  it('places the tooltip below the row and centers it', () => {
+  it('stays below the row when there is no room above', () => {
     const placement = placeTooltip(anchor, viewport, { width: 240, height: 120 })
 
     expect(placement).toMatchObject({ top: 120 + TOOLTIP_GAP_PX, left: 130, above: false })
     expect(placement.maxWidth).toBe(TOOLTIP_MAX_WIDTH_PX)
     expect(placement.maxHeight).toBe(800 * TOOLTIP_MAX_HEIGHT_RATIO)
+  })
+
+  it('prefers above the row when both sides fit', () => {
+    const placement = placeTooltip(
+      { top: 400, bottom: 420, left: 200, right: 300 },
+      viewport,
+      { width: 240, height: 120 },
+    )
+
+    expect(placement).toMatchObject({
+      top: 400 - TOOLTIP_GAP_PX - 120,
+      left: 130,
+      above: true,
+    })
   })
 
   it('flips above a row near the bottom edge', () => {

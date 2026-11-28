@@ -45,8 +45,8 @@ export interface TooltipPlacement {
 }
 
 /**
- * Places a fixed tooltip next to a progress row, preferring below and flipping
- * above near the bottom edge. The result is clamped to the chat viewport so a
+ * Places a fixed tooltip next to a progress row, preferring above and falling
+ * back below near the top edge. The result is clamped to the chat viewport so a
  * narrow or short area never pushes the card outside it; oversized content
  * scrolls inside `maxHeight` instead of being clipped.
  */
@@ -77,7 +77,7 @@ export function placeTooltip(
   const spaceAbove = anchor.top - safeGap - (viewport.top + safeMargin)
   const fitsBelow = spaceBelow >= desiredHeight
   const fitsAbove = spaceAbove >= desiredHeight
-  const above = !fitsBelow && (fitsAbove || spaceAbove > spaceBelow)
+  const above = fitsAbove || (!fitsBelow && spaceAbove > spaceBelow)
 
   const sideSpace = Math.max(0, above ? spaceAbove : spaceBelow)
   const maxHeight = Math.max(0, Math.min(heightLimit, sideSpace || heightLimit))

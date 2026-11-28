@@ -72,17 +72,22 @@ export function buildMessageSegments(
   if (!calls || calls.length === 0) return []
 
   const lines = content.split('\n')
+  const sorted = [...calls].sort((left, right) => (left.lineIndex ?? -1) - (right.lineIndex ?? -1))
   const byLine = new Map<number, ToolCall>()
+  const included = new Set<ToolCall>()
   const seenIds = new Set<string>()
-  for (const call of [...calls].sort((left, right) => left.lineIndex - right.lineIndex)) {
+  for (const call of sorted) {
     if (!isUsableCall(call, lines)) continue
     if (call.id !== undefined) {
       if (seenIds.has(call.id)) continue
       seenIds.add(call.id)
     }
-    if (!byLine.has(call.lineIndex)) byLine.set(call.lineIndex, call)
+    if (!byLine.has(call.lineIndex)) {
+      byLine.set(call.lineIndex, call)
+      included.add(call)
+    }
   }
-  if (byLine.size === 0) return []
+  if (byLine.size === 0 && !sorted.some((call) => call.name === 'present')) return []
 
   const segments: MessageSegment[] = []
   let markdown: string[] = []
@@ -102,6 +107,24 @@ export function buildMessageSegments(
     }
   })
   flushMarkdown()
+
+  const appendedIds = new Set<string>()
+  for (const call of included) {
+    if (call.id !== undefined) appendedIds.add(call.id)
+  }
+  for (const call of sorted) {
+    if (call.name !== 'present' || included.has(call)) continue
+    if (call.id !== undefined) {
+      if (appendedIds.has(call.id)) continue
+      appendedIds.add(call.id)
+    }
+    segments.push({
+      kind: 'tool',
+      call,
+      text: lines[call.lineIndex] ?? '',
+      lineIndex: call.lineIndex ?? -1,
+    })
+  }
 
   return segments
 }

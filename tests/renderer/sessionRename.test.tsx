@@ -39,7 +39,7 @@ async function render(options: RenderOptions = {}): Promise<void> {
       <SessionList
         sessions={options.sessions ?? [sessionA, sessionB]}
         activeSessionId="session-a"
-        disabled={false}
+        workingSessionIds={new Set()}
         onCreate={() => undefined}
         onSelect={() => undefined}
         onRename={options.onRename ?? (async () => true)}

@@ -83,6 +83,20 @@ function pointerOut(target: Element, pointerType = 'mouse'): void {
   })
 }
 
+function rect(top: number, bottom: number, left: number, right: number): DOMRect {
+  return {
+    top,
+    bottom,
+    left,
+    right,
+    width: right - left,
+    height: bottom - top,
+    x: left,
+    y: top,
+    toJSON: () => ({}),
+  } as DOMRect
+}
+
 beforeEach(() => {
   vi.stubGlobal(
     'ResizeObserver',
@@ -144,6 +158,34 @@ describe('MessageItem tool progress rows', () => {
     render(message({ role: 'user' }))
 
     expect(rows()).toHaveLength(0)
+  })
+
+  it('renders present without a progress row while ordinary tools keep their tooltip', () => {
+    render(
+      message({
+        content: 'presenting a block\nsearching the docs',
+        toolCalls: [
+          call({
+            id: 'present-1',
+            name: 'present',
+            arguments: { _type: 'Text', value: 'Interactive content' },
+            lineIndex: 0,
+          }),
+          call({ id: 'search-1', name: 'search', lineIndex: 1 }),
+        ],
+      }),
+    )
+
+    expect(container!.querySelector('.generative-ui')?.textContent).toContain(
+      'Interactive content',
+    )
+    expect(rows()).toHaveLength(1)
+    expect(row().textContent).toBe('searching the docs')
+    act(() => {
+      row().click()
+    })
+    expect(tooltip()?.textContent).toContain('search')
+    expect(tooltip()?.textContent).not.toContain('present')
   })
 })
 
@@ -241,6 +283,75 @@ describe('MessageItem tool tooltip interaction', () => {
     const description = container!.ownerDocument.getElementById(describedBy!)
     expect(description?.textContent).toContain('search')
     expect(description?.textContent).toContain('find the docs')
+  })
+
+  it('keeps the tooltip height bound after repeated layout measurements', () => {
+    render(message())
+    const shell = container!.querySelector<HTMLElement>('.transcript-shell')!
+    const viewport = rect(0, 800, 64, 1064)
+    vi.spyOn(shell, 'getBoundingClientRect').mockReturnValue(viewport)
+    vi.spyOn(row(), 'getBoundingClientRect').mockReturnValue(rect(700, 720, 900, 1000))
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(480)
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(160)
+
+    act(() => {
+      row().click()
+    })
+    expect(tooltip()?.style.maxHeight).toBe('400px')
+
+    act(() => {
+      window.dispatchEvent(new Event('resize'))
+    })
+    expect(tooltip()?.style.maxHeight).toBe('400px')
+  })
+
+  it('opens above the row when there is room above', () => {
+    render(message())
+    const shell = container!.querySelector<HTMLElement>('.transcript-shell')!
+    vi.spyOn(shell, 'getBoundingClientRect').mockReturnValue(rect(0, 800, 64, 1064))
+    vi.spyOn(row(), 'getBoundingClientRect').mockReturnValue(rect(400, 420, 900, 1000))
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(480)
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(160)
+
+    act(() => {
+      row().click()
+    })
+
+    expect(tooltip()?.dataset.placement).toBe('above')
+    expect(tooltip()?.style.top).toBe('234px')
+  })
+
+  it('reclamps an open tooltip when the visible chat becomes narrow and short', () => {
+    render(message())
+    const shell = container!.querySelector<HTMLElement>('.transcript-shell')!
+    let viewport = rect(0, 800, 64, 1064)
+    let rowRect = rect(700, 720, 900, 1000)
+    vi.spyOn(shell, 'getBoundingClientRect').mockImplementation(() => viewport)
+    vi.spyOn(row(), 'getBoundingClientRect').mockImplementation(() => rowRect)
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const limit = Number.parseFloat(this.style.maxWidth)
+      return Number.isFinite(limit) ? Math.min(480, limit) : 480
+    })
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(160)
+
+    act(() => {
+      row().click()
+    })
+    expect(tooltip()?.style.maxWidth).toBe('480px')
+
+    viewport = rect(0, 300, 64, 360)
+    rowRect = rect(250, 270, 300, 340)
+    act(() => {
+      window.dispatchEvent(new Event('resize'))
+    })
+
+    expect(tooltip()?.style.maxWidth).toBe('272px')
+    expect(tooltip()?.style.left).toBe('76px')
+    expect(tooltip()?.style.maxHeight).toBe('150px')
+    expect(tooltip()?.style.top).toBe('94px')
+    expect(tooltip()?.dataset.placement).toBe('above')
   })
 
   it('renders argument markup as literal text', () => {

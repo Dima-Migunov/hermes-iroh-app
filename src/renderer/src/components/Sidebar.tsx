@@ -1,4 +1,4 @@
-import type { RefObject } from 'react'
+import { useRef, type KeyboardEvent, type RefObject } from 'react'
 import type { ConnectionStatus, SessionDeletionResult, SessionSummary } from '@shared/protocol'
 import brandBanner from '../assets/hermes-iroh-banner.png'
 import { connectionLabel } from '../connection'
@@ -9,7 +9,7 @@ interface SidebarProps {
   compact: boolean
   sessions: SessionSummary[]
   activeSessionId: string | null
-  disabled: boolean
+  workingSessionIds: ReadonlySet<string>
   version: string | null
   status: ConnectionStatus
   toggleRef?: RefObject<HTMLButtonElement | null>
@@ -28,7 +28,7 @@ export function Sidebar({
   compact,
   sessions,
   activeSessionId,
-  disabled,
+  workingSessionIds,
   version,
   status,
   toggleRef,
@@ -42,6 +42,33 @@ export function Sidebar({
   onBackdrop,
 }: SidebarProps) {
   const toggleLabel = expanded ? 'Collapse sidebar' : 'Expand sidebar'
+  const drawerRef = useRef<HTMLElement>(null)
+  const modal = compact && expanded
+
+  const containDrawerFocus = (event: KeyboardEvent<HTMLElement>): void => {
+    if (!modal || event.key !== 'Tab') return
+    const focusable = [
+      ...(drawerRef.current?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]',
+      ) ?? []),
+    ].filter(
+      (element) =>
+        element.tabIndex >= 0 &&
+        !element.closest('[inert]') &&
+        !element.closest('[aria-hidden="true"]'),
+    )
+    const first = focusable[0]
+    const last = focusable[focusable.length - 1]
+    if (!first || !last) return
+
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault()
+      last.focus()
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault()
+      first.focus()
+    }
+  }
 
   return (
     <>
@@ -50,16 +77,23 @@ export function Sidebar({
           type="button"
           className="sidebar-backdrop"
           aria-label="Close sidebar"
+          aria-hidden="true"
           title="Close sidebar"
+          tabIndex={-1}
           onClick={onBackdrop}
         />
       ) : null}
 
       <aside
+        ref={drawerRef}
         id="app-sidebar"
         className={`sidebar${expanded ? ' sidebar--expanded' : ' sidebar--rail'}${
           compact ? ' sidebar--compact' : ''
         }`}
+        role={modal ? 'dialog' : undefined}
+        aria-modal={modal ? true : undefined}
+        aria-label={modal ? 'Chat navigation' : undefined}
+        onKeyDown={containDrawerFocus}
       >
         <header className="brand">
           <div
@@ -104,7 +138,7 @@ export function Sidebar({
           <SessionList
             sessions={sessions}
             activeSessionId={activeSessionId}
-            disabled={disabled}
+            workingSessionIds={workingSessionIds}
             onCreate={onCreate}
             onSelect={onSelect}
             onRename={onRename}

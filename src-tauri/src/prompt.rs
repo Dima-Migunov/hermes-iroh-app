@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -103,8 +104,8 @@ pub struct PromptCoordinator {
     sessions: SessionStore,
     events: Arc<dyn EventSink>,
     id_factory: IdFactory,
-    active: Arc<Mutex<Option<Arc<TrackedRequest>>>>,
-    run_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    active: Arc<Mutex<HashMap<String, Arc<TrackedRequest>>>>,
+    run_tasks: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
 }
 
 impl PromptCoordinator {
@@ -119,13 +120,18 @@ impl PromptCoordinator {
             sessions,
             events,
             id_factory: id_factory.unwrap_or_else(|| Arc::new(|| Uuid::new_v4().to_string())),
-            active: Arc::new(Mutex::new(None)),
-            run_task: Mutex::new(None),
+            active: Arc::new(Mutex::new(HashMap::new())),
+            run_tasks: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    /// True while any session has an in-flight prompt.
     pub async fn is_busy(&self) -> bool {
-        self.active.lock().await.is_some()
+        !self.active.lock().await.is_empty()
+    }
+
+    pub async fn is_session_busy(&self, session_id: &str) -> bool {
+        self.active.lock().await.contains_key(session_id)
     }
 
     pub async fn send_prompt(
@@ -143,10 +149,10 @@ impl PromptCoordinator {
 
         let request = {
             let mut active = self.active.lock().await;
-            if active.is_some() {
+            if active.contains_key(&input.session_id) {
                 return Err(AppError::new(
                     ErrorCode::Busy,
-                    "A response is already in progress.",
+                    "A response is already in progress for this session.",
                 ));
             }
 
@@ -157,7 +163,7 @@ impl PromptCoordinator {
                 cancellation: CancellationToken::new(),
                 deltas: Arc::new(DeltaAccumulator::default()),
             });
-            *active = Some(Arc::clone(&request));
+            active.insert(input.session_id.clone(), Arc::clone(&request));
             request
         };
 
@@ -178,24 +184,39 @@ impl PromptCoordinator {
         let sessions = self.sessions.clone();
         let events = Arc::clone(&self.events);
         let active = Arc::clone(&self.active);
+        let run_tasks = Arc::clone(&self.run_tasks);
+        let task_id = request.request_id.clone();
 
         let task = tokio::spawn(async move {
             run_prompt(client, sessions, events, active, request, input.text).await;
+            run_tasks.lock().await.remove(&task_id);
         });
-        *self.run_task.lock().await = Some(task);
+        let mut tasks = self.run_tasks.lock().await;
+        tasks.retain(|_, handle| !handle.is_finished());
+        tasks.insert(result.request_id.clone(), task);
 
         Ok(result)
     }
 
-    pub async fn cancel_prompt(&self) -> bool {
-        let request = {
+    /// Cancels the request for `session_id`, or every request when no target is given.
+    /// Each cancelled session slot is released before its run task finishes winding down.
+    pub async fn cancel_prompt(&self, session_id: Option<&str>) -> bool {
+        let requests: Vec<Arc<TrackedRequest>> = {
             let mut active = self.active.lock().await;
-            active.take()
-        };
-        let Some(request) = request else {
-            return false;
+            match session_id {
+                Some(id) => active.remove(id).into_iter().collect(),
+                None => active.drain().map(|(_, request)| request).collect(),
+            }
         };
 
+        let mut cancelled = false;
+        for request in requests {
+            cancelled |= self.cancel_request(request).await;
+        }
+        cancelled
+    }
+
+    async fn cancel_request(&self, request: Arc<TrackedRequest>) -> bool {
         let won = request.cancel();
         if !won {
             return false;
@@ -237,9 +258,16 @@ impl PromptCoordinator {
     }
 
     pub async fn shutdown(&self) -> Result<(), AppError> {
-        let _ = self.cancel_prompt().await;
-        // Let the run task persist its final state before the last flush.
-        if let Some(task) = self.run_task.lock().await.take() {
+        let _ = self.cancel_prompt(None).await;
+        // Let every run task persist its final state before the last flush.
+        let tasks: Vec<_> = self
+            .run_tasks
+            .lock()
+            .await
+            .drain()
+            .map(|(_, task)| task)
+            .collect();
+        for task in tasks {
             let _ = task.await;
         }
         self.sessions.flush_all().await
@@ -280,7 +308,7 @@ async fn run_prompt(
     client: PromptTransportRef,
     sessions: SessionStore,
     events: Arc<dyn EventSink>,
-    active: Arc<Mutex<Option<Arc<TrackedRequest>>>>,
+    active: Arc<Mutex<HashMap<String, Arc<TrackedRequest>>>>,
     request: Arc<TrackedRequest>,
     text: String,
 ) {
@@ -660,15 +688,15 @@ async fn run_prompt(
 }
 
 async fn release_request(
-    active: &Mutex<Option<Arc<TrackedRequest>>>,
+    active: &Mutex<HashMap<String, Arc<TrackedRequest>>>,
     request: &Arc<TrackedRequest>,
 ) {
-    let mut slot = active.lock().await;
-    if slot
-        .as_ref()
+    let mut requests = active.lock().await;
+    if requests
+        .get(&request.session_id)
         .is_some_and(|current| Arc::ptr_eq(current, request))
     {
-        *slot = None;
+        requests.remove(&request.session_id);
     }
 }
 
@@ -767,11 +795,15 @@ pub mod tests {
 
             let sink = RecordingSink::new();
             let transport: PromptTransportRef = Arc::new(FakeTransport { handler });
+            let next_request = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let coordinator = PromptCoordinator::new(
                 transport,
                 sessions.clone(),
                 sink.clone(),
-                Some(Arc::new(|| "request-1".to_owned())),
+                Some(Arc::new(move || {
+                    let next = next_request.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    format!("request-{next}")
+                })),
             );
 
             Self {
@@ -840,8 +872,321 @@ pub mod tests {
         assert_eq!(error.code, ErrorCode::Busy);
         assert!(harness.coordinator.is_busy().await);
 
-        harness.coordinator.cancel_prompt().await;
+        harness.coordinator.cancel_prompt(None).await;
         harness.wait_until_idle().await;
+        let _ = std::fs::remove_dir_all(&harness.directory);
+    }
+
+    #[tokio::test]
+    async fn allows_different_sessions_concurrently_and_rejects_a_second_prompt_per_session() {
+        let handler: TransportFn = Arc::new(|request| {
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                request.cancel.cancelled().await;
+            })
+        });
+        let harness = Harness::new(handler).await;
+        let first = harness.session_id.clone();
+
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: first.clone(),
+                text: "first".to_owned(),
+            })
+            .await
+            .expect("first prompt");
+        let second = harness.sessions.create().await.expect("second session").id;
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: second.clone(),
+                text: "second".to_owned(),
+            })
+            .await
+            .expect("second prompt");
+
+        assert!(harness.coordinator.is_busy().await);
+        assert!(harness.coordinator.is_session_busy(&first).await);
+        assert!(harness.coordinator.is_session_busy(&second).await);
+
+        let error = harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: first.clone(),
+                text: "again".to_owned(),
+            })
+            .await
+            .expect_err("same-session prompt must be rejected");
+        assert_eq!(error.code, ErrorCode::Busy);
+
+        assert!(harness.coordinator.cancel_prompt(Some(&first)).await);
+        assert!(!harness.coordinator.is_session_busy(&first).await);
+        assert!(harness.coordinator.is_session_busy(&second).await);
+        assert!(harness.coordinator.is_busy().await);
+        assert!(
+            !harness
+                .coordinator
+                .cancel_prompt(Some("missing-session"))
+                .await
+        );
+
+        assert!(harness.coordinator.cancel_prompt(None).await);
+        assert!(!harness.coordinator.is_busy().await);
+        harness.wait_until_idle().await;
+        let _ = std::fs::remove_dir_all(&harness.directory);
+    }
+
+    #[tokio::test]
+    async fn streams_two_sessions_concurrently_with_independent_terminals_and_transcripts() {
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let handler: TransportFn = {
+            let barrier = Arc::clone(&barrier);
+            Arc::new(move |request| {
+                let barrier = Arc::clone(&barrier);
+                Box::pin(async move {
+                    // Both sessions must be in flight before either terminal frame.
+                    barrier.wait().await;
+                    (request.emit)(PromptEvent::Start {
+                        request_id: request.request_id.clone(),
+                        session_id: request.session_id.clone(),
+                    });
+                    (request.emit)(PromptEvent::Delta {
+                        request_id: request.request_id.clone(),
+                        content: format!("{}-chunk", request.session_id),
+                    });
+                    (request.emit)(PromptEvent::Done {
+                        request_id: request.request_id.clone(),
+                        session_id: request.session_id.clone(),
+                        metadata: None,
+                    });
+                })
+            })
+        };
+        let harness = Harness::new(handler).await;
+        let first = harness.session_id.clone();
+
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: first.clone(),
+                text: "first".to_owned(),
+            })
+            .await
+            .expect("first prompt");
+        let second = harness.sessions.create().await.expect("second session").id;
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: second.clone(),
+                text: "second".to_owned(),
+            })
+            .await
+            .expect("second prompt");
+        harness.wait_until_idle().await;
+
+        for session in [&first, &second] {
+            let snapshot = harness
+                .sessions
+                .get_snapshot(session)
+                .await
+                .expect("snapshot");
+            let assistant = snapshot
+                .messages
+                .iter()
+                .find(|message| message.role == crate::protocol::MessageRole::Assistant)
+                .expect("assistant message");
+            assert_eq!(assistant.content, format!("{session}-chunk"));
+            assert_eq!(
+                assistant.status,
+                crate::protocol::MessageStatus::Complete,
+                "snapshot: {snapshot:?}"
+            );
+        }
+
+        let events = harness.sink.events();
+        let done_sessions: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                PromptEvent::Done { session_id, .. } => Some(session_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            done_sessions.len(),
+            2,
+            "sequence: {:?}",
+            event_types(&events)
+        );
+        assert!(done_sessions.contains(&first.as_str()));
+        assert!(done_sessions.contains(&second.as_str()));
+        assert!(!event_types(&events).contains(&"cancelled"));
+
+        let _ = std::fs::remove_dir_all(&harness.directory);
+    }
+
+    #[tokio::test]
+    async fn ignores_deltas_and_both_terminal_frames_after_cancellation() {
+        let handler: TransportFn = Arc::new(|request| {
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::Delta {
+                    request_id: request.request_id.clone(),
+                    content: "kept".to_owned(),
+                });
+                request.cancel.cancelled().await;
+                (request.emit)(PromptEvent::Delta {
+                    request_id: request.request_id.clone(),
+                    content: "late".to_owned(),
+                });
+                (request.emit)(PromptEvent::Done {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    metadata: None,
+                });
+                (request.emit)(PromptEvent::Error {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    code: ErrorCode::Protocol,
+                    message: "late failure".to_owned(),
+                });
+            })
+        });
+        let harness = Harness::new(handler).await;
+
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: "stop me".to_owned(),
+            })
+            .await
+            .expect("prompt");
+        for _ in 0..100 {
+            if harness
+                .sink
+                .events()
+                .iter()
+                .any(|event| matches!(event, PromptEvent::Delta { .. }))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        harness.coordinator.cancel_prompt(None).await;
+        harness.wait_until_idle().await;
+
+        let events = harness.sink.events();
+        assert_eq!(
+            event_types(&events),
+            vec!["start", "delta", "cancelled"],
+            "late frames must be suppressed"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, PromptEvent::Cancelled { .. }))
+                .count(),
+            1
+        );
+
+        let snapshot = harness
+            .sessions
+            .get_snapshot(&harness.session_id)
+            .await
+            .expect("snapshot");
+        let assistant = snapshot
+            .messages
+            .iter()
+            .find(|message| message.role == crate::protocol::MessageRole::Assistant)
+            .expect("assistant");
+        assert_eq!(assistant.content, "kept");
+        assert_eq!(
+            assistant.status,
+            crate::protocol::MessageStatus::Interrupted,
+            "snapshot: {snapshot:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&harness.directory);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_joins_and_flushes_every_active_session() {
+        let handler: TransportFn = Arc::new(|request| {
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::Delta {
+                    request_id: request.request_id.clone(),
+                    content: format!("{}-partial", request.session_id),
+                });
+                request.cancel.cancelled().await;
+            })
+        });
+        let harness = Harness::new(handler).await;
+        let first = harness.session_id.clone();
+
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: first.clone(),
+                text: "first".to_owned(),
+            })
+            .await
+            .expect("first prompt");
+        let second = harness.sessions.create().await.expect("second session").id;
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: second.clone(),
+                text: "second".to_owned(),
+            })
+            .await
+            .expect("second prompt");
+
+        for _ in 0..100 {
+            let started = harness
+                .sink
+                .events()
+                .iter()
+                .filter(|event| matches!(event, PromptEvent::Start { .. }))
+                .count();
+            if started == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        harness.coordinator.shutdown().await.expect("shutdown");
+        assert!(!harness.coordinator.is_busy().await);
+
+        for session in [&first, &second] {
+            let snapshot = harness
+                .sessions
+                .get_snapshot(session)
+                .await
+                .expect("snapshot");
+            let assistant = snapshot
+                .messages
+                .iter()
+                .find(|message| message.role == crate::protocol::MessageRole::Assistant)
+                .expect("assistant message");
+            assert_eq!(assistant.content, format!("{session}-partial"));
+            assert_eq!(
+                assistant.status,
+                crate::protocol::MessageStatus::Interrupted,
+                "snapshot: {snapshot:?}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&harness.directory);
     }
 
@@ -1091,7 +1436,7 @@ pub mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        assert!(harness.coordinator.cancel_prompt().await);
+        assert!(harness.coordinator.cancel_prompt(None).await);
         assert!(!harness.coordinator.is_busy().await);
 
         let events = harness.sink.events();
@@ -1127,7 +1472,7 @@ pub mod tests {
             })
             .await
             .expect("second prompt");
-        harness.coordinator.cancel_prompt().await;
+        harness.coordinator.cancel_prompt(None).await;
         harness.wait_until_idle().await;
 
         let _ = std::fs::remove_dir_all(&harness.directory);
@@ -1151,8 +1496,8 @@ pub mod tests {
             .await
             .expect("prompt");
 
-        assert!(harness.coordinator.cancel_prompt().await);
-        assert!(!harness.coordinator.cancel_prompt().await);
+        assert!(harness.coordinator.cancel_prompt(None).await);
+        assert!(!harness.coordinator.cancel_prompt(None).await);
 
         assert_eq!(event_types(&harness.sink.events()), vec!["cancelled"]);
         let snapshot = harness
@@ -1215,7 +1560,7 @@ pub mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        harness.coordinator.cancel_prompt().await;
+        harness.coordinator.cancel_prompt(None).await;
         harness.wait_until_idle().await;
 
         let snapshot = harness
@@ -1345,7 +1690,7 @@ pub mod tests {
             .expect("prompt");
 
         started.notified().await;
-        assert!(harness.coordinator.cancel_prompt().await);
+        assert!(harness.coordinator.cancel_prompt(None).await);
         published.notify_one();
 
         harness.wait_until_idle().await;
@@ -1426,8 +1771,8 @@ pub mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
-        assert!(harness.coordinator.cancel_prompt().await);
-        assert!(!harness.coordinator.cancel_prompt().await);
+        assert!(harness.coordinator.cancel_prompt(None).await);
+        assert!(!harness.coordinator.cancel_prompt(None).await);
         release.notify_one();
         harness.wait_until_idle().await;
 
@@ -1715,7 +2060,7 @@ pub mod tests {
             .await
             .expect("prompt");
         tokio::time::sleep(Duration::from_millis(60)).await;
-        assert!(harness.coordinator.cancel_prompt().await);
+        assert!(harness.coordinator.cancel_prompt(None).await);
         release.notify_one();
         harness.wait_until_idle().await;
 
