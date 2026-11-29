@@ -57,13 +57,20 @@ function type(value: string): void {
   })
 }
 
-async function selectFiles(files: File[]): Promise<void> {
+async function selectFiles(files: File[], expectedCount = files.length): Promise<void> {
   const input = fileInput()
   Object.defineProperty(input, 'files', { configurable: true, value: files })
-  await act(async () => {
+  act(() => {
     input.dispatchEvent(new Event('change', { bubbles: true }))
-    await new Promise((resolve) => setTimeout(resolve, 10))
   })
+  // Files are read one-by-one through async FileReader events, so poll for the
+  // final state instead of assuming a fixed delay is enough on slow CI runners.
+  const deadline = Date.now() + 5000
+  while (pendingNames().length !== expectedCount && Date.now() < deadline) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+  }
 }
 
 describe('Composer attach control', () => {
@@ -109,10 +116,13 @@ describe('Composer attach control', () => {
     mount()
     type('draft stays')
 
-    await selectFiles([
-      new File(['ok'], 'ok.txt', { type: 'text/plain' }),
-      new File([], 'empty.txt', { type: 'text/plain' }),
-    ])
+    await selectFiles(
+      [
+        new File(['ok'], 'ok.txt', { type: 'text/plain' }),
+        new File([], 'empty.txt', { type: 'text/plain' }),
+      ],
+      1,
+    )
 
     expect(pendingNames()).toEqual(['ok.txt'])
     expect(container!.querySelector('[role="alert"]')?.textContent).toMatch(/empty/i)
@@ -127,6 +137,7 @@ describe('Composer attach control', () => {
         { length: 11 },
         (_, index) => new File(['x'], `file-${index}.txt`, { type: 'text/plain' }),
       ),
+      10,
     )
 
     expect(pendingNames()).toHaveLength(10)
