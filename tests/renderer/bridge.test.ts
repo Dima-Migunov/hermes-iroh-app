@@ -16,6 +16,7 @@ const DOCUMENTED_MEMBERS = [
   'attachmentRead',
   'attachmentSupported',
   'cancelPrompt',
+  'checkForUpdate',
   'clipboardReadImage',
   'connect',
   'copyText',
@@ -28,12 +29,16 @@ const DOCUMENTED_MEMBERS = [
   'getIdentity',
   'getNotices',
   'getSession',
+  'installUpdate',
   'listSessions',
   'onConnectionStatus',
   'onHistoryChanged',
   'onNotice',
   'onPromptEvent',
+  'onUpdaterState',
+  'openReleasePage',
   'renameSession',
+  'restartForUpdate',
   'saveConfig',
   'sendPrompt',
 ]
@@ -250,6 +255,31 @@ describe('renderer bridge', () => {
     await expect(bridge.clipboardReadImage()).resolves.toBeNull()
   })
 
+  it('dispatches updater commands and the updater state channel', async () => {
+    vi.mocked(invoke).mockReset()
+    const available = {
+      phase: 'available',
+      currentVersion: '0.14.0',
+      version: '0.15.0',
+      releaseUrl: 'https://github.com/Dima-Migunov/hermes-iroh-app/releases/latest',
+    }
+    vi.mocked(invoke).mockResolvedValueOnce(available)
+    await expect(bridge.checkForUpdate()).resolves.toEqual(available)
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('updater_check', undefined)
+
+    vi.mocked(invoke).mockResolvedValueOnce(available)
+    await expect(bridge.installUpdate()).resolves.toEqual(available)
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('updater_install', undefined)
+
+    vi.mocked(invoke).mockResolvedValueOnce(undefined)
+    await expect(bridge.restartForUpdate()).resolves.toBeUndefined()
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('updater_restart', undefined)
+
+    vi.mocked(invoke).mockResolvedValueOnce(undefined)
+    await expect(bridge.openReleasePage()).resolves.toBeUndefined()
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('updater_open_release_page', undefined)
+  })
+
   it('rejects invalid session ids and clipboard values before dispatch', async () => {
     vi.mocked(invoke).mockClear()
 
@@ -273,16 +303,24 @@ describe('renderer bridge', () => {
     const statusHandler = vi.fn()
     const historyHandler = vi.fn()
     const noticeHandler = vi.fn()
+    const updaterHandler = vi.fn()
 
     const unsubscribePrompt = bridge.onPromptEvent(promptHandler)
     const unsubscribeStatus = bridge.onConnectionStatus(statusHandler)
     const unsubscribeHistory = bridge.onHistoryChanged(historyHandler)
     const unsubscribeNotice = bridge.onNotice(noticeHandler)
+    const unsubscribeUpdater = bridge.onUpdaterState(updaterHandler)
 
     await Promise.resolve()
 
     expect([...handlers.keys()].sort()).toEqual(
-      ['app:notice', 'connection:status-changed', 'history:changed', 'prompt:event'].sort(),
+      [
+        'app:notice',
+        'connection:status-changed',
+        'history:changed',
+        'prompt:event',
+        'updater:state',
+      ].sort(),
     )
 
     handlers.get('prompt:event')?.({ payload: { type: 'done', requestId: 'r1', sessionId: 's1' } })
@@ -311,9 +349,11 @@ describe('renderer bridge', () => {
     unsubscribeStatus()
     unsubscribeHistory()
     unsubscribeNotice()
+    unsubscribeUpdater()
     expect(stops.get('connection:status-changed')).toHaveBeenCalledTimes(1)
     expect(stops.get('history:changed')).toHaveBeenCalledTimes(1)
     expect(stops.get('app:notice')).toHaveBeenCalledTimes(1)
+    expect(stops.get('updater:state')).toHaveBeenCalledTimes(1)
   })
 
   it('unsubscribes even when listen resolves after the caller disposed it', async () => {

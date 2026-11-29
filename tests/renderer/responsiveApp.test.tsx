@@ -97,6 +97,10 @@ const api = vi.hoisted(() => ({
   onConnectionStatus: vi.fn(),
   onHistoryChanged: vi.fn(),
   onNotice: vi.fn(),
+  checkForUpdate: vi.fn(),
+  installUpdate: vi.fn(),
+  restartForUpdate: vi.fn(),
+  onUpdaterState: vi.fn(),
 }))
 
 vi.mock('@renderer/bridge', () => ({ bridge: api }))
@@ -258,6 +262,12 @@ beforeEach(() => {
   })
   api.onHistoryChanged.mockReturnValue(() => undefined)
   api.onNotice.mockReturnValue(() => undefined)
+  api.checkForUpdate.mockResolvedValue({
+    phase: 'idle',
+    currentVersion: '0.12.0',
+    releaseUrl: 'https://github.com/Dima-Migunov/hermes-iroh-app/releases/latest',
+  })
+  api.onUpdaterState.mockReturnValue(() => undefined)
 })
 
 afterEach(async () => {
@@ -910,13 +920,14 @@ describe('compact drawer accessibility', () => {
   it('contains Tab and Shift+Tab within the open drawer', async () => {
     const element = await mount()
     const drawer = await openDrawer(element)
-    const settings = drawer.querySelector<HTMLButtonElement>('.settings-action')!
+    const settings = drawer.querySelector<HTMLButtonElement>('button[aria-label="Settings"]')!
+    const theme = drawer.querySelector<HTMLButtonElement>('button[aria-label^="Theme:"]')!
     const first = drawer.querySelector<HTMLButtonElement>('.sidebar-toggle')!
 
-    await act(async () => settings.focus())
+    await act(async () => theme.focus())
     const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
     await act(async () => {
-      settings.dispatchEvent(tab)
+      theme.dispatchEvent(tab)
     })
     expect(tab.defaultPrevented).toBe(true)
     expect(document.activeElement).toBe(first)
@@ -932,7 +943,8 @@ describe('compact drawer accessibility', () => {
       first.dispatchEvent(shiftTab)
     })
     expect(shiftTab.defaultPrevented).toBe(true)
-    expect(document.activeElement).toBe(settings)
+    expect(document.activeElement).toBe(theme)
+    expect(document.activeElement).not.toBe(settings)
   })
 
   it('leaves Escape for browser/default behavior while idle without closing the drawer', async () => {
@@ -977,13 +989,13 @@ describe('compact drawer accessibility', () => {
       promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
     })
     const drawer = await openDrawer(element)
-    const settings = drawer.querySelector<HTMLButtonElement>('.settings-action')!
+    const theme = drawer.querySelector<HTMLButtonElement>('button[aria-label^="Theme:"]')!
     const first = drawer.querySelector<HTMLButtonElement>('.sidebar-toggle')!
     const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
 
     await act(async () => {
-      settings.focus()
-      settings.dispatchEvent(tab)
+      theme.focus()
+      theme.dispatchEvent(tab)
     })
 
     const sessionButton = drawer.querySelector<HTMLButtonElement>('.session-button')!

@@ -1,5 +1,6 @@
 import { useEffect, useRef, type RefObject } from 'react'
 import type { ClientConfig, ConnectionStatus } from '@shared/protocol'
+import { AppearancePanel } from './AppearancePanel'
 import { SettingsPanel } from './SettingsPanel'
 import { StatusIndicator } from './StatusIndicator'
 
@@ -48,6 +49,8 @@ export function SettingsPage({
           onSaveConnect={onSaveConnect}
           onCopy={onCopy}
         />
+
+        <AppearancePanel />
       </div>
     </section>
   )

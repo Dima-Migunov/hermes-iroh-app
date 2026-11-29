@@ -1,7 +1,12 @@
+import { act } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { createRoot, type Root } from 'react-dom/client'
+import { afterEach, describe, expect, it } from 'vitest'
 import type { SessionSummary } from '@shared/protocol'
 import { Sidebar } from '@renderer/components/Sidebar'
+import { setPreference } from '@renderer/theme'
+
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
 const sessions: SessionSummary[] = [
   {
@@ -18,8 +23,8 @@ const sessions: SessionSummary[] = [
   },
 ]
 
-function render(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}): string {
-  return renderToStaticMarkup(
+function sidebar(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}) {
+  return (
     <Sidebar
       expanded
       compact={false}
@@ -36,9 +41,25 @@ function render(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}): string 
       onSettings={() => undefined}
       onBackdrop={() => undefined}
       {...overrides}
-    />,
+    />
   )
 }
+
+function render(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}): string {
+  return renderToStaticMarkup(sidebar(overrides))
+}
+
+let root: Root | null = null
+let container: HTMLDivElement | null = null
+
+afterEach(() => {
+  act(() => root?.unmount())
+  container?.remove()
+  root = null
+  container = null
+  setPreference('system')
+  localStorage.clear()
+})
 
 describe('Sidebar expanded state', () => {
   it('shows the brand, session list, status, and settings action', () => {
@@ -178,5 +199,43 @@ describe('Sidebar accessibility', () => {
     expect(html).toContain('<div class="sidebar-sessions">')
     expect(html).toContain('<div class="brand-banner-wrap">')
     expect(html).not.toContain('<div class="sidebar-sessions" inert')
+  })
+})
+
+describe('Sidebar theme action', () => {
+  it('sits immediately after Settings and reports the current preference', () => {
+    const html = render()
+
+    expect(html).toContain('class="sidebar-actions"')
+    expect(html.indexOf('aria-label="Settings"')).toBeGreaterThan(-1)
+    expect(html.indexOf('aria-label="Settings"')).toBeLessThan(
+      html.indexOf('aria-label="Theme: System"'),
+    )
+    expect(render({ expanded: false })).toContain('aria-label="Theme: System"')
+  })
+
+  it('cycles System, Light, Dark, and back while applying each palette', () => {
+    setPreference('system')
+    container = document.createElement('div')
+    document.body.append(container)
+    root = createRoot(container)
+    act(() => root?.render(sidebar()))
+
+    const button = (): HTMLButtonElement | null =>
+      container?.querySelector<HTMLButtonElement>('button[aria-label^="Theme:"]') ?? null
+
+    expect(button()?.getAttribute('aria-label')).toBe('Theme: System')
+
+    for (const [label, theme] of [
+      ['Theme: Light', 'light'],
+      ['Theme: Dark', 'dark'],
+      ['Theme: System', 'system'],
+    ]) {
+      act(() => {
+        button()?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      })
+      expect(button()?.getAttribute('aria-label')).toBe(label)
+      expect(document.documentElement.dataset.theme).toBe(theme)
+    }
   })
 })

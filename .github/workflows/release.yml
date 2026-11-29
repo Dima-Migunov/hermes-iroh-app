@@ -19,6 +19,9 @@ jobs:
   build:
     needs: verify
     runs-on: ${{ matrix.os }}
+    env:
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     strategy:
       fail-fast: false
       matrix:
@@ -69,6 +72,14 @@ jobs:
       - run: npm ci
       - run: npm run tauri:check
       - run: npm run build
+      - name: Require the updater signing material
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ] || [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
+            echo "::error::TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD must be configured before a release"
+            exit 1
+          fi
       - name: Build Tauri bundles
         run: npx tauri build --bundles ${{ matrix.bundles }}
       - name: Build Linux AppImage
@@ -233,6 +244,12 @@ jobs:
         with:
           path: release
           merge-multiple: true
+      - name: Generate the updater manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          node scripts/build-updater-manifest.mjs --directory release --version "$version"
       - name: Verify the exact asset set
         shell: bash
         run: |
@@ -285,7 +302,7 @@ jobs:
             esac
             gh release create "$tag" --draft --verify-tag --notes-file release/RELEASE_NOTES.md "${prerelease_args[@]}"
           fi
-          gh release upload "$tag" release/*.exe release/*.dmg release/*.zip release/*.AppImage release/*.deb release/*.apk release/SHA256SUMS.txt --clobber
+          gh release upload "$tag" release/*.exe release/*.dmg release/*.zip release/*.AppImage release/*.deb release/*.apk release/*.sig release/*.tar.gz release/latest.json release/SHA256SUMS.txt --clobber
           if [[ "$tag" == *-* ]]; then
             gh release edit "$tag" --draft=false --notes-file release/RELEASE_NOTES.md --prerelease
           else

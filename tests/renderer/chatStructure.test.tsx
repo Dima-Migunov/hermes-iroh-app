@@ -33,6 +33,10 @@ const api = vi.hoisted(() => ({
   onConnectionStatus: vi.fn(),
   onHistoryChanged: vi.fn(),
   onNotice: vi.fn(),
+  checkForUpdate: vi.fn(),
+  installUpdate: vi.fn(),
+  restartForUpdate: vi.fn(),
+  onUpdaterState: vi.fn(),
 }))
 
 vi.mock('@renderer/bridge', () => ({ bridge: api }))
@@ -97,6 +101,12 @@ beforeEach(() => {
   api.onConnectionStatus.mockReturnValue(() => undefined)
   api.onHistoryChanged.mockReturnValue(() => undefined)
   api.onNotice.mockReturnValue(() => undefined)
+  api.checkForUpdate.mockResolvedValue({
+    phase: 'idle',
+    currentVersion: '0.8.0',
+    releaseUrl: 'https://github.com/Dima-Migunov/hermes-iroh-app/releases/latest',
+  })
+  api.onUpdaterState.mockReturnValue(() => undefined)
 })
 
 let root: Root | null = null

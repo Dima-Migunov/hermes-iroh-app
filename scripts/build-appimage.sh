@@ -113,3 +113,11 @@ mv "$temporary_output" "$output"
 
 size="$(stat -c '%s' "$output")"
 echo "Built $output ($size bytes)"
+
+# Tauri's updater downloads the AppImage inside a tar.gz signed with the release key.
+archive="$output.tar.gz"
+tar -C "$(dirname "$output")" -czf "$archive" "$(basename "$output")"
+if [ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
+  npx tauri signer sign "$archive" --app-version "$version"
+fi
+echo "Built $archive"

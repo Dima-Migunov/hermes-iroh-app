@@ -175,3 +175,14 @@ export interface AppNotice {
   level: 'info' | 'warning'
   message: string
 }
+
+export type UpdaterPhase = 'idle' | 'available' | 'downloading' | 'ready' | 'failed'
+
+export interface UpdaterState {
+  phase: UpdaterPhase
+  currentVersion: string
+  version?: string
+  progress?: number
+  error?: string
+  releaseUrl: string
+}

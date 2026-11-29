@@ -19,6 +19,7 @@ use crate::protocol::{
 };
 use crate::state::AppState;
 use crate::storage::config::normalize_config;
+use crate::updater::UpdaterState;
 
 const SESSION_ID_LIMIT: usize = 128;
 const PROMPT_TEXT_LIMIT: usize = 200_000;
@@ -608,6 +609,45 @@ pub async fn notices_get(
         .collect())
 }
 
+#[tauri::command]
+pub async fn updater_check(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<UpdaterState, AppError> {
+    ensure_main_window(&window)?;
+    Ok(state.updater.check().await)
+}
+
+#[tauri::command]
+pub async fn updater_install(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<UpdaterState, AppError> {
+    ensure_main_window(&window)?;
+    Ok(state.updater.install().await)
+}
+
+#[tauri::command]
+pub async fn updater_restart(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    ensure_main_window(&window)?;
+    state.updater.restart().map_err(AppError::configuration)
+}
+
+#[tauri::command]
+pub async fn updater_open_release_page(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<(), AppError> {
+    ensure_main_window(&window)?;
+    state
+        .updater
+        .open_release_page()
+        .map_err(AppError::internal)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -776,7 +816,11 @@ mod tests {
         assert!(handlers.contains("commands::attachment_supported"));
         assert!(handlers.contains("commands::attachment_read"));
         assert!(handlers.contains("commands::clipboard_read_image"));
-        assert_eq!(handlers.matches("commands::").count(), 20);
+        assert!(handlers.contains("commands::updater_check"));
+        assert!(handlers.contains("commands::updater_install"));
+        assert!(handlers.contains("commands::updater_restart"));
+        assert!(handlers.contains("commands::updater_open_release_page"));
+        assert_eq!(handlers.matches("commands::").count(), 24);
         assert!(source.contains("is_session_busy(&session_id)"));
         assert!(source.contains("cancel_prompt(session_id.as_deref())"));
     }
@@ -867,6 +911,34 @@ mod tests {
         assert!(source.contains("state.client.attachment_supported().await"));
         assert!(source.contains("state.sessions.read_attachment("));
         assert!(source.contains("encode_clipboard_image_png("));
+    }
+
+    #[test]
+    fn defines_updater_commands_with_main_window_guards() {
+        let source = include_str!("commands.rs");
+
+        for name in [
+            "updater_check",
+            "updater_install",
+            "updater_restart",
+            "updater_open_release_page",
+        ] {
+            let signature = format!("pub async fn {name}");
+            let start = source
+                .find(&signature)
+                .unwrap_or_else(|| panic!("missing command {name}"));
+            let body = source[start..].split_once('{').expect("command body").1;
+            assert!(
+                body.trim_start()
+                    .starts_with("ensure_main_window(&window)?;"),
+                "{name} must reject non-main windows before doing work"
+            );
+        }
+
+        assert!(source.contains("state.updater.check().await"));
+        assert!(source.contains("state.updater.install().await"));
+        assert!(source.contains("state.updater.restart()"));
+        assert!(source.contains("state.updater.open_release_page()"));
     }
 
     #[test]

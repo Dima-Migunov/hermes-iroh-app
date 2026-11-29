@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readdir, rm, truncate, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -10,6 +10,7 @@ import {
   expectedAssetNames,
   publishedName,
   verifyAssetSet,
+  writeUpdaterManifest,
 } from '../../scripts/release-assets.mjs'
 
 const directories = []
@@ -20,16 +21,28 @@ async function temporaryDirectory() {
   return directory
 }
 
+function bundleAssetNames(version) {
+  return expectedAssetNames(version).filter((name) => name !== 'latest.json')
+}
+
 async function createBundleFixture() {
   const root = await temporaryDirectory()
   const bundle = join(root, 'bundle')
 
   const files = {
     'nsis/Hermes Iroh App_0.7.0_x64-setup.exe': 'x64',
+    'nsis/Hermes Iroh App_0.7.0_x64-setup.exe.sig': 'sig-x64',
     'nsis/Hermes Iroh App_0.7.0_arm64-setup.exe': 'arm64',
+    'nsis/Hermes Iroh App_0.7.0_arm64-setup.exe.sig': 'sig-arm64',
     'dmg/Hermes Iroh App_0.7.0_aarch64.dmg': 'dmg',
+    'macos/Hermes Iroh App.app.tar.gz': 'app-tar',
+    'macos/Hermes Iroh App.app.tar.gz.sig': 'sig-app-tar',
     'appimage/hermes-iroh-app_0.7.0_amd64.AppImage': 'appimage-x64',
+    'appimage/hermes-iroh-app_0.7.0_amd64.AppImage.tar.gz': 'appimage-tar-x64',
+    'appimage/hermes-iroh-app_0.7.0_amd64.AppImage.tar.gz.sig': 'sig-appimage-x64',
     'appimage/hermes-iroh-app_0.7.0_aarch64.AppImage': 'appimage-arm64',
+    'appimage/hermes-iroh-app_0.7.0_aarch64.AppImage.tar.gz': 'appimage-tar-arm64',
+    'appimage/hermes-iroh-app_0.7.0_aarch64.AppImage.tar.gz.sig': 'sig-appimage-arm64',
     'deb/hermes-iroh-app_0.7.0_amd64.deb': 'deb-x64',
     'deb/hermes-iroh-app_0.7.0_arm64.deb': 'deb-arm64',
     'apk/hermes-iroh-app-arm64-release.apk': 'apk-arm64',
@@ -64,6 +77,10 @@ describe('release asset naming', () => {
     expect(publishedName({ kind: 'apk', version: '1.0.0', arch: 'arm64' })).toBe(
       'hermes-iroh-app-1.0.0-android-arm64.apk',
     )
+    expect(publishedName({ kind: 'app.tar.gz', version: '1.0.0', arch: 'arm64' })).toBe(
+      'hermes-iroh-app-1.0.0-mac-arm64.app.tar.gz',
+    )
+    expect(publishedName({ kind: 'json', version: '1.0.0', arch: 'all' })).toBe('latest.json')
   })
 
   it('rejects an unsupported asset combination', () => {
@@ -72,26 +89,35 @@ describe('release asset naming', () => {
     )
   })
 
-  it('lists exactly the nine published assets', () => {
-    expect(RELEASE_ASSETS).toHaveLength(9)
+  it('lists the installers, updater artifacts, and manifest', () => {
+    expect(RELEASE_ASSETS).toHaveLength(18)
     expect(expectedAssetNames('0.8.0')).toEqual(
       [
         'hermes-iroh-app-0.8.0-win-x64.exe',
+        'hermes-iroh-app-0.8.0-win-x64.exe.sig',
         'hermes-iroh-app-0.8.0-win-arm64.exe',
+        'hermes-iroh-app-0.8.0-win-arm64.exe.sig',
         'hermes-iroh-app-0.8.0-mac-arm64.dmg',
         'hermes-iroh-app-0.8.0-mac-arm64.zip',
+        'hermes-iroh-app-0.8.0-mac-arm64.app.tar.gz',
+        'hermes-iroh-app-0.8.0-mac-arm64.app.tar.gz.sig',
         'hermes-iroh-app-0.8.0-linux-x86_64.AppImage',
+        'hermes-iroh-app-0.8.0-linux-x86_64.AppImage.tar.gz',
+        'hermes-iroh-app-0.8.0-linux-x86_64.AppImage.tar.gz.sig',
         'hermes-iroh-app-0.8.0-linux-arm64.AppImage',
+        'hermes-iroh-app-0.8.0-linux-arm64.AppImage.tar.gz',
+        'hermes-iroh-app-0.8.0-linux-arm64.AppImage.tar.gz.sig',
         'hermes-iroh-app-0.8.0-linux-amd64.deb',
         'hermes-iroh-app-0.8.0-linux-arm64.deb',
         'hermes-iroh-app-0.8.0-android-arm64.apk',
+        'latest.json',
       ].sort(),
     )
   })
 })
 
 describe('release asset collection', () => {
-  it('renames a Tauri output fixture into the nine published names', async () => {
+  it('renames a Tauri output fixture into the published names', async () => {
     const { root, bundle } = await createBundleFixture()
     const output = join(root, 'release')
 
@@ -102,8 +128,8 @@ describe('release asset collection', () => {
       ditto: async (_appPath, outputPath) => writeFile(outputPath, 'zip'),
     })
 
-    expect(assets).toHaveLength(9)
-    expect((await readdir(output)).sort()).toEqual(expectedAssetNames('0.7.0'))
+    expect(assets).toHaveLength(17)
+    expect((await readdir(output)).sort()).toEqual(bundleAssetNames('0.7.0'))
   })
 
   it('rejects two sources that resolve to the same destination', async () => {
@@ -137,7 +163,58 @@ describe('release asset collection', () => {
       ditto: async (_appPath, outputPath) => writeFile(outputPath, 'zip'),
     })
 
-    expect((await readdir(output)).sort()).toEqual(expectedAssetNames('0.7.0'))
+    expect((await readdir(output)).sort()).toEqual(bundleAssetNames('0.7.0'))
+  })
+})
+
+describe('updater manifest', () => {
+  it('names every desktop target and embeds its signature and download URL', async () => {
+    const { root, bundle } = await createBundleFixture()
+    const output = join(root, 'release')
+    await collectAssets({
+      inputDirs: [bundle],
+      outputDir: output,
+      version: '0.7.0',
+      ditto: async (_appPath, outputPath) => writeFile(outputPath, 'zip'),
+    })
+
+    const manifest = await writeUpdaterManifest({
+      directory: output,
+      version: '0.7.0',
+      repository: 'octo/repo',
+      pubDate: '2026-01-02T03:04:05Z',
+    })
+
+    expect(manifest.version).toBe('0.7.0')
+    expect(manifest.pub_date).toBe('2026-01-02T03:04:05Z')
+    expect(Object.keys(manifest.platforms).sort()).toEqual([
+      'darwin-aarch64',
+      'linux-aarch64',
+      'linux-x86_64',
+      'windows-aarch64',
+      'windows-x86_64',
+    ])
+    expect(manifest.platforms['windows-x86_64']).toEqual({
+      signature: 'sig-x64',
+      url: 'https://github.com/octo/repo/releases/download/v0.7.0/hermes-iroh-app-0.7.0-win-x64.exe',
+    })
+    expect(manifest.platforms['darwin-aarch64'].signature).toBe('sig-app-tar')
+    expect(manifest.platforms['linux-aarch64']).toEqual({
+      signature: 'sig-appimage-arm64',
+      url: 'https://github.com/octo/repo/releases/download/v0.7.0/hermes-iroh-app-0.7.0-linux-arm64.AppImage.tar.gz',
+    })
+
+    const written = JSON.parse(await readFile(join(output, 'latest.json'), 'utf8'))
+    expect(written).toEqual(manifest)
+    await expect(verifyAssetSet(output, '0.7.0')).resolves.toHaveLength(18)
+  })
+
+  it('fails when a signing key output is missing', async () => {
+    const directory = await temporaryDirectory()
+
+    await expect(
+      writeUpdaterManifest({ directory, version: '0.7.0', repository: 'octo/repo' }),
+    ).rejects.toThrow(/Missing updater signature for windows-x86_64/)
   })
 })
 
@@ -148,7 +225,7 @@ describe('release asset verification', () => {
       await writeFile(join(directory, name), 'asset')
     }
 
-    await expect(verifyAssetSet(directory, '0.8.0')).resolves.toHaveLength(9)
+    await expect(verifyAssetSet(directory, '0.8.0')).resolves.toHaveLength(18)
   })
 
   it('fails on a stale name even when the extension count matches', async () => {

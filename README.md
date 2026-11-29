@@ -129,12 +129,41 @@ hermes-iroh-app-0.8.0-android-arm64.apk
 SHA256SUMS.txt
 ```
 
+Desktop releases also publish the signed updater artifacts and manifest:
+
+```text
+hermes-iroh-app-0.8.0-win-x64.exe.sig
+hermes-iroh-app-0.8.0-win-arm64.exe.sig
+hermes-iroh-app-0.8.0-mac-arm64.app.tar.gz
+hermes-iroh-app-0.8.0-mac-arm64.app.tar.gz.sig
+hermes-iroh-app-0.8.0-linux-x86_64.AppImage.tar.gz
+hermes-iroh-app-0.8.0-linux-x86_64.AppImage.tar.gz.sig
+hermes-iroh-app-0.8.0-linux-arm64.AppImage.tar.gz
+hermes-iroh-app-0.8.0-linux-arm64.AppImage.tar.gz.sig
+latest.json
+```
+
 Download `SHA256SUMS.txt` next to the installers and verify the files before installing:
 
 ```bash
 sha256sum -c SHA256SUMS.txt        # Linux
 shasum -a 256 -c SHA256SUMS.txt    # macOS
 ```
+
+### Updates
+
+Desktop builds check the signed `latest.json` from the newest GitHub release a few seconds after
+launch and every 12 hours afterward. An available version appears in a non-blocking notice;
+**Install** downloads the signed bundle and verifies it with the pinned minisign key, and a
+restart only happens after **Restart** is confirmed. Dismissing the notice keeps the current
+version. Failed checks stay silent and retry on the next interval; failed installs are shown in
+the notice without interrupting the session.
+
+Android checks the same manifest and shows the new version with a link to the release page. It
+never downloads or installs an update inside the app: install the APK manually, as described
+above. GitHub's `releases/latest` endpoint does not offer prereleases, so prerelease tags are not
+offered as updates. Builds before the first updater-enabled release have no updater and must be
+installed manually once.
 
 ### Opening unsigned builds
 
@@ -351,6 +380,17 @@ reaches the client. If a prompt sent immediately after a stop is rejected with `
 wait a moment and send it again. The client lock is already free; only the server's session slot
 is still settling. Deletion is rejected only while the named session is generating; idle sessions
 can be deleted even when another session is streaming.
+
+### Appearance
+
+The interface follows the operating system color scheme by default. Change it from the sidebar
+theme button — System → Light → Dark → System, with the preference in its accessible name — or
+from **Settings → Appearance**, where System, Light, and Dark are radio options.
+
+The choice is stored in the renderer's `localStorage` under `hermes.theme` and survives launches.
+**System** keeps following live OS changes; a forced palette ignores them. Both palettes use the
+same theme tokens, so the transcript, Markdown code highlighting, tables, status colors, badges,
+tooltips, and focus rings stay readable.
 
 ### Relay configuration
 
@@ -664,6 +704,10 @@ Matched tool calls are persisted with the assistant message as an additive optio
 | A prompt submitted during a response does not start yet | It is queued for that session. It starts automatically after the active turn completes, fails, or is stopped; use the queue's remove control to discard it. Queues are in memory only and clear on restart. |
 | History notice after launch | A history file was invalid; it was preserved as `*.corrupt-*` and that session starts empty. |
 | Installer rejected for size | Every installer must be at most 25 MB. The release workflow fails instead of publishing an oversized asset. |
+| Update notice does not appear | Desktop checks run shortly after launch and then every 12 hours; Android checks the same manifest. Only the newest non-prerelease GitHub release is offered, so a prerelease tag is ignored. Failed checks stay silent and retry later. |
+| Update install fails | The notice keeps the error and offers **Try again**; the current version stays usable. Verify the release contains `latest.json` and a matching `.sig` for this platform and architecture. |
+| Android shows an update but no Install button | Intentional: Android updates are installed manually from the release-page link. The app never downloads or installs an APK itself. |
+| Release fails on updater signing | Set `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`; the desktop jobs refuse to publish without both. |
 | No Android asset for the device | Only an arm64 APK for Android 7.0 (API 24) and newer is published. 32-bit ARM and x86 devices are not supported. |
 | Android blocks the APK install | Allow installation from unknown sources for the browser or file manager that opens the APK, then open it again. |
 | Android renders a blank or outdated UI | Update the system WebView from the Play Store or the device's app store; the app does not bundle a browser engine. |
@@ -698,12 +742,16 @@ The release workflow (`.github/workflows/release.yml`) runs on any tag matching 
    It resolves every bundle path from `CARGO_TARGET_DIR`, builds the renderer exactly once (via
    `beforeBuildCommand`), and verifies the exact expected asset-name set with
    `scripts/verify-release-assets.mjs` instead of counting extensions before it un-drafts the
-   release. It then publishes one release with all nine installers plus `SHA256SUMS.txt`.
+   release. It generates `latest.json` with `scripts/build-updater-manifest.mjs`, then publishes
+   one release with all nine installers, the signed desktop updater bundles, `latest.json`, and
+   `SHA256SUMS.txt`.
 
 `scripts/release-assets.mjs` is the single source for asset naming and verification: the
-collection script, the size check, the tests, and the workflow verification all read the same
-table. A duplicate destination fails the run instead of silently dropping one of the artifacts,
-and the staging directory is cleared before every collection. `scripts/build-appimage.sh` pins
+collection script, the size check, the manifest builder, the tests, and the workflow verification
+all read the same table. The manifest step fails when an updater signature is missing, and the
+size check still measures only the nine installers. A duplicate destination fails the run
+instead of silently dropping one of the artifacts, and the staging directory is cleared before
+every collection. `scripts/build-appimage.sh` pins
 the `appimagetool` release and verifies its SHA-256 (`APPIMAGETOOL_SHA256_X86_64` /
 `APPIMAGETOOL_SHA256_AARCH64`) before running it, writing to a temporary path and renaming on
 success.
@@ -724,6 +772,25 @@ The APK is self-signed by the project and is not distributed through an app stor
 release keystore and its passwords like `client.key`.** An installed APK can only be updated by
 an APK signed with the same key; if the keystore is lost, users must uninstall the app and
 allowlist the new client `NodeId` after reinstalling.
+
+### Updater signing key
+
+Desktop releases sign the updater manifest and bundles with a minisign key. The public key is
+pinned in `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`); the private key never enters
+the repository. Generate the pair once and store both secrets:
+
+```bash
+npx tauri signer generate -w ~/.hermes-iroh/updater.key
+gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.hermes-iroh/updater.key
+gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+```
+
+The password is the one chosen during generation. The desktop build jobs fail before packaging
+when either secret is missing rather than publishing an unsigned update.
+
+**Back up the private key and its password like the Android release keystore and `client.key`.**
+If the key is lost, installed apps cannot verify a new updater manifest and must be reinstalled
+manually once; rotating the key has the same one-time cost.
 
 For a prerelease, use a semver prerelease suffix; the GitHub Release is marked as a prerelease:
 
@@ -851,6 +918,15 @@ git tag --delete v0.2.1
     Press `Escape` or use the stop button: only the session on screen stops; the other keeps its
     badge. Let both finish, cancel one, and fail one with a protocol test server; each badge
     disappears on its own terminal outcome.
+27. Change the theme from the sidebar theme button and from **Settings → Appearance**. Expected:
+    System is the default; each activation of the sidebar action advances System → Light → Dark →
+    System and its accessible name reports the preference; the settings radio group offers all
+    three options and applies a click immediately. A forced Light or Dark palette survives a
+    relaunch and the code-block highlighting follows it, while **System** keeps following live OS
+    changes without losing the draft, focus, or active session. In both palettes the transcript,
+    code blocks, tables, badges, tooltips, settings controls, and focus rings keep readable
+    contrast, both sidebar icon buttons stay reachable in the rail at the minimum width, and a
+    forced launch shows no flash of the other palette before the first paint.
 
 ### Android end-to-end checklist
 

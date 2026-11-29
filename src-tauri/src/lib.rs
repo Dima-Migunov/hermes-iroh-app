@@ -11,6 +11,7 @@ pub mod sessions;
 pub mod state;
 pub mod storage;
 pub mod targets;
+pub mod updater;
 
 #[cfg(desktop)]
 use std::sync::atomic::Ordering;
@@ -43,12 +44,17 @@ use crate::storage::data_dir::{config_path, history_dir};
 use crate::storage::history::HistoryStore;
 use crate::storage::keys::{load_identity, ClientIdentity};
 use crate::targets::validate_server_target;
+use crate::updater::UpdaterController;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let app = tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_opener::init());
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    let app = builder
         .invoke_handler(tauri::generate_handler![
             commands::identity_get,
             commands::config_get,
@@ -70,6 +76,10 @@ pub fn run() {
             commands::attachment_read,
             commands::clipboard_read_image,
             commands::notices_get,
+            commands::updater_check,
+            commands::updater_install,
+            commands::updater_restart,
+            commands::updater_open_release_page,
         ])
         .setup(|app| {
             if let Err(error) = setup_app(app) {
@@ -107,6 +117,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         || config_result.config.server_node_id.is_some();
 
     let events: Arc<dyn EventSink> = Arc::new(TauriEventSink::new(app.handle().clone()));
+    let updater = Arc::new(UpdaterController::new(
+        app.handle().clone(),
+        Arc::clone(&events),
+        app.package_info().version.to_string(),
+    ));
 
     let sessions = SessionStore::new(
         HistoryStore::new(history_dir(&directory)),
@@ -200,12 +215,14 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         sessions,
         coordinator,
         events: Arc::clone(&events),
+        updater: Arc::clone(&updater),
         notices,
         app: app.handle().clone(),
         shutdown_started: std::sync::atomic::AtomicBool::new(false),
         lifecycle: Arc::new(tokio::sync::Mutex::new(())),
     };
     app.manage(state);
+    updater.spawn_scheduler();
 
     create_main_window(app)?;
     #[cfg(desktop)]
@@ -255,15 +272,24 @@ const DESKTOP_MIN_WIDTH: f64 = 360.0;
 const DESKTOP_MIN_HEIGHT: f64 = 600.0;
 
 #[cfg(desktop)]
+fn window_background_color(theme: Option<tauri::Theme>) -> tauri::window::Color {
+    match theme {
+        Some(tauri::Theme::Light) => tauri::window::Color(0xf7, 0xf8, 0xfa, 0xff),
+        _ => tauri::window::Color(0x10, 0x14, 0x18, 0xff),
+    }
+}
+
+#[cfg(desktop)]
 fn create_main_window(app: &tauri::App) -> Result<(), AppError> {
     let version = app.package_info().version.to_string();
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title(format!("Hermes Iroh: {version} - Disconnected"))
         .inner_size(DESKTOP_INITIAL_WIDTH, DESKTOP_INITIAL_HEIGHT)
         .min_inner_size(DESKTOP_MIN_WIDTH, DESKTOP_MIN_HEIGHT)
         .disable_drag_drop_handler()
         .visible(false)
-        .background_color(tauri::window::Color(0x10, 0x14, 0x18, 0xff))
+        .theme(None)
+        .background_color(window_background_color(None))
         .on_navigation(navigation_allowed)
         .on_new_window(|_url, _features| NewWindowResponse::Deny)
         .on_page_load(|window, payload| {
@@ -272,10 +298,12 @@ fn create_main_window(app: &tauri::App) -> Result<(), AppError> {
             }
         })
         .build()
-        .map(|_| ())
         .map_err(|error| {
             AppError::internal(format!("The main window could not be created. ({error})"))
-        })
+        })?;
+
+    let _ = window.set_background_color(Some(window_background_color(window.theme().ok())));
+    Ok(())
 }
 
 #[cfg(mobile)]
@@ -462,5 +490,21 @@ mod window_size_tests {
     #[test]
     fn desktop_minimum_width_is_below_the_compact_breakpoint() {
         assert!(DESKTOP_MIN_WIDTH < 720.0);
+    }
+
+    #[test]
+    fn desktop_background_follows_the_system_theme() {
+        assert_eq!(
+            window_background_color(Some(tauri::Theme::Light)),
+            tauri::window::Color(0xf7, 0xf8, 0xfa, 0xff)
+        );
+        assert_eq!(
+            window_background_color(Some(tauri::Theme::Dark)),
+            tauri::window::Color(0x10, 0x14, 0x18, 0xff)
+        );
+        assert_eq!(
+            window_background_color(None),
+            tauri::window::Color(0x10, 0x14, 0x18, 0xff)
+        );
     }
 }

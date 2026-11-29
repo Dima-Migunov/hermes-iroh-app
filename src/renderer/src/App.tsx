@@ -4,6 +4,7 @@ import type { StoredMessage } from '@shared/protocol'
 import { SettingsPage } from './components/SettingsPage'
 import { SessionWorkspace } from './components/SessionWorkspace'
 import { Sidebar } from './components/Sidebar'
+import { UpdateNotice } from './components/UpdateNotice'
 import { formatWindowTitle } from './connection'
 import { useChatController } from './useChatController'
 import { useMediaQuery } from './useMediaQuery'
@@ -191,6 +192,7 @@ export default function App() {
 
       <main className="workspace" inert={compact && sidebar.expanded}>
         <div className="notices" hidden={activeView !== 'chat'}>
+          <UpdateNotice />
           {state.notices.map((notice) => (
             <div key={notice.id} className="notice" role="status">
               <span>{notice.message}</span>

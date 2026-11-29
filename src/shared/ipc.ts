@@ -5,6 +5,7 @@ import type {
   ConnectionStatus,
   PromptEvent,
   SessionDeletionResult,
+  UpdaterState,
   SessionSnapshot,
   SessionSummary,
 } from './protocol'
@@ -44,7 +45,12 @@ export interface IpcApi {
   attachmentSupported(): Promise<boolean>
   attachmentRead(sessionId: string, attachmentId: string): Promise<string>
   clipboardReadImage(): Promise<{ mime: string; data: string } | null>
+  checkForUpdate(): Promise<UpdaterState>
+  installUpdate(): Promise<UpdaterState>
+  restartForUpdate(): Promise<void>
+  openReleasePage(): Promise<void>
   onPromptEvent(handler: (event: PromptEvent) => void): () => void
+  onUpdaterState(handler: (state: UpdaterState) => void): () => void
   onConnectionStatus(handler: (status: ConnectionStatus) => void): () => void
   onHistoryChanged(handler: () => void): () => void
   onNotice(handler: (notice: AppNotice) => void): () => void

@@ -310,6 +310,10 @@ describe('composer send button focus', () => {
     expect(rule).toContain('outline: 2px solid var(--accent)')
     expect(rule).not.toContain('outline: none')
   })
+
+  it('keeps primary button content on the palette contrast color', () => {
+    expect(cssRule('.primary-button')).toMatch(/color:\s*var\(--accent-contrast\)/)
+  })
 })
 
 describe('user message rail', () => {
@@ -400,5 +404,49 @@ describe('sidebar session scrolling', () => {
     expect(rail).toMatch(/grid-template-rows:\s*0fr/)
     expect(rail).toMatch(/visibility:\s*hidden/)
     expect(rail).toMatch(/pointer-events:\s*none/)
+  })
+})
+
+function mediaLightBlock() {
+  const start = css.indexOf('@media (prefers-color-scheme: light)')
+  expect(start, 'missing light color scheme media query').toBeGreaterThan(-1)
+  const open = css.indexOf('{', start)
+  const close = css.indexOf('\n}', open)
+  expect(close).toBeGreaterThan(open)
+  return css.slice(open + 1, close)
+}
+
+function customProperties(block) {
+  return [...block.matchAll(/--[\w-]+(?=\s*:)/g)].map(([name]) => name).sort()
+}
+
+describe('theme scopes', () => {
+  it('defines the same custom properties in both palettes and every light scope', () => {
+    const rootTokens = customProperties(cssRule(':root'))
+
+    expect(customProperties(mediaLightBlock())).toEqual(rootTokens)
+    expect(customProperties(cssRule(":root[data-theme='light']"))).toEqual(rootTokens)
+  })
+
+  it('keeps system as the default and follows the OS preference', () => {
+    expect(cssRule(':root')).toMatch(/color-scheme:\s*dark/)
+
+    const mediaBlock = mediaLightBlock()
+    expect(mediaBlock).toContain(':root:not([data-theme])')
+    expect(mediaBlock).toContain(":root[data-theme='system']")
+    expect(mediaBlock).toMatch(/color-scheme:\s*light/)
+    expect(cssRule(":root[data-theme='light']")).toMatch(/color-scheme:\s*light/)
+  })
+
+  it('loads code highlighting from the theme module instead of media imports', () => {
+    expect(css).not.toMatch(/@import[^;]*highlight\.js/)
+  })
+})
+
+describe('sidebar actions', () => {
+  it('groups Settings and the theme action in a row that stacks in the rail', () => {
+    expect(cssRule('.sidebar-actions')).toMatch(/display:\s*flex/)
+    expect(cssRule('.sidebar-actions')).toMatch(/gap:\s*4px/)
+    expect(cssRule('.sidebar--rail .sidebar-actions')).toMatch(/flex-direction:\s*column/)
   })
 })

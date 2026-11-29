@@ -1,10 +1,11 @@
 import { spawnSync } from 'node:child_process'
-import { copyFile, mkdir, readdir, rm, stat } from 'node:fs/promises'
+import { copyFile, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
 export const MAX_INSTALLER_BYTES = 25_000_000
 
 const INSTALLER_PATTERN = /\.(exe|dmg|zip|AppImage|deb|apk)$/
+const ASSET_PATTERN = /(\.exe|\.dmg|\.zip|\.AppImage|\.deb|\.apk|\.sig|\.tar\.gz)$|^latest\.json$/
 
 /**
  * The single source of truth for release asset naming and verification.
@@ -12,17 +13,27 @@ const INSTALLER_PATTERN = /\.(exe|dmg|zip|AppImage|deb|apk)$/
  */
 export const RELEASE_ASSETS = Object.freeze([
   Object.freeze({ kind: 'exe', platform: 'win', arch: 'x64', count: 1 }),
+  Object.freeze({ kind: 'exe.sig', platform: 'win', arch: 'x64', count: 1 }),
   Object.freeze({ kind: 'exe', platform: 'win', arch: 'arm64', count: 1 }),
+  Object.freeze({ kind: 'exe.sig', platform: 'win', arch: 'arm64', count: 1 }),
   Object.freeze({ kind: 'dmg', platform: 'mac', arch: 'arm64', count: 1 }),
   Object.freeze({ kind: 'zip', platform: 'mac', arch: 'arm64', count: 1 }),
+  Object.freeze({ kind: 'app.tar.gz', platform: 'mac', arch: 'arm64', count: 1 }),
+  Object.freeze({ kind: 'app.tar.gz.sig', platform: 'mac', arch: 'arm64', count: 1 }),
   Object.freeze({ kind: 'AppImage', platform: 'linux', arch: 'x86_64', count: 1 }),
+  Object.freeze({ kind: 'AppImage.tar.gz', platform: 'linux', arch: 'x86_64', count: 1 }),
+  Object.freeze({ kind: 'AppImage.tar.gz.sig', platform: 'linux', arch: 'x86_64', count: 1 }),
   Object.freeze({ kind: 'AppImage', platform: 'linux', arch: 'arm64', count: 1 }),
+  Object.freeze({ kind: 'AppImage.tar.gz', platform: 'linux', arch: 'arm64', count: 1 }),
+  Object.freeze({ kind: 'AppImage.tar.gz.sig', platform: 'linux', arch: 'arm64', count: 1 }),
   Object.freeze({ kind: 'deb', platform: 'linux', arch: 'amd64', count: 1 }),
   Object.freeze({ kind: 'deb', platform: 'linux', arch: 'arm64', count: 1 }),
   Object.freeze({ kind: 'apk', platform: 'android', arch: 'arm64', count: 1 }),
+  Object.freeze({ kind: 'json', platform: 'all', arch: 'all', count: 1 }),
 ])
 
 export function publishedName({ kind, version, arch }) {
+  if (kind === 'json') return 'latest.json'
   const asset = RELEASE_ASSETS.find((entry) => entry.kind === kind && entry.arch === arch)
   if (!asset) {
     throw new Error(`Unsupported release asset: ${kind}/${arch}`)
@@ -42,11 +53,13 @@ export function expectedAssetNames(version) {
 }
 
 function archFromName(name, kind) {
-  if (kind === 'dmg' || kind === 'zip' || kind === 'apk') return 'arm64'
+  if (kind === 'dmg' || kind === 'zip' || kind === 'apk' || kind.startsWith('app.tar.gz')) {
+    return 'arm64'
+  }
 
   const normalized = name.toLowerCase()
   if (normalized.includes('arm64') || normalized.includes('aarch64')) return 'arm64'
-  if (kind === 'AppImage') return 'x86_64'
+  if (kind.startsWith('AppImage')) return 'x86_64'
   if (kind === 'deb') return 'amd64'
   return 'x64'
 }
@@ -80,14 +93,23 @@ function dittoArchive(appPath, outputPath) {
   }
 }
 
-function installerKind(name) {
-  if (name.endsWith('.exe')) return 'exe'
-  if (name.endsWith('.dmg')) return 'dmg'
-  if (name.endsWith('.zip')) return 'zip'
-  if (name.endsWith('.AppImage')) return 'AppImage'
-  if (name.endsWith('.deb')) return 'deb'
-  if (name.endsWith('.apk')) return 'apk'
-  return null
+const ASSET_SUFFIXES = [
+  ['app.tar.gz.sig', 'app.tar.gz.sig'],
+  ['app.tar.gz', 'app.tar.gz'],
+  ['AppImage.tar.gz.sig', 'AppImage.tar.gz.sig'],
+  ['AppImage.tar.gz', 'AppImage.tar.gz'],
+  ['.exe.sig', 'exe.sig'],
+  ['.exe', 'exe'],
+  ['.dmg', 'dmg'],
+  ['.zip', 'zip'],
+  ['.AppImage', 'AppImage'],
+  ['.deb', 'deb'],
+  ['.apk', 'apk'],
+]
+
+function assetKind(name) {
+  const match = ASSET_SUFFIXES.find(([suffix]) => name.endsWith(suffix))
+  return match ? match[1] : null
 }
 
 export async function collectAssets({
@@ -128,7 +150,7 @@ export async function collectAssets({
 
     if (entry.directory) continue
 
-    const kind = installerKind(basename(entry.path))
+    const kind = assetKind(basename(entry.path))
     if (!kind) continue
 
     const arch = archFromName(basename(entry.path), kind)
@@ -147,10 +169,69 @@ export async function collectAssets({
   return assets.sort((left, right) => left.destination.localeCompare(right.destination))
 }
 
+const UPDATER_PLATFORMS = Object.freeze([
+  { target: 'windows-x86_64', kind: 'exe', arch: 'x64', signature: 'exe.sig' },
+  { target: 'windows-aarch64', kind: 'exe', arch: 'arm64', signature: 'exe.sig' },
+  { target: 'darwin-aarch64', kind: 'app.tar.gz', arch: 'arm64', signature: 'app.tar.gz.sig' },
+  {
+    target: 'linux-x86_64',
+    kind: 'AppImage.tar.gz',
+    arch: 'x86_64',
+    signature: 'AppImage.tar.gz.sig',
+  },
+  {
+    target: 'linux-aarch64',
+    kind: 'AppImage.tar.gz',
+    arch: 'arm64',
+    signature: 'AppImage.tar.gz.sig',
+  },
+])
+
+/** Writes the signed update manifest Tauri's updater reads from the latest release. */
+export async function writeUpdaterManifest({
+  directory,
+  version,
+  repository = process.env.GITHUB_REPOSITORY || 'Dima-Migunov/hermes-iroh-app',
+  pubDate = new Date().toISOString(),
+}) {
+  if (typeof version !== 'string' || version.length === 0) {
+    throw new Error('A version is required.')
+  }
+
+  const base = `https://github.com/${repository}/releases/download/v${version}`
+  const platforms = {}
+
+  for (const entry of UPDATER_PLATFORMS) {
+    const signatureName = publishedName({
+      kind: entry.signature,
+      version,
+      arch: entry.arch,
+    })
+    let signature
+    try {
+      signature = (await readFile(join(directory, signatureName), 'utf8')).trim()
+    } catch {
+      throw new Error(`Missing updater signature for ${entry.target}: ${signatureName}`)
+    }
+    if (signature.length === 0) {
+      throw new Error(`Empty updater signature for ${entry.target}: ${signatureName}`)
+    }
+
+    platforms[entry.target] = {
+      signature,
+      url: `${base}/${publishedName({ kind: entry.kind, version, arch: entry.arch })}`,
+    }
+  }
+
+  const manifest = { version, pub_date: pubDate, platforms }
+  await writeFile(join(directory, 'latest.json'), `${JSON.stringify(manifest, null, 2)}\n`)
+  return manifest
+}
+
 export async function verifyAssetSet(directory, version) {
   const entries = await readdir(directory, { withFileTypes: true })
   const present = entries
-    .filter((entry) => entry.isFile() && INSTALLER_PATTERN.test(entry.name))
+    .filter((entry) => entry.isFile() && ASSET_PATTERN.test(entry.name))
     .map((entry) => entry.name)
     .sort()
 

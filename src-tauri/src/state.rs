@@ -10,6 +10,7 @@ use crate::prompt::PromptCoordinator;
 use crate::protocol::ClientConfig;
 use crate::sessions::SessionStore;
 use crate::storage::config::ConfigStore;
+use crate::updater::UpdaterController;
 
 pub struct AppState {
     pub node_id: String,
@@ -19,6 +20,7 @@ pub struct AppState {
     pub sessions: SessionStore,
     pub coordinator: Arc<PromptCoordinator>,
     pub events: Arc<dyn EventSink>,
+    pub updater: Arc<UpdaterController>,
     pub notices: Vec<String>,
     pub app: AppHandle,
     pub shutdown_started: AtomicBool,

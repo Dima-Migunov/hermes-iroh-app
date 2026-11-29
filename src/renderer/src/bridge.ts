@@ -10,6 +10,7 @@ import type {
   SessionDeletionResult,
   SessionSnapshot,
   SessionSummary,
+  UpdaterState,
 } from '@shared/protocol'
 import {
   isValidAttachmentCount,
@@ -25,6 +26,7 @@ const EVENTS = {
   connectionStatusChanged: 'connection:status-changed',
   historyChanged: 'history:changed',
   notice: 'app:notice',
+  updaterState: 'updater:state',
 } as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -267,6 +269,18 @@ const api: IpcApi = {
   clipboardReadImage: async () =>
     call<{ mime: string; data: string } | null>('clipboard_read_image'),
 
+  checkForUpdate: async () => call<UpdaterState>('updater_check'),
+
+  installUpdate: async () => call<UpdaterState>('updater_install'),
+
+  restartForUpdate: async () => {
+    await call('updater_restart')
+  },
+
+  openReleasePage: async () => {
+    await call('updater_open_release_page')
+  },
+
   onPromptEvent: (handler: (event: PromptEvent) => void) =>
     subscribe(EVENTS.promptEvent, handler),
 
@@ -277,6 +291,9 @@ const api: IpcApi = {
     subscribe(EVENTS.historyChanged, handler),
 
   onNotice: (handler: (notice: AppNotice) => void) => subscribe(EVENTS.notice, handler),
+
+  onUpdaterState: (handler: (state: UpdaterState) => void) =>
+    subscribe(EVENTS.updaterState, handler),
 }
 
 export const bridge: IpcApi = Object.freeze(api)

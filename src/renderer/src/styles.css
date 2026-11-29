@@ -1,5 +1,3 @@
-@import 'highlight.js/styles/github-dark.css';
-
 :root {
   color-scheme: dark;
   --bg: #0e1216;
@@ -12,10 +10,107 @@
   --accent-strong: #2f7fe8;
   --accent-button: #1f6fd0;
   --accent-button-hover: #1a5fb4;
+  --accent-soft: rgba(76, 154, 255, 0.14);
+  --accent-contrast: #fff;
   --danger: #ff7b72;
+  --danger-bg: #3a1a1c;
   --warning: #d29922;
   --success: #3fb950;
+  --sidebar-bg: #10161c;
+  --composer-bg: #0f151a;
+  --control-bg: #0b0f13;
+  --brand-version-text: #101010;
+  --status-idle: #6e7681;
+  --notice-bg: #2a2413;
+  --notice-text: #f0d58a;
+  --error-bg: #2c1618;
+  --user-message-bg: #172433;
+  --user-message-border: #24374a;
+  --warning-soft-border: rgb(196 112 112 / 45%);
+  --warning-soft-bg: rgb(196 112 112 / 8%);
+  --shadow-drawer: 0 0 32px rgb(0 0 0 / 45%);
+  --shadow-popover: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --shadow-button: 0 6px 18px rgba(0, 0, 0, 0.35);
+  --backdrop: rgb(0 0 0 / 55%);
+  --badge-bg: rgba(0, 0, 0, 0.25);
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]),
+  :root[data-theme='system'] {
+    color-scheme: light;
+    --bg: #f7f8fa;
+    --panel: #fff;
+    --panel-raised: #eef1f5;
+    --border: #d6dce4;
+    --text: #12181f;
+    --text-muted: #56616d;
+    --accent: #1b66c9;
+    --accent-strong: #1a5fb4;
+    --accent-button: #1f6fd0;
+    --accent-button-hover: #1a5fb4;
+    --accent-soft: rgba(31, 111, 208, 0.12);
+    --accent-contrast: #fff;
+    --danger: #b3261e;
+    --danger-bg: #fdecea;
+    --warning: #8a6100;
+    --success: #1a7f37;
+    --sidebar-bg: #eef1f5;
+    --composer-bg: #f0f3f6;
+    --control-bg: #fff;
+    --brand-version-text: #101010;
+    --status-idle: #8b949e;
+    --notice-bg: #fff8e1;
+    --notice-text: #6b5200;
+    --error-bg: #fdecea;
+    --user-message-bg: #e8f0fb;
+    --user-message-border: #c3d7f0;
+    --warning-soft-border: rgb(179 38 30 / 35%);
+    --warning-soft-bg: rgb(179 38 30 / 6%);
+    --shadow-drawer: 0 0 32px rgb(15 23 32 / 20%);
+    --shadow-popover: 0 8px 24px rgb(15 23 32 / 18%);
+    --shadow-button: 0 6px 18px rgb(15 23 32 / 18%);
+    --backdrop: rgb(15 23 32 / 35%);
+    --badge-bg: rgb(0 0 0 / 12%);
+  }
+}
+
+:root[data-theme='light'] {
+  color-scheme: light;
+  --bg: #f7f8fa;
+  --panel: #fff;
+  --panel-raised: #eef1f5;
+  --border: #d6dce4;
+  --text: #12181f;
+  --text-muted: #56616d;
+  --accent: #1b66c9;
+  --accent-strong: #1a5fb4;
+  --accent-button: #1f6fd0;
+  --accent-button-hover: #1a5fb4;
+  --accent-soft: rgba(31, 111, 208, 0.12);
+  --accent-contrast: #fff;
+  --danger: #b3261e;
+  --danger-bg: #fdecea;
+  --warning: #8a6100;
+  --success: #1a7f37;
+  --sidebar-bg: #eef1f5;
+  --composer-bg: #f0f3f6;
+  --control-bg: #fff;
+  --brand-version-text: #101010;
+  --status-idle: #8b949e;
+  --notice-bg: #fff8e1;
+  --notice-text: #6b5200;
+  --error-bg: #fdecea;
+  --user-message-bg: #e8f0fb;
+  --user-message-border: #c3d7f0;
+  --warning-soft-border: rgb(179 38 30 / 35%);
+  --warning-soft-bg: rgb(179 38 30 / 6%);
+  --shadow-drawer: 0 0 32px rgb(15 23 32 / 20%);
+  --shadow-popover: 0 8px 24px rgb(15 23 32 / 18%);
+  --shadow-button: 0 6px 18px rgb(15 23 32 / 18%);
+  --backdrop: rgb(15 23 32 / 35%);
+  --badge-bg: rgb(0 0 0 / 12%);
 }
 
 * {
@@ -68,7 +163,7 @@ textarea {
   padding-left: max(16px, env(safe-area-inset-left));
   border-right: 1px solid var(--border);
   overflow: hidden;
-  background: #10161c;
+  background: var(--sidebar-bg);
   transition:
     width 200ms cubic-bezier(0.4, 0, 0.2, 1),
     gap 200ms cubic-bezier(0.4, 0, 0.2, 1),
@@ -96,7 +191,7 @@ textarea {
   width: min(300px, 82vw);
   height: 100vh;
   height: 100dvh;
-  box-shadow: 0 0 32px rgb(0 0 0 / 45%);
+  box-shadow: var(--shadow-drawer);
 }
 
 .sidebar-backdrop {
@@ -106,7 +201,7 @@ textarea {
   margin: 0;
   padding: 0;
   border: 0;
-  background: rgb(0 0 0 / 55%);
+  background: var(--backdrop);
   cursor: pointer;
 }
 
@@ -211,7 +306,7 @@ textarea {
   top: 50%;
   right: 10px;
   transform: translateY(-50%);
-  color: #101010;
+  color: var(--brand-version-text);
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 10px;
   font-weight: 700;
@@ -234,7 +329,7 @@ textarea {
   width: 10px;
   height: 10px;
   border-radius: 50%;
-  background: #6e7681;
+  background: var(--status-idle);
   flex: none;
 }
 
@@ -320,7 +415,7 @@ textarea {
   width: 100%;
   min-width: 0;
   padding: 8px 10px;
-  background: #0b0f13;
+  background: var(--control-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
 }
@@ -352,12 +447,13 @@ textarea {
   margin-top: 8px;
   background: var(--accent-strong);
   border-color: var(--accent);
+  color: var(--accent-contrast);
   font-weight: 600;
 }
 
 .stop-button,
 .danger-button {
-  background: #3a1a1c;
+  background: var(--danger-bg);
   border-color: var(--danger);
   color: var(--danger);
 }
@@ -494,7 +590,7 @@ textarea:disabled {
   margin-left: auto;
   padding: 1px 6px 1px 5px;
   border-radius: 999px;
-  background: rgba(76, 154, 255, 0.14);
+  background: var(--accent-soft);
   font-size: 10px;
   font-weight: 500;
   line-height: 1.4;
@@ -730,6 +826,18 @@ textarea:disabled {
   color: var(--text);
 }
 
+.sidebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.sidebar--rail .sidebar-actions {
+  flex-direction: column;
+  gap: 8px;
+}
+
 .workspace {
   grid-column: 2;
   display: flex;
@@ -783,6 +891,151 @@ textarea:disabled {
   background: var(--panel);
 }
 
+.appearance-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+}
+
+.appearance-option {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-raised);
+  cursor: pointer;
+  transition:
+    border-color 120ms ease,
+    background 120ms ease;
+}
+
+.appearance-option:hover {
+  border-color: var(--text-muted);
+}
+
+.appearance-option--selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.appearance-option:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.appearance-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Fixed preview palettes: a card advertises its theme regardless of the active one. */
+.appearance-preview {
+  display: grid;
+  grid-template-columns: 30% 1fr;
+  gap: 4px;
+  aspect-ratio: 16 / 10;
+  padding: 8px;
+  border: 1px solid rgb(127 127 127 / 25%);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.appearance-preview--dark {
+  background: #0e1216;
+}
+
+.appearance-preview--light {
+  background: #f7f8fa;
+}
+
+.appearance-preview--system {
+  grid-template-columns: 1fr;
+  place-items: center;
+  background: linear-gradient(135deg, #f7f8fa 50%, #0e1216 50%);
+}
+
+.appearance-preview--system svg {
+  padding: 5px;
+  border-radius: 999px;
+  background: rgb(20 27 34 / 80%);
+  color: #e6edf3;
+}
+
+.appearance-preview-sidebar {
+  border-radius: 4px;
+}
+
+.appearance-preview--dark .appearance-preview-sidebar {
+  background: #10161c;
+}
+
+.appearance-preview--light .appearance-preview-sidebar {
+  background: #eef1f5;
+}
+
+.appearance-preview-main {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+}
+
+.appearance-preview-line {
+  display: block;
+  height: 6px;
+  border-radius: 999px;
+}
+
+.appearance-preview-line--short {
+  width: 62%;
+}
+
+.appearance-preview--dark .appearance-preview-line {
+  background: #26313c;
+}
+
+.appearance-preview--light .appearance-preview-line {
+  background: #d6dce4;
+}
+
+.appearance-preview--dark .appearance-preview-line--accent {
+  background: #4c9aff;
+}
+
+.appearance-preview--light .appearance-preview-line--accent {
+  background: #1b66c9;
+}
+
+.appearance-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 2px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.appearance-check {
+  flex: none;
+  color: var(--accent);
+  opacity: 0;
+}
+
+.appearance-option--selected .appearance-check {
+  opacity: 1;
+}
+
 .notices {
   flex: none;
   max-height: 30vh;
@@ -806,14 +1059,34 @@ textarea:disabled {
   overflow-y: auto;
   padding: 8px 16px;
   font-size: 13px;
-  background: #2a2413;
+  background: var(--notice-bg);
   border-bottom: 1px solid var(--border);
-  color: #f0d58a;
+  color: var(--notice-text);
 }
 
 .error-banner {
-  background: #2c1618;
+  background: var(--error-bg);
   color: var(--danger);
+}
+
+.notice-actions {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.notice-actions .primary-button,
+.notice-actions .secondary-button {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.notice-link {
+  color: inherit;
+  text-decoration: underline;
 }
 
 .notice-dismiss {
@@ -865,10 +1138,10 @@ textarea:disabled {
   border: 1px solid var(--accent-button);
   border-radius: 999px;
   background: var(--accent-button);
-  color: #fff;
+  color: var(--accent-contrast);
   font-size: 12px;
   font-weight: 600;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+  box-shadow: var(--shadow-button);
   cursor: pointer;
   transition: background 120ms ease;
 }
@@ -884,7 +1157,7 @@ textarea:disabled {
   align-items: center;
   justify-content: center;
   border-radius: 999px;
-  background: rgba(0, 0, 0, 0.25);
+  background: var(--badge-bg);
   font-variant-numeric: tabular-nums;
 }
 
@@ -945,7 +1218,7 @@ textarea:disabled {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--panel);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-popover);
   color: var(--text);
   font-size: 12px;
   line-height: 1.45;
@@ -986,8 +1259,8 @@ textarea:disabled {
 }
 
 .message--user {
-  background: #172433;
-  border-color: #24374a;
+  background: var(--user-message-bg);
+  border-color: var(--user-message-border);
 }
 
 .message-header {
@@ -1085,13 +1358,13 @@ textarea:disabled {
 .markdown code {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 13px;
-  background: #0b0f13;
+  background: var(--control-bg);
   border-radius: 4px;
   padding: 1px 4px;
 }
 
 .markdown pre {
-  background: #0b0f13;
+  background: var(--control-bg);
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 12px;
@@ -1191,7 +1464,7 @@ textarea:disabled {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--panel-raised);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-popover);
   color: var(--text);
   font-size: 12px;
   line-height: 1.45;
@@ -1257,10 +1530,10 @@ textarea:disabled {
 .generative-ui__fallback {
   margin: 0;
   padding: 10px 12px;
-  border: 1px solid rgb(196 112 112 / 45%);
+  border: 1px solid var(--warning-soft-border);
   border-radius: 8px;
   color: var(--warning);
-  background: rgb(196 112 112 / 8%);
+  background: var(--warning-soft-bg);
   font-size: 13px;
 }
 
@@ -1326,7 +1599,7 @@ textarea:disabled {
   flex: none;
   padding: 8px clamp(16px, 4vw, 40px);
   border-top: 1px solid var(--border);
-  background: #0f151a;
+  background: var(--composer-bg);
 }
 
 .prompt-queue-list {
@@ -1383,7 +1656,7 @@ textarea:disabled {
   padding-left: max(clamp(16px, 4vw, 40px), env(safe-area-inset-left));
   padding-right: max(clamp(16px, 4vw, 40px), env(safe-area-inset-right));
   border-top: 1px solid var(--border);
-  background: #0f151a;
+  background: var(--composer-bg);
 }
 
 .composer textarea {
@@ -1426,7 +1699,7 @@ textarea:disabled {
   padding: 6px;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: #0b0f13;
+  background: var(--control-bg);
 }
 
 .pending-attachment-thumbnail {
@@ -1503,7 +1776,7 @@ textarea:disabled {
   padding: 6px;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: #0b0f13;
+  background: var(--control-bg);
 }
 
 .message-attachment--image {
@@ -1552,7 +1825,7 @@ textarea:disabled {
 
 .composer-field {
   position: relative;
-  background: #0b0f13;
+  background: var(--control-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
 }

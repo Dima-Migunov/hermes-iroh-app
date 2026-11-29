@@ -790,6 +790,8 @@ pub mod tests {
         fn notice(&self, notice: AppNotice) {
             self.notices.lock().expect("notices lock").push(notice);
         }
+
+        fn updater_state(&self, _state: crate::updater::UpdaterState) {}
     }
 
     type TransportFn =
@@ -2457,6 +2459,8 @@ pub mod tests {
         fn history_changed(&self) {}
 
         fn notice(&self, _notice: AppNotice) {}
+
+        fn updater_state(&self, _state: crate::updater::UpdaterState) {}
     }
 
     #[tokio::test]
