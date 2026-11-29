@@ -10,12 +10,15 @@ use uuid::Uuid;
 use crate::errors::{AppError, ErrorCode};
 use crate::events::EventSink;
 use crate::iroh::client::{IrohClient, PromptStreamRequest};
-use crate::protocol::{PromptEvent, PromptSubmissionResult, ToolCall};
+use crate::protocol::{AttachmentPayload, PromptEvent, PromptSubmissionResult, ToolCall};
 use crate::sessions::{IdFactory, SessionStore};
 
 pub type PromptTransportRef = Arc<dyn PromptTransport>;
 
 pub trait PromptTransport: Send + Sync {
+    fn attachment_supported<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, AppError>> + Send + 'a>>;
     fn stream_prompt<'a>(
         &'a self,
         request: PromptStreamRequest,
@@ -23,6 +26,12 @@ pub trait PromptTransport: Send + Sync {
 }
 
 impl PromptTransport for IrohClient {
+    fn attachment_supported<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, AppError>> + Send + 'a>> {
+        Box::pin(IrohClient::attachment_supported(self))
+    }
+
     fn stream_prompt<'a>(
         &'a self,
         request: PromptStreamRequest,
@@ -35,6 +44,7 @@ impl PromptTransport for IrohClient {
 pub struct PromptSubmission {
     pub session_id: String,
     pub text: String,
+    pub attachments: Vec<AttachmentPayload>,
 }
 
 #[derive(Default)]
@@ -143,7 +153,7 @@ impl PromptCoordinator {
                 "A session must be selected before sending a prompt.",
             ));
         }
-        if input.text.trim().is_empty() {
+        if input.text.trim().is_empty() && input.attachments.is_empty() {
             return Err(AppError::configuration("The prompt is empty."));
         }
 
@@ -167,9 +177,26 @@ impl PromptCoordinator {
             request
         };
 
+        if !input.attachments.is_empty() {
+            match self.client.attachment_supported().await {
+                Ok(true) => {}
+                Ok(false) => {
+                    release_request(&self.active, &request).await;
+                    return Err(AppError::new(
+                        ErrorCode::Server,
+                        "Update the Hermes Iroh-channel server to a version that supports attachments.",
+                    ));
+                }
+                Err(error) => {
+                    release_request(&self.active, &request).await;
+                    return Err(error);
+                }
+            }
+        }
+
         if let Err(error) = self
             .sessions
-            .append_user_message(&request.session_id, &input.text)
+            .append_user_message(&request.session_id, &input.text, &input.attachments)
             .await
         {
             release_request(&self.active, &request).await;
@@ -188,7 +215,16 @@ impl PromptCoordinator {
         let task_id = request.request_id.clone();
 
         let task = tokio::spawn(async move {
-            run_prompt(client, sessions, events, active, request, input.text).await;
+            run_prompt(
+                client,
+                sessions,
+                events,
+                active,
+                request,
+                input.text,
+                input.attachments,
+            )
+            .await;
             run_tasks.lock().await.remove(&task_id);
         });
         let mut tasks = self.run_tasks.lock().await;
@@ -311,6 +347,7 @@ async fn run_prompt(
     active: Arc<Mutex<HashMap<String, Arc<TrackedRequest>>>>,
     request: Arc<TrackedRequest>,
     text: String,
+    attachments: Vec<AttachmentPayload>,
 ) {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<PromptEvent>();
     let deltas = Arc::clone(&request.deltas);
@@ -328,6 +365,7 @@ async fn run_prompt(
                 request_id: transport_request.request_id.clone(),
                 session_id: transport_request.session_id.clone(),
                 text,
+                attachments,
                 emit: Arc::new(move |event| match event {
                     PromptEvent::Delta { content, .. } => emit_deltas.push(&content),
                     other => {
@@ -710,6 +748,7 @@ pub mod tests {
     use crate::sessions::{SessionStore, SessionStoreOptions};
     use crate::storage::history::HistoryStore;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
 
@@ -758,9 +797,17 @@ pub mod tests {
 
     struct FakeTransport {
         handler: TransportFn,
+        support: Result<bool, AppError>,
     }
 
     impl PromptTransport for FakeTransport {
+        fn attachment_supported<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<bool, AppError>> + Send + 'a>> {
+            let supported = self.support.clone();
+            Box::pin(async move { supported })
+        }
+
         fn stream_prompt<'a>(
             &'a self,
             request: PromptStreamRequest,
@@ -779,6 +826,10 @@ pub mod tests {
 
     impl Harness {
         async fn new(handler: TransportFn) -> Self {
+            Self::new_with_support(handler, Ok(true)).await
+        }
+
+        async fn new_with_support(handler: TransportFn, support: Result<bool, AppError>) -> Self {
             let directory = tempfile::tempdir().expect("temp dir").keep();
             let sessions = SessionStore::new(
                 HistoryStore::new(directory.join("history")),
@@ -794,7 +845,7 @@ pub mod tests {
                 .expect("active session");
 
             let sink = RecordingSink::new();
-            let transport: PromptTransportRef = Arc::new(FakeTransport { handler });
+            let transport: PromptTransportRef = Arc::new(FakeTransport { handler, support });
             let next_request = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let coordinator = PromptCoordinator::new(
                 transport,
@@ -840,6 +891,17 @@ pub mod tests {
             .collect()
     }
 
+    fn attachment_payload() -> AttachmentPayload {
+        AttachmentPayload {
+            id: "attachment-1".to_owned(),
+            kind: crate::protocol::AttachmentKind::File,
+            name: "notes.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            size: 5,
+            data: "aGVsbG8=".to_owned(),
+        }
+    }
+
     #[tokio::test]
     async fn rejects_a_concurrent_prompt_with_a_busy_error() {
         let handler: TransportFn = Arc::new(|request| {
@@ -858,6 +920,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "first".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("first prompt");
@@ -866,6 +929,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "second".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect_err("busy");
@@ -874,6 +938,252 @@ pub mod tests {
 
         harness.coordinator.cancel_prompt(None).await;
         harness.wait_until_idle().await;
+        let _ = std::fs::remove_dir_all(&harness.directory);
+    }
+
+    #[tokio::test]
+    async fn accepts_an_attachment_only_prompt_and_persists_its_bytes() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let handler: TransportFn = Arc::new(move |request| {
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(request.attachments.len(), 1);
+            assert_eq!(request.attachments[0].id, "attachment-1");
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::Done {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    metadata: None,
+                });
+            })
+        });
+        let harness = Harness::new(handler).await;
+        let attachment = attachment_payload();
+
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: " \n ".to_owned(),
+                attachments: vec![attachment.clone()],
+            })
+            .await
+            .expect("attachment-only prompt");
+        harness.wait_until_idle().await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let snapshot = harness
+            .sessions
+            .get_snapshot(&harness.session_id)
+            .await
+            .expect("snapshot");
+        let user = snapshot
+            .messages
+            .iter()
+            .find(|message| message.role == MessageRole::User)
+            .expect("user message");
+        assert_eq!(
+            user.attachments.as_ref().expect("attachments")[0].id,
+            attachment.id
+        );
+        assert_eq!(snapshot.session.title, "notes.pdf");
+        let history = HistoryStore::new(harness.directory.join("history"));
+        assert_eq!(
+            history
+                .read_attachment(&harness.session_id, &attachment.id)
+                .expect("attachment bytes"),
+            b"hello"
+        );
+
+        let _ = std::fs::remove_dir_all(&harness.directory);
+    }
+
+    #[tokio::test]
+    async fn rejects_attachment_prompts_before_history_when_the_server_is_unsupported() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let handler: TransportFn = Arc::new(move |_request| {
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        });
+        let harness = Harness::new_with_support(handler, Ok(false)).await;
+        let attachment = attachment_payload();
+
+        let error = harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: " \n ".to_owned(),
+                attachments: vec![attachment.clone()],
+            })
+            .await
+            .expect_err("unsupported server");
+        let message = error.message.to_lowercase();
+        assert!(message.contains("server"));
+        assert!(message.contains("update"));
+        assert!(message.contains("attachment"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let snapshot = harness
+            .sessions
+            .get_snapshot(&harness.session_id)
+            .await
+            .expect("snapshot");
+        assert!(snapshot.messages.is_empty());
+        let history = HistoryStore::new(harness.directory.join("history"));
+        assert!(!history
+            .attachment_path(&harness.session_id, &attachment.id)
+            .expect("attachment path")
+            .exists());
+        assert!(!harness.coordinator.is_busy().await);
+    }
+
+    #[tokio::test]
+    async fn propagates_probe_errors_without_appending_history() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let handler: TransportFn = Arc::new(move |_request| {
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        });
+        let harness = Harness::new_with_support(
+            handler,
+            Err(AppError::new(ErrorCode::Server, "rate limited")),
+        )
+        .await;
+        let attachment = attachment_payload();
+
+        let error = harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: "with a file".to_owned(),
+                attachments: vec![attachment.clone()],
+            })
+            .await
+            .expect_err("probe error");
+        assert_eq!(error.code, ErrorCode::Server);
+        assert_eq!(error.message, "rate limited");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let snapshot = harness
+            .sessions
+            .get_snapshot(&harness.session_id)
+            .await
+            .expect("snapshot");
+        assert!(snapshot.messages.is_empty());
+        let history = HistoryStore::new(harness.directory.join("history"));
+        assert!(!history
+            .attachment_path(&harness.session_id, &attachment.id)
+            .expect("attachment path")
+            .exists());
+        assert!(!harness.coordinator.is_busy().await);
+    }
+
+    #[tokio::test]
+    async fn skips_the_attachment_probe_for_text_prompts() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let handler: TransportFn = Arc::new(move |request| {
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::Done {
+                    request_id: request.request_id,
+                    session_id: request.session_id,
+                    metadata: None,
+                });
+            })
+        });
+        let harness = Harness::new_with_support(handler, Ok(false)).await;
+
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: "hello".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("text prompt");
+        harness.wait_until_idle().await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let snapshot = harness
+            .sessions
+            .get_snapshot(&harness.session_id)
+            .await
+            .expect("snapshot");
+        assert_eq!(snapshot.messages[0].content, "hello");
+    }
+
+    #[tokio::test]
+    async fn releases_the_session_slot_when_attachment_storage_fails() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let handler: TransportFn = Arc::new(move |request| {
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::Done {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    metadata: None,
+                });
+            })
+        });
+        let harness = Harness::new(handler).await;
+        let attachment = attachment_payload();
+        let attachments_path = harness.directory.join("history").join("attachments");
+        std::fs::write(&attachments_path, b"not a directory").expect("block attachments");
+
+        let error = harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: "with attachment".to_owned(),
+                attachments: vec![attachment.clone()],
+            })
+            .await
+            .expect_err("storage failure");
+        assert_eq!(error.code, ErrorCode::Internal);
+        assert!(
+            !harness
+                .coordinator
+                .is_session_busy(&harness.session_id)
+                .await
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let snapshot = harness
+            .sessions
+            .get_snapshot(&harness.session_id)
+            .await
+            .expect("snapshot");
+        assert!(snapshot.messages.is_empty());
+
+        std::fs::remove_file(&attachments_path).expect("remove blocker");
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: "with attachment".to_owned(),
+                attachments: vec![attachment],
+            })
+            .await
+            .expect("retry");
+        harness.wait_until_idle().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
         let _ = std::fs::remove_dir_all(&harness.directory);
     }
 
@@ -896,6 +1206,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: first.clone(),
                 text: "first".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("first prompt");
@@ -905,6 +1216,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: second.clone(),
                 text: "second".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("second prompt");
@@ -918,6 +1230,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: first.clone(),
                 text: "again".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect_err("same-session prompt must be rejected");
@@ -974,6 +1287,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: first.clone(),
                 text: "first".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("first prompt");
@@ -983,6 +1297,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: second.clone(),
                 text: "second".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("second prompt");
@@ -1065,6 +1380,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "stop me".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1139,6 +1455,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: first.clone(),
                 text: "first".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("first prompt");
@@ -1148,6 +1465,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: second.clone(),
                 text: "second".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("second prompt");
@@ -1220,6 +1538,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "hi".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1274,6 +1593,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "again".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("second prompt");
@@ -1316,6 +1636,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "hi".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1371,6 +1692,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "fail".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1421,6 +1743,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "stop me".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1469,6 +1792,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "again".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("second prompt");
@@ -1492,6 +1816,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "stop me".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1546,6 +1871,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "stop me".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1593,6 +1919,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "boom".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1631,6 +1958,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "   ".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect_err("empty prompt");
@@ -1641,6 +1969,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: "missing".to_owned(),
                 text: "hello".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect_err("missing session");
@@ -1685,6 +2014,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "race me".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1756,6 +2086,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "cancel then done".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1836,6 +2167,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "quit mid-stream".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1891,6 +2223,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "stream".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -1962,6 +2295,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "overflow".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -2056,6 +2390,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "cancel me".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -2174,7 +2509,10 @@ pub mod tests {
             })
         });
         let coordinator = PromptCoordinator::new(
-            Arc::new(FakeTransport { handler }),
+            Arc::new(FakeTransport {
+                handler,
+                support: Ok(true),
+            }),
             sessions.clone(),
             sink.clone(),
             Some(Arc::new(|| "request-1".to_owned())),
@@ -2184,6 +2522,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: session_id.clone(),
                 text: "use a tool".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -2251,6 +2590,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "use a tool".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -2346,6 +2686,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "use a tool".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");
@@ -2413,6 +2754,7 @@ pub mod tests {
             .send_prompt(PromptSubmission {
                 session_id: harness.session_id.clone(),
                 text: "use a tool".to_owned(),
+                attachments: Vec::new(),
             })
             .await
             .expect("prompt");

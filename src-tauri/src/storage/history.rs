@@ -1,15 +1,19 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+use crate::attachments::{is_valid_attachment_id, is_valid_attachment_size, MAX_ATTACHMENT_BYTES};
 use serde_json::Value;
 
 use crate::metadata::normalize_response_metadata;
 use crate::protocol::{
-    MessageRole, MessageStatus, SessionSummary, StoredError, StoredMessage, ToolCall,
+    MessageRole, MessageStatus, SessionSummary, StoredAttachment, StoredError, StoredMessage,
+    ToolCall,
 };
 use crate::storage::atomic_file::write_file_atomic;
 
@@ -29,6 +33,12 @@ pub struct IndexLoadResult {
 pub struct SessionLoadResult {
     pub messages: Vec<StoredMessage>,
     pub warning: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AttachmentSidecarDocument {
+    version: u8,
+    messages: BTreeMap<String, Vec<StoredAttachment>>,
 }
 
 #[derive(Clone)]
@@ -53,6 +63,92 @@ impl HistoryStore {
 
     pub fn session_path(&self, session_id: &str) -> PathBuf {
         self.history_dir.join(format!("{session_id}.json"))
+    }
+
+    pub fn attachment_sidecar_path(&self, session_id: &str) -> PathBuf {
+        self.history_dir
+            .join(format!("{session_id}.attachments.json"))
+    }
+
+    pub fn attachment_path(&self, session_id: &str, attachment_id: &str) -> io::Result<PathBuf> {
+        if !is_safe_session_id(session_id) || !is_valid_attachment_id(attachment_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid attachment path.",
+            ));
+        }
+        Ok(self
+            .history_dir
+            .join("attachments")
+            .join(session_id)
+            .join(attachment_id))
+    }
+
+    pub fn write_attachment(
+        &self,
+        session_id: &str,
+        attachment_id: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let path = self.attachment_path(session_id, attachment_id)?;
+        if !is_valid_attachment_size(bytes.len() as u64) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Attachment bytes are empty or exceed the size limit.",
+            ));
+        }
+        self.validate_attachment_directories(path.parent().expect("attachment parent"))?;
+        write_file_atomic(&path, bytes, None)
+    }
+
+    pub fn read_attachment(&self, session_id: &str, attachment_id: &str) -> io::Result<Vec<u8>> {
+        let path = self.attachment_path(session_id, attachment_id)?;
+        self.validate_attachment_directories(path.parent().expect("attachment parent"))?;
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Attachment is not a regular file.",
+            ));
+        }
+        if metadata.len() > MAX_ATTACHMENT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Attachment exceeds the size limit.",
+            ));
+        }
+
+        let file = fs::File::open(&path)?;
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(MAX_ATTACHMENT_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Attachment exceeds the size limit.",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn validate_attachment_directories(&self, session_dir: &Path) -> io::Result<()> {
+        for directory in [
+            self.history_dir.join("attachments"),
+            session_dir.to_path_buf(),
+        ] {
+            match fs::symlink_metadata(&directory) {
+                Ok(metadata) if metadata.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Attachment directory is not a regular directory.",
+                    ))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     pub fn load_index(&self) -> IndexLoadResult {
@@ -132,10 +228,15 @@ impl HistoryStore {
         };
 
         match parse_session(&raw) {
-            Ok(messages) => SessionLoadResult {
-                messages,
-                warning: None,
-            },
+            Ok(mut messages) => {
+                let (sidecar, warning) = self.load_attachment_sidecar(session_id);
+                for message in &mut messages {
+                    if let Some(attachments) = sidecar.get(&message.id) {
+                        message.attachments = Some(attachments.clone());
+                    }
+                }
+                SessionLoadResult { messages, warning }
+            }
             Err(error) => {
                 preserve_corrupt_file(&path);
                 SessionLoadResult {
@@ -144,6 +245,41 @@ impl HistoryStore {
                         "Chat history for a session was invalid and has been reset. The original file was preserved. ({error})"
                     )),
                 }
+            }
+        }
+    }
+
+    fn load_attachment_sidecar(
+        &self,
+        session_id: &str,
+    ) -> (BTreeMap<String, Vec<StoredAttachment>>, Option<String>) {
+        let path = self.attachment_sidecar_path(session_id);
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return (BTreeMap::new(), None);
+            }
+            Err(error) => {
+                preserve_corrupt_file(&path);
+                return (
+                    BTreeMap::new(),
+                    Some(format!(
+                        "Attachment metadata could not be loaded. The original file was preserved. ({error})"
+                    )),
+                );
+            }
+        };
+        match serde_json::from_str::<AttachmentSidecarDocument>(&raw) {
+            Ok(document) if document.version == 1 => (document.messages, None),
+            _ => {
+                preserve_corrupt_file(&path);
+                (
+                    BTreeMap::new(),
+                    Some(
+                        "Attachment metadata was invalid or unsupported and has been reset. The original file was preserved."
+                            .to_owned(),
+                    ),
+                )
             }
         }
     }
@@ -160,16 +296,73 @@ impl HistoryStore {
             messages: &'a [StoredMessage],
         }
 
+        let mut transcript_messages = messages.to_vec();
+        for message in &mut transcript_messages {
+            message.attachments = None;
+        }
         serialize_document(&SessionDocument {
             version: 1,
             session_id,
+            messages: &transcript_messages,
+        })
+    }
+
+    pub(crate) fn attachment_sidecar_document(
+        messages: &[StoredMessage],
+    ) -> Result<Vec<u8>, String> {
+        let messages = messages
+            .iter()
+            .filter_map(|message| {
+                message
+                    .attachments
+                    .as_ref()
+                    .map(|attachments| (message.id.clone(), attachments.clone()))
+            })
+            .collect();
+        serialize_document(&AttachmentSidecarDocument {
+            version: 1,
             messages,
         })
     }
 
     pub fn save_session(&self, session_id: &str, messages: &[StoredMessage]) -> Result<(), String> {
+        let sidecar = Self::attachment_sidecar_document(messages)?;
+        write_document(&self.attachment_sidecar_path(session_id), &sidecar)?;
         let bytes = Self::session_document(session_id, messages)?;
         write_document(&self.session_path(session_id), &bytes)
+    }
+
+    pub fn remove_session_files(&self, session_id: &str) -> io::Result<()> {
+        if !is_safe_session_id(session_id) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid session id.",
+            ));
+        }
+
+        let mut first_error = None;
+        for path in [
+            self.session_path(session_id),
+            self.attachment_sidecar_path(session_id),
+        ] {
+            if let Err(error) = fs::remove_file(path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        if let Err(error) =
+            fs::remove_dir_all(self.history_dir.join("attachments").join(session_id))
+        {
+            if error.kind() != io::ErrorKind::NotFound {
+                first_error.get_or_insert(error);
+            }
+        }
+
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -316,6 +509,7 @@ fn normalize_stored_message(value: &Value) -> StoredMessage {
         tool_calls: record.get("toolCalls").and_then(normalize_tool_calls),
         error: record.get("error").and_then(parse_stored_error),
         metadata: record.get("metadata").and_then(normalize_response_metadata),
+        attachments: None,
     }
 }
 
@@ -388,7 +582,10 @@ fn preserve_corrupt_file(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{ResponseMetadata, SessionSummary, StoredMessage, ToolCall};
+    use crate::attachments::MAX_ATTACHMENT_BYTES;
+    use crate::protocol::{
+        AttachmentKind, ResponseMetadata, SessionSummary, StoredAttachment, StoredMessage, ToolCall,
+    };
     use serde_json::json;
     use std::fs;
     use std::path::PathBuf;
@@ -417,6 +614,7 @@ mod tests {
             tool_calls: None,
             error: None,
             metadata: None,
+            attachments: None,
         }
     }
 
@@ -510,6 +708,254 @@ mod tests {
     }
 
     #[test]
+    fn round_trips_attachment_metadata_in_a_sidecar_without_changing_the_transcript_shape() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        let mut attached = message("message-1");
+        attached.attachments = Some(vec![StoredAttachment {
+            id: "attachment-1".to_owned(),
+            kind: AttachmentKind::Image,
+            name: "photo.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: 4,
+        }]);
+
+        store
+            .save_session("session-1", &[attached.clone()])
+            .expect("save");
+
+        let transcript: Value = serde_json::from_str(
+            &fs::read_to_string(store.session_path("session-1")).expect("transcript"),
+        )
+        .expect("json");
+        assert!(transcript["messages"][0].get("attachments").is_none());
+
+        let sidecar: Value = serde_json::from_str(
+            &fs::read_to_string(directory.join("session-1.attachments.json")).expect("sidecar"),
+        )
+        .expect("json");
+        assert_eq!(sidecar["version"], 1);
+        assert_eq!(sidecar["messages"]["message-1"][0]["id"], "attachment-1");
+        assert_eq!(sidecar["messages"]["message-1"][0]["name"], "photo.png");
+
+        let loaded = store.load_session("session-1");
+        assert_eq!(loaded.messages, vec![attached]);
+        assert!(loaded.warning.is_none());
+    }
+
+    #[test]
+    fn preserves_a_corrupt_attachment_sidecar_and_loads_the_transcript() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        let mut attached = message("message-1");
+        attached.attachments = Some(vec![StoredAttachment {
+            id: "attachment-1".to_owned(),
+            kind: AttachmentKind::File,
+            name: "notes.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+            size: 4,
+        }]);
+        store.save_session("session-1", &[attached]).expect("save");
+        let sidecar_path = store.attachment_sidecar_path("session-1");
+        fs::write(&sidecar_path, "not json").expect("corrupt sidecar");
+
+        let loaded = store.load_session("session-1");
+
+        assert_eq!(loaded.messages.len(), 1);
+        assert!(loaded.messages[0].attachments.is_none());
+        assert!(loaded.warning.is_some());
+        assert!(!sidecar_path.exists());
+        assert!(fs::read_dir(&directory)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .any(|entry| entry
+                .file_name()
+                .to_string_lossy()
+                .contains("session-1.attachments.json.corrupt-")));
+    }
+
+    #[test]
+    fn removes_session_transcript_sidecar_and_attachment_bytes_idempotently() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        let mut attached = message("message-1");
+        attached.attachments = Some(vec![StoredAttachment {
+            id: "attachment-1".to_owned(),
+            kind: AttachmentKind::Image,
+            name: "photo.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: 4,
+        }]);
+        store.save_session("session-1", &[attached]).expect("save");
+        store
+            .write_attachment("session-1", "attachment-1", b"png!")
+            .expect("write attachment");
+        let attachment_directory = directory.join("attachments/session-1");
+
+        store.remove_session_files("session-1").expect("remove");
+        store
+            .remove_session_files("session-1")
+            .expect("remove again");
+
+        assert!(!store.session_path("session-1").exists());
+        assert!(!store.attachment_sidecar_path("session-1").exists());
+        assert!(!attachment_directory.exists());
+    }
+
+    #[test]
+    fn session_cleanup_rejects_traversal_ids() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        let outside = directory.join("outside.json");
+        fs::write(&outside, "keep").expect("seed outside");
+
+        let error = store
+            .remove_session_files("../outside")
+            .expect_err("unsafe session id");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read_to_string(outside).expect("outside"), "keep");
+    }
+
+    #[test]
+    fn writes_and_reads_attachment_bytes_at_the_session_scoped_path() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+
+        store
+            .write_attachment("session-1", "attachment-1", b"hello")
+            .expect("write");
+        let path = directory.join("attachments/session-1/attachment-1");
+        assert_eq!(fs::read(&path).expect("read"), b"hello");
+
+        store
+            .write_attachment("session-1", "attachment-1", b"world")
+            .expect("replace");
+        assert_eq!(
+            store
+                .read_attachment("session-1", "attachment-1")
+                .expect("read"),
+            b"world"
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_attachment_paths_before_touching_the_filesystem() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+
+        let error = store
+            .write_attachment("../escape", "attachment-1", b"hello")
+            .expect_err("unsafe session");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let error = store
+            .read_attachment("session-1", "../escape")
+            .expect_err("unsafe attachment");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!directory.join("attachments").exists());
+        assert!(!directory.join("escape").exists());
+    }
+
+    #[test]
+    fn returns_not_found_for_a_missing_attachment() {
+        let store = HistoryStore::new(temporary_directory());
+
+        let error = store
+            .read_attachment("session-1", "attachment-1")
+            .expect_err("missing attachment");
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn rejects_a_non_regular_attachment_file() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        fs::create_dir_all(directory.join("attachments/session-1/attachment-1"))
+            .expect("seed directory");
+
+        let error = store
+            .read_attachment("session-1", "attachment-1")
+            .expect_err("directory attachment");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn rejects_attachment_reads_over_the_byte_limit() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        let path = directory.join("attachments/session-1/attachment-1");
+        fs::create_dir_all(path.parent().expect("parent")).expect("seed parent");
+        fs::write(&path, vec![0u8; MAX_ATTACHMENT_BYTES as usize + 1]).expect("seed bytes");
+
+        let error = store
+            .read_attachment("session-1", "attachment-1")
+            .expect_err("oversized attachment");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn rejects_empty_and_oversized_attachment_writes() {
+        let store = HistoryStore::new(temporary_directory());
+
+        let error = store
+            .write_attachment("session-1", "attachment-1", b"")
+            .expect_err("empty attachment");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let error = store
+            .write_attachment(
+                "session-1",
+                "attachment-1",
+                &vec![0u8; MAX_ATTACHMENT_BYTES as usize + 1],
+            )
+            .expect_err("oversized attachment");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_symlink_attachment() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        let outside = directory.join("outside");
+        fs::write(&outside, b"hello").expect("seed outside");
+        let path = directory.join("attachments/session-1/attachment-1");
+        fs::create_dir_all(path.parent().expect("parent")).expect("seed parent");
+        std::os::unix::fs::symlink(&outside, &path).expect("symlink");
+
+        let error = store
+            .read_attachment("session-1", "attachment-1")
+            .expect_err("symlink attachment");
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_symlinked_attachment_directory() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        let outside = directory.join("outside");
+        fs::create_dir(&outside).expect("seed outside");
+        let attachments = directory.join("attachments");
+        fs::create_dir(&attachments).expect("seed attachments");
+        std::os::unix::fs::symlink(&outside, attachments.join("session-1"))
+            .expect("symlink directory");
+
+        let error = store
+            .write_attachment("session-1", "attachment-1", b"hello")
+            .expect_err("symlink directory");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let error = store
+            .read_attachment("session-1", "attachment-1")
+            .expect_err("symlink directory");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(!outside.join("attachment-1").exists());
+    }
+
+    #[test]
     fn preserves_a_corrupt_session() {
         let directory = temporary_directory();
         let store = HistoryStore::new(&directory);
@@ -558,6 +1004,7 @@ mod tests {
         assert_eq!(loaded.messages[0].id, "old-message");
         assert!(loaded.messages[0].metadata.is_none());
         assert!(loaded.messages[0].tool_calls.is_none());
+        assert!(loaded.messages[0].attachments.is_none());
         assert!(loaded.warning.is_none());
     }
 

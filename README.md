@@ -11,6 +11,13 @@ rendered by the operating system webview (WebKitGTK, WebView2, WKWebView, or the
 WebView), and the privileged backend is a Rust process that links the `iroh` crate directly. No
 browser engine or Node.js runtime is bundled in the installers.
 
+The composer accepts images and files from the picker, drag-and-drop, and clipboard, shows a
+pending tray with previews, and renders attachments in the transcript. A prompt submitted while
+a response is generating joins that session's in-memory queue and starts automatically after the
+current turn reaches a terminal outcome. Attachments require a server plugin that supports the
+protocol-2 hello; older servers keep working for text and show an actionable update notice when
+an attachment is attempted.
+
 <img src="docs/screenshot.png" alt="Hermes Iroh App" width="900" style="width: 900px; max-width: 100%; height: auto;">
 
 ## Prerequisites
@@ -237,17 +244,25 @@ src/renderer/src/bridge.ts
 src/shared/          renderer-facing TypeScript protocol and bridge types
 src-tauri/src/       Rust backend:
   iroh/              endpoint, connection supervision, retry policy, and prompt streaming
-  protocol.rs        JSON Lines framing and the response state machine
+  protocol.rs        JSON Lines framing, hello/prompt/attachment serialization, response state machine
   prompt.rs          per-session prompt locks, cancellation, and persistence
   sessions.rs        session and transcript store
-  storage/           atomic files, key, config, and history stores
-  commands.rs        the 17 registered commands and their validation
+  attachments.rs     shared attachment limits, payload validation, and clipboard PNG encoding
+  storage/           atomic files, key, config, history, attachment sidecar and byte stores
+  commands.rs        the 20 registered commands and their validation
   events.rs          prompt, connection, history, and notice events
   state.rs, lib.rs   application wiring, window, menu, and shutdown
 src-tauri/gen/android/
                      Generated Gradle project, committed with signing and ABI config
 src-tauri/tests/     Rust unit and integration tests, plus the legacy data fixture
 ```
+
+The 20 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
+`connection_connect`, `connection_disconnect`, `sessions_list`, `sessions_create`,
+`sessions_activate`, `sessions_get`, `sessions_get_active`, `sessions_rename`, `sessions_delete`,
+`prompt_send`, `prompt_cancel`, `clipboard_write`, `attachment_supported`, `attachment_read`,
+`clipboard_read_image`, and `notices_get`. The attachment commands only probe capability, read a
+stored image, or read a PNG clipboard image; none accepts a filesystem path.
 
 On desktop, the window is 1180×780 with a 360×600 minimum and the background `#101418`. It
 stays hidden until the page finishes loading. The native title follows the connection state,
@@ -362,8 +377,15 @@ userData/
   config.json                # server target, optional relay URL, version
   history/
     index.json               # active session + session metadata
-    <sessionId>.json         # per-session messages
+    <sessionId>.json         # per-session messages, unchanged legacy format
+    <sessionId>.attachments.json  # {version:1, messages:{<messageId>:[metadata]}}
+    attachments/<sessionId>/<attachmentId>  # raw attachment bytes, no extension
 ```
+
+Attachment metadata lives in a sidecar and bytes in a per-session directory, so the transcript
+JSON shape stays compatible: an older build can load and rewrite a transcript without dropping
+the sidecar. The renderer never receives or sends attachment paths; it reads `File` objects and
+the backend validates, persists, and forwards the bytes.
 
 The Rust backend resolves the desktop directory explicitly and never uses Tauri's default
 application-data path, which differs on Linux. On Android it resolves the storage root from the
@@ -386,7 +408,8 @@ original as `*.corrupt-<timestamp>` and the affected session starts empty with a
 
 Renaming a session updates only its index metadata and sets `customTitle`; the timestamp and
 list position stay unchanged, and later first-message title derivation never overwrites the
-choice. Deleting a session removes its index entry and transcript; deletion is blocked only when
+choice. Deleting a session removes its index entry, transcript, attachment sidecar, and stored
+attachment bytes; deletion is blocked only when
 that session has a prompt in flight, not when another session is generating. If it was active,
 the most recently updated remaining session becomes active; deleting the last session creates a
 fresh empty one, so history always keeps at least one session. A failed index write restores the
@@ -399,7 +422,7 @@ previous in-memory state and leaves the transcript intact.
 - The only bridge is one frozen typed object (`src/renderer/src/bridge.ts`) over Tauri
   `invoke`/`listen`. It contains only the documented operations; there is no generic command
   surface, and `window.__TAURI__` is not exposed (`withGlobalTauri: false`).
-- The backend registers exactly 17 commands, checks that the caller is the `main` window, and
+- The backend registers exactly 20 commands, checks that the caller is the `main` window, and
   validates every payload and its length before touching keys, configuration, storage, or the
   network. Invalid requests fail without side effects.
 - Only locally packaged renderer content is loaded. The production CSP disallows remote scripts
@@ -418,6 +441,23 @@ previous in-memory state and leaves the transcript intact.
 ## Protocol summary
 
 One bidirectional QUIC stream per prompt over an Iroh connection using ALPN `iroh-channel/1`.
+
+### Capability probe
+
+Attachment support is negotiated per configured target on a throwaway stream; the ALPN stays
+`iroh-channel/1`, and text-only prompts never probe. The client writes the first line and
+finishes its write side; a capable server replies with the second line and finishes.
+
+```json
+{"type":"hello","protocol":2}
+{"type":"hello","protocol":2,"features":["attachments"]}
+```
+
+Only an `error` with `invalid_prompt` means “server too old”. `unauthorized`, `rate_limited`,
+timeouts, and transport failures surface as those failures. The result is cached for the
+application run.
+
+### Text prompts
 
 Client request (exactly one line, then the write side is finished):
 
@@ -447,6 +487,35 @@ Server response (JSON Lines):
 - Malformed JSON, invalid UTF-8, missing fields on known frames, and lines over 1 MiB are
   protocol errors that terminate the request. The one exception is an unusable optional `tool`
   frame, which is ignored.
+
+### Attachment prompts
+
+An attachment prompt carries metadata in the prompt line, then one or more chunk lines on the
+same stream before the write side is finished:
+
+```json
+{"type":"prompt","session_id":"s1","text":"what is wrong here?","attachments":[{"id":"a1","name":"error.png","mime":"image/png","size":123456}]}
+{"type":"attachment","id":"a1","data":"<base64>"}
+```
+
+- 1–10 attachments per prompt. Each id matches `[A-Za-z0-9_-]{1,64}` and is unique; `name` is a
+  display-only safe basename of at most 255 characters (no `/`, `\`, or control characters);
+  `mime` is non-empty and at most 255 characters; `size` is a positive integer of at most 10 MiB;
+  the declared total is at most 25 MiB. Empty text is valid only with at least one attachment.
+- Raw bytes are split into 36 KiB pieces, so every chunk stays below the 64 KiB JSON-line cap.
+  Each `data` value is canonical RFC 4648 base64 with padding and no whitespace. The server
+  concatenates decoded bytes by id and requires the total to equal `size` exactly.
+- Unknown ids, duplicate completion, missing files, early EOF, non-canonical base64, and size
+  mismatches are `invalid_attachment`; count/declared-size violations are `attachment_too_large`;
+  a validated file refused during staging is `attachment_rejected`. Oversized lines remain
+  `prompt_too_large`.
+- The initial prompt line allows 30 seconds; attachment data allows 30 seconds of idle time
+  between chunks and 120 seconds total. Validation completes before session state, `start`, or
+  the agent turn, and the upload holds the session's one-in-flight slot.
+
+Text-only prompt and response frames are unchanged. A server that predates protocol 2 answers the
+hello with `invalid_prompt`; the app then reports that attachments need a newer server while text
+and queueing continue to work.
 
 ### Tool progress lines
 
@@ -589,6 +658,10 @@ Matched tool calls are persisted with the assistant message as an additive optio
 | Window does not start on Linux | Install the WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`) and a GTK-compatible desktop session. |
 | Settings will not save | A target is required and the ticket/NodeId must parse. If both fields are filled the ticket wins and the NodeId is dropped. The last valid settings remain active. |
 | `session_busy` after stopping | The server has not released that session's slot yet. Wait a moment and send the prompt again; the client lock is already free. |
+| “Update the Hermes Iroh-channel server…” when attaching | The server answered the protocol-2 hello with `invalid_prompt`, so it predates attachment support. Upgrade the plugin; text prompts and queueing still work in the meantime. |
+| Attachment is rejected before sending | Files must be non-empty, at most 10 MiB each, and at most 25 MiB total for one draft (10 files maximum). The composer shows which limit was exceeded and keeps the rest of the draft. |
+| Clipboard image is not attached | The webview exposed no clipboard file or text and the backend could not read an image. Copy the image again or use the attach control; the draft is preserved. |
+| A prompt submitted during a response does not start yet | It is queued for that session. It starts automatically after the active turn completes, fails, or is stopped; use the queue's remove control to discard it. Queues are in memory only and clear on restart. |
 | History notice after launch | A history file was invalid; it was preserved as `*.corrupt-*` and that session starts empty. |
 | Installer rejected for size | Every installer must be at most 25 MB. The release workflow fails instead of publishing an oversized asset. |
 | No Android asset for the device | Only an arm64 APK for Android 7.0 (API 24) and newer is published. 32-bit ARM and x86 devices are not supported. |

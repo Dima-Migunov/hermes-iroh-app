@@ -1,5 +1,5 @@
-import { fromThreadMessageLike } from '@assistant-ui/react'
-import type { StoredMessage } from '@shared/protocol'
+import { fromThreadMessageLike, type ThreadMessageLike } from '@assistant-ui/react'
+import type { StoredAttachment, StoredMessage } from '@shared/protocol'
 import { describe, expect, it } from 'vitest'
 import { fromThreadMessages, toThreadMessages } from '@renderer/threadMessages'
 
@@ -146,6 +146,159 @@ describe('toThreadMessages', () => {
     ]
 
     expect(fromThreadMessages(toThreadMessages(stored))).toEqual(stored)
+  })
+
+  const attachments: StoredAttachment[] = [
+    { id: 'file-1', kind: 'file', name: 'notes.pdf', mime: 'application/pdf', size: 5 },
+    { id: 'image-1', kind: 'image', name: 'shot.png', mime: 'image/png', size: 4 },
+  ]
+
+  it('carries user attachment metadata through runtime messages', () => {
+    const stored = message({
+      id: 'user-1',
+      role: 'user',
+      content: 'look',
+      attachments,
+      metadata: {
+        schema: 1,
+        generated_at: '2026-01-01T00:00:00.000Z',
+        latency_ms: 12,
+        model: 'hermes',
+      },
+    })
+    const runtime = toThreadMessages([
+      stored,
+      message({ id: 'user-legacy', role: 'user', content: 'hello' }),
+    ])
+
+    expect(runtime[0]?.content).toBe('look')
+    expect(runtime[0]?.metadata).toEqual({
+      custom: {
+        schema: 1,
+        generated_at: '2026-01-01T00:00:00.000Z',
+        latency_ms: 12,
+        model: 'hermes',
+        hermesAttachments: attachments,
+      },
+    })
+    expect(runtime[1]?.metadata).toBeUndefined()
+  })
+
+  it('restores attachment metadata across the round trip', () => {
+    const stored = message({ id: 'user-1', role: 'user', content: 'look', attachments })
+
+    expect(fromThreadMessages(toThreadMessages([stored]))).toEqual([stored])
+  })
+
+  it('collects data-backed image and file parts from runtime user messages', () => {
+    const runtime: ThreadMessageLike = {
+      id: 'user-runtime',
+      role: 'user',
+      content: [
+        { type: 'text', text: 'look' },
+        { type: 'image', image: 'data:image/png;base64,aGVsbG8=', filename: 'shot.png' },
+        {
+          type: 'file',
+          id: 'file-1',
+          data: 'aGVsbG8=',
+          mimeType: 'application/pdf',
+          filename: 'notes.pdf',
+        },
+        { type: 'image', id: 'remote-image', image: 'https://example.com/remote.png' },
+        {
+          type: 'file',
+          id: 'remote-file',
+          data: 'https://example.com/remote.pdf',
+          mimeType: 'application/pdf',
+          sourceType: 'url',
+        },
+      ],
+    }
+
+    const [stored] = fromThreadMessages([runtime])
+    expect(stored?.content).toBe('look')
+    expect(stored?.attachments).toEqual([
+      { id: 'attachment-1', kind: 'image', name: 'shot.png', mime: 'image/png', size: 5 },
+      { id: 'file-1', kind: 'file', name: 'notes.pdf', mime: 'application/pdf', size: 5 },
+    ])
+  })
+
+  it('ignores malformed metadata and unsupported attachment parts', () => {
+    const runtime: ThreadMessageLike = {
+      id: 'user-runtime',
+      role: 'user',
+      content: [
+        {
+          type: 'file',
+          id: 'valid-file',
+          data: 'aGVsbG8=',
+          mimeType: 'application/pdf',
+          filename: 'notes.pdf',
+        },
+        { type: 'file', data: 'not base64', mimeType: 'application/pdf' },
+        { type: 'image', image: 'https://example.com/remote.png' },
+      ],
+      metadata: {
+        custom: {
+          hermesAttachments: [
+            { id: '../bad', kind: 'file', name: 'bad.pdf', mime: 'application/pdf', size: 5 },
+            { id: 'bad-size', kind: 'file', name: 'bad.pdf', mime: 'application/pdf', size: -1 },
+          ],
+        },
+      },
+    }
+
+    const [stored] = fromThreadMessages([runtime])
+    expect(stored?.attachments).toEqual([
+      { id: 'valid-file', kind: 'file', name: 'notes.pdf', mime: 'application/pdf', size: 5 },
+    ])
+  })
+
+  it('deduplicates metadata and runtime attachments by id', () => {
+    const runtime: ThreadMessageLike = {
+      id: 'user-runtime',
+      role: 'user',
+      content: [
+        {
+          type: 'file',
+          id: 'file-1',
+          data: 'aGVsbG8=',
+          mimeType: 'application/pdf',
+          filename: 'runtime.pdf',
+        },
+        {
+          type: 'file',
+          id: 'other',
+          data: 'aGVsbG8=',
+          mimeType: 'text/plain',
+          filename: 'other.txt',
+        },
+      ],
+      metadata: { custom: { hermesAttachments: [attachments[0]] } },
+    }
+
+    const [stored] = fromThreadMessages([runtime])
+    expect(stored?.attachments).toEqual([
+      attachments[0],
+      { id: 'other', kind: 'file', name: 'other.txt', mime: 'text/plain', size: 5 },
+    ])
+  })
+
+  it('keeps collected runtime attachments within the shared count limit', () => {
+    const content = Array.from({ length: 11 }, (_, index) => ({
+      type: 'file' as const,
+      id: `file-${index}`,
+      data: 'aGVsbG8=',
+      mimeType: 'text/plain',
+      filename: `file-${index}.txt`,
+    }))
+    const runtime: ThreadMessageLike = { id: 'user-runtime', role: 'user', content }
+
+    const [stored] = fromThreadMessages([runtime])
+    expect(stored?.attachments).toHaveLength(10)
+    expect(stored?.attachments?.map((attachment) => attachment.id)).toEqual(
+      Array.from({ length: 10 }, (_, index) => `file-${index}`),
+    )
   })
 
   it('keeps a server-missing tool id missing across snapshot conversion', () => {

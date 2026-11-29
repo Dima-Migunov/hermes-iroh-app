@@ -581,6 +581,7 @@ mod tests {
                         request_id: "request-1".to_owned(),
                         session_id: "session-1".to_owned(),
                         text: "hello".to_owned(),
+                        attachments: Vec::new(),
                         emit: Arc::new(move |event: PromptEvent| {
                             emitted.lock().expect("event lock").push(event);
                         }),

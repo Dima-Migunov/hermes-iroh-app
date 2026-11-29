@@ -1,8 +1,194 @@
 import type { MessageStatus, ThreadMessageLike } from '@assistant-ui/react'
-import type { ErrorCode, ResponseMetadata, StoredMessage, ToolCall } from '@shared/protocol'
+import type {
+  AttachmentPayload,
+  ErrorCode,
+  ResponseMetadata,
+  StoredAttachment,
+  StoredMessage,
+  ToolCall,
+} from '@shared/protocol'
 import { buildAssistantContent } from './threadMessageContent'
+import {
+  isSafeAttachmentName,
+  isValidAttachmentCount,
+  isValidAttachmentId,
+  isValidAttachmentMime,
+  isValidAttachmentSize,
+  isValidTotalAttachmentSize,
+} from './attachments'
 
 const convertedMessages = new WeakMap<ThreadMessageLike, StoredMessage>()
+
+function threadMetadata(message: StoredMessage): ThreadMessageLike['metadata'] | undefined {
+  const attachments =
+    message.role === 'user' && message.attachments && message.attachments.length > 0
+      ? message.attachments
+      : undefined
+  if (!message.metadata && !attachments) return undefined
+  return {
+    custom: {
+      ...(message.metadata ?? {}),
+      ...(attachments ? { hermesAttachments: attachments } : {}),
+    },
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function storedAttachments(value: unknown): StoredAttachment[] {
+  if (!Array.isArray(value)) return []
+  const attachments: StoredAttachment[] = []
+  const ids = new Set<string>()
+  let total = 0
+
+  for (const item of value) {
+    if (!isRecord(item)) continue
+    const { id, kind, name, mime, size } = item
+    if (typeof id !== 'string' || !isValidAttachmentId(id) || ids.has(id)) continue
+    if (kind !== 'image' && kind !== 'file') continue
+    if (typeof name !== 'string' || !isSafeAttachmentName(name)) continue
+    if (typeof mime !== 'string' || !isValidAttachmentMime(mime)) continue
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || !isValidAttachmentSize(size)) {
+      continue
+    }
+    const nextTotal = total + size
+    if (
+      !isValidAttachmentCount(attachments.length + 1) ||
+      !isValidTotalAttachmentSize(nextTotal)
+    ) {
+      continue
+    }
+    attachments.push({ id, kind, name, mime, size })
+    ids.add(id)
+    total = nextTotal
+  }
+
+  return attachments
+}
+
+function base64ByteLength(data: string): number | undefined {
+  if (
+    data.length === 0 ||
+    data.length % 4 !== 0 ||
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(data)
+  ) {
+    return undefined
+  }
+  try {
+    return atob(data).length
+  } catch {
+    return undefined
+  }
+}
+
+export function runtimeAttachmentPayloads(
+  message: ThreadMessageLike,
+): AttachmentPayload[] {
+  if (message.role !== 'user' || typeof message.content === 'string') return []
+  const attachments: AttachmentPayload[] = []
+  const ids = new Set<string>()
+  let total = 0
+
+  for (const part of message.content) {
+    let attachment: AttachmentPayload | undefined
+    if (part.type === 'image') {
+      const match = /^data:(image\/[^;,]+);base64,(.*)$/i.exec(part.image)
+      if (match) {
+        const mime = match[1]
+        const size = base64ByteLength(match[2])
+        if (size !== undefined && isValidAttachmentMime(mime) && isValidAttachmentSize(size)) {
+          attachment = {
+            id:
+              typeof part.id === 'string' && isValidAttachmentId(part.id)
+                ? part.id
+                : `attachment-${attachments.length + 1}`,
+            kind: 'image',
+            name:
+              typeof part.filename === 'string' && isSafeAttachmentName(part.filename)
+                ? part.filename
+                : 'image',
+            mime,
+            size,
+            data: match[2],
+          }
+        }
+      }
+    } else if (part.type === 'file' && part.sourceType === undefined) {
+      const size =
+        typeof part.data === 'string' ? base64ByteLength(part.data) : undefined
+      if (
+        size !== undefined &&
+        typeof part.mimeType === 'string' &&
+        isValidAttachmentMime(part.mimeType) &&
+        isValidAttachmentSize(size)
+      ) {
+        attachment = {
+          id:
+            typeof part.id === 'string' && isValidAttachmentId(part.id)
+              ? part.id
+              : `attachment-${attachments.length + 1}`,
+          kind: 'file',
+          name:
+            typeof part.filename === 'string' && isSafeAttachmentName(part.filename)
+              ? part.filename
+              : 'file',
+          mime: part.mimeType,
+          size,
+          data: part.data,
+        }
+      }
+    }
+
+    if (!attachment || ids.has(attachment.id)) continue
+    const nextTotal = total + attachment.size
+    if (
+      !isValidAttachmentCount(attachments.length + 1) ||
+      !isValidTotalAttachmentSize(nextTotal)
+    ) {
+      continue
+    }
+    attachments.push(attachment)
+    ids.add(attachment.id)
+    total = nextTotal
+  }
+
+  return attachments
+}
+
+function runtimeAttachments(message: ThreadMessageLike): StoredAttachment[] {
+  return runtimeAttachmentPayloads(message).map(({ id, kind, name, mime, size }) => ({
+    id,
+    kind,
+    name,
+    mime,
+    size,
+  }))
+}
+
+function attachmentsForMessage(message: ThreadMessageLike): StoredAttachment[] {
+  if (message.role !== 'user') return []
+  const attachments = storedAttachments(message.metadata?.custom?.hermesAttachments)
+  const ids = new Set(attachments.map((attachment) => attachment.id))
+  let total = attachments.reduce((sum, attachment) => sum + attachment.size, 0)
+
+  for (const attachment of runtimeAttachments(message)) {
+    if (ids.has(attachment.id)) continue
+    const nextTotal = total + attachment.size
+    if (
+      !isValidAttachmentCount(attachments.length + 1) ||
+      !isValidTotalAttachmentSize(nextTotal)
+    ) {
+      continue
+    }
+    attachments.push(attachment)
+    ids.add(attachment.id)
+    total = nextTotal
+  }
+
+  return attachments
+}
 
 function assistantStatus(message: StoredMessage): MessageStatus {
   switch (message.status) {
@@ -26,24 +212,25 @@ function assistantStatus(message: StoredMessage): MessageStatus {
 export function toThreadMessages(
   messages: readonly StoredMessage[],
 ): ThreadMessageLike[] {
-  return messages.map((message) => ({
-    id: message.id,
-    role: message.role,
-    createdAt: new Date(message.createdAt),
-    ...(message.role === 'assistant'
-      ? {
-          content: buildAssistantContent(
-            message.content,
-            message.toolCalls ?? [],
-            message.id,
-          ),
-          status: assistantStatus(message),
-        }
-      : { content: message.content }),
-    ...(message.metadata
-      ? { metadata: { custom: { ...message.metadata } } }
-      : {}),
-  }))
+  return messages.map((message) => {
+    const metadata = threadMetadata(message)
+    return {
+      id: message.id,
+      role: message.role,
+      createdAt: new Date(message.createdAt),
+      ...(message.role === 'assistant'
+        ? {
+            content: buildAssistantContent(
+              message.content,
+              message.toolCalls ?? [],
+              message.id,
+            ),
+            status: assistantStatus(message),
+          }
+        : { content: message.content }),
+      ...(metadata ? { metadata } : {}),
+    }
+  })
 }
 
 function responseMetadata(value: Record<string, unknown> | undefined): ResponseMetadata | undefined {
@@ -55,7 +242,9 @@ function responseMetadata(value: Record<string, unknown> | undefined): ResponseM
   ) {
     return undefined
   }
-  return value as unknown as ResponseMetadata
+  const metadata = { ...value }
+  delete metadata.hermesAttachments
+  return metadata as unknown as ResponseMetadata
 }
 
 function messageError(value: unknown): NonNullable<StoredMessage['error']> {
@@ -116,6 +305,7 @@ export function fromThreadMessages(
 
     const status = storedStatus(message)
     const metadata = responseMetadata(message.metadata?.custom)
+    const attachments = attachmentsForMessage(message)
     const converted: StoredMessage = {
       id: message.id ?? `runtime-${index}`,
       role: message.role,
@@ -127,6 +317,7 @@ export function fromThreadMessages(
         ? { error: messageError(message.status.error) }
         : {}),
       ...(metadata ? { metadata } : {}),
+      ...(attachments.length > 0 ? { attachments } : {}),
     }
     convertedMessages.set(message, converted)
     return [converted]

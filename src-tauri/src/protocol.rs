@@ -240,6 +240,34 @@ pub struct ToolCall {
     pub line_index: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AttachmentKind {
+    Image,
+    File,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredAttachment {
+    pub id: String,
+    pub kind: AttachmentKind,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentPayload {
+    pub id: String,
+    pub kind: AttachmentKind,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    pub data: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredMessage {
@@ -254,6 +282,8 @@ pub struct StoredMessage {
     pub error: Option<StoredError>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<ResponseMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachments: Option<Vec<StoredAttachment>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -378,23 +408,73 @@ pub struct PromptSubmissionResult {
 }
 
 #[derive(Serialize)]
+struct ClientAttachmentMetadata<'a> {
+    id: &'a str,
+    name: &'a str,
+    mime: &'a str,
+    size: u64,
+}
+
+#[derive(Serialize)]
 struct ClientPromptFrame<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     session_id: &'a str,
     text: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    attachments: Vec<ClientAttachmentMetadata<'a>>,
 }
 
-pub fn serialize_prompt(session_id: &str, text: &str) -> String {
+#[derive(Serialize)]
+struct ClientAttachmentFrame<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: &'a str,
+    data: &'a str,
+}
+
+const ATTACHMENT_CHUNK_BYTES: usize = 36 * 1024;
+
+pub fn serialize_prompt(session_id: &str, text: &str, attachments: &[AttachmentPayload]) -> String {
     let frame = ClientPromptFrame {
         kind: "prompt",
         session_id,
         text,
+        attachments: attachments
+            .iter()
+            .map(|attachment| ClientAttachmentMetadata {
+                id: &attachment.id,
+                name: &attachment.name,
+                mime: &attachment.mime,
+                size: attachment.size,
+            })
+            .collect(),
     };
     format!(
         "{}\n",
         serde_json::to_string(&frame).expect("the prompt frame is serializable")
     )
+}
+
+pub fn serialize_attachment_frames(attachments: &[AttachmentPayload]) -> String {
+    let mut frames = String::new();
+    let encoded_chunk_bytes = ATTACHMENT_CHUNK_BYTES / 3 * 4;
+
+    for attachment in attachments {
+        for chunk in attachment.data.as_bytes().chunks(encoded_chunk_bytes) {
+            let frame = ClientAttachmentFrame {
+                kind: "attachment",
+                id: &attachment.id,
+                data: std::str::from_utf8(chunk).expect("base64 attachment data is ASCII"),
+            };
+            frames.push_str(
+                &serde_json::to_string(&frame).expect("attachment frame is serializable"),
+            );
+            frames.push('\n');
+        }
+    }
+
+    frames
 }
 
 pub fn parse_server_frame(line: &str) -> Result<Option<ServerFrame>, crate::errors::AppError> {
@@ -685,6 +765,81 @@ mod tests {
     use crate::errors::AppError;
 
     #[test]
+    fn attachment_types_round_trip_with_the_shared_field_names() {
+        let stored = StoredAttachment {
+            id: "image-1".to_owned(),
+            kind: AttachmentKind::Image,
+            name: "photo.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: 4,
+        };
+        let stored_value = serde_json::to_value(&stored).expect("serialize attachment");
+        assert_eq!(
+            stored_value,
+            serde_json::json!({
+                "id": "image-1",
+                "kind": "image",
+                "name": "photo.png",
+                "mime": "image/png",
+                "size": 4
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<StoredAttachment>(stored_value)
+                .expect("deserialize attachment"),
+            stored
+        );
+
+        let payload = AttachmentPayload {
+            id: "image-1".to_owned(),
+            kind: AttachmentKind::Image,
+            name: "photo.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: 4,
+            data: "aGVsbG8=".to_owned(),
+        };
+        let payload_value = serde_json::to_value(&payload).expect("serialize payload");
+        assert_eq!(payload_value["kind"], "image");
+        assert_eq!(payload_value["data"], "aGVsbG8=");
+        assert_eq!(
+            serde_json::from_value::<AttachmentPayload>(payload_value)
+                .expect("deserialize payload"),
+            payload
+        );
+    }
+
+    #[test]
+    fn stored_messages_default_to_no_attachments_and_round_trip_metadata() {
+        let legacy: StoredMessage = serde_json::from_value(serde_json::json!({
+            "id": "message-1",
+            "role": "user",
+            "content": "hello",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "status": "complete"
+        }))
+        .expect("legacy message");
+        assert_eq!(legacy.attachments, None);
+
+        let attachment = StoredAttachment {
+            id: "file-1".to_owned(),
+            kind: AttachmentKind::File,
+            name: "report.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            size: 9,
+        };
+        let message = StoredMessage {
+            attachments: Some(vec![attachment]),
+            ..legacy
+        };
+        let value = serde_json::to_value(&message).expect("serialize message");
+        assert_eq!(value["attachments"][0]["id"], "file-1");
+        assert_eq!(
+            serde_json::from_value::<StoredMessage>(value).expect("deserialize message"),
+            message
+        );
+    }
+
+    #[test]
     fn serializes_custom_titles_and_deletion_results() {
         let summary = SessionSummary {
             id: "session-1".to_owned(),
@@ -725,14 +880,14 @@ mod tests {
     #[test]
     fn serializes_the_exact_protocol_line() {
         assert_eq!(
-            serialize_prompt("s1", "hello"),
+            serialize_prompt("s1", "hello", &[]),
             "{\"type\":\"prompt\",\"session_id\":\"s1\",\"text\":\"hello\"}\n"
         );
     }
 
     #[test]
     fn escapes_special_characters_and_emits_one_trailing_newline() {
-        let line = serialize_prompt("session\"1", "line 1\nline \"2\"\\");
+        let line = serialize_prompt("session\"1", "line 1\nline \"2\"\\", &[]);
 
         assert!(line.ends_with('\n'));
         assert_eq!(line.find('\n'), Some(line.len() - 1));
@@ -740,6 +895,69 @@ mod tests {
         assert_eq!(parsed["type"], "prompt");
         assert_eq!(parsed["session_id"], "session\"1");
         assert_eq!(parsed["text"], "line 1\nline \"2\"\\");
+    }
+
+    #[test]
+    fn serializes_attachment_metadata_and_one_chunk_frame() {
+        let attachment = AttachmentPayload {
+            id: "a1".to_owned(),
+            kind: AttachmentKind::Image,
+            name: "error.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: 5,
+            data: "aGVsbG8=".to_owned(),
+        };
+
+        assert_eq!(
+            serialize_prompt("s1", "look", std::slice::from_ref(&attachment)),
+            "{\"type\":\"prompt\",\"session_id\":\"s1\",\"text\":\"look\",\"attachments\":[{\"id\":\"a1\",\"name\":\"error.png\",\"mime\":\"image/png\",\"size\":5}]}\n"
+        );
+        assert_eq!(
+            serialize_attachment_frames(std::slice::from_ref(&attachment)),
+            "{\"type\":\"attachment\",\"id\":\"a1\",\"data\":\"aGVsbG8=\"}\n"
+        );
+    }
+
+    #[test]
+    fn serializes_multi_chunk_attachment_frames_independently() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let raw = vec![b'x'; 36_864 + 2];
+        let data = STANDARD.encode(&raw);
+        let attachment = AttachmentPayload {
+            id: "a1".to_owned(),
+            kind: AttachmentKind::File,
+            name: "large.bin".to_owned(),
+            mime: "application/octet-stream".to_owned(),
+            size: raw.len() as u64,
+            data,
+        };
+
+        let frames = serialize_attachment_frames(std::slice::from_ref(&attachment));
+        let lines: Vec<&str> = frames.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(frames.ends_with('\n'));
+
+        let first: Value = serde_json::from_str(lines[0]).expect("first frame");
+        let second: Value = serde_json::from_str(lines[1]).expect("second frame");
+        assert_eq!(first["type"], "attachment");
+        assert_eq!(first["id"], "a1");
+        assert_eq!(second["type"], "attachment");
+        assert_eq!(second["id"], "a1");
+
+        let first_data = first["data"].as_str().expect("first data");
+        let second_data = second["data"].as_str().expect("second data");
+        assert_eq!(first_data.len(), 49_152);
+        assert!(!first_data.ends_with('='));
+        assert!(second_data.ends_with('='));
+        assert_eq!(
+            STANDARD.decode(first_data).expect("decode first"),
+            raw[..36_864]
+        );
+        assert_eq!(
+            STANDARD.decode(second_data).expect("decode second"),
+            raw[36_864..]
+        );
     }
 
     #[test]

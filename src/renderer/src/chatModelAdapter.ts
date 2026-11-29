@@ -1,7 +1,8 @@
 import type { ChatModelRunOptions, ChatModelRunResult } from '@assistant-ui/react'
 import type { IpcApi } from '@shared/ipc'
-import type { PromptEvent, ToolCall } from '@shared/protocol'
+import type { AttachmentPayload, PromptEvent, ToolCall } from '@shared/protocol'
 import { buildAssistantContent } from './threadMessageContent'
+import { runtimeAttachmentPayloads } from './threadMessages'
 
 type PromptBridge = Pick<IpcApi, 'sendPrompt' | 'cancelPrompt' | 'onPromptEvent'>
 type RunMetadata = NonNullable<ChatModelRunResult['metadata']>
@@ -13,13 +14,41 @@ const RUNNING = { type: 'running' } as const
 const ABORT = Symbol('abort')
 type AdapterEvent = PromptEvent | typeof ABORT
 
-function promptText(options: ChatModelRunOptions): string {
+function promptContent(options: ChatModelRunOptions): {
+  text: string
+  attachments: AttachmentPayload[]
+} {
   const message = [...options.messages].reverse().find((item) => item.role === 'user')
+  if (!message) return { text: '', attachments: [] }
+  return {
+    text: message.content.map((part) => (part.type === 'text' ? part.text : '')).join(''),
+    attachments: runtimeAttachmentPayloads(message),
+  }
+}
+
+function isBusyError(error: unknown): boolean {
   return (
-    message?.content
-      .map((part) => (part.type === 'text' ? part.text : ''))
-      .join('') ?? ''
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === 'busy'
   )
+}
+
+function waitForRetry(signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false)
+  return new Promise((resolve) => {
+    let timer: ReturnType<typeof setTimeout>
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, 200)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
 }
 
 export function createChatModelAdapter(
@@ -28,9 +57,11 @@ export function createChatModelAdapter(
 ): StreamingChatModelAdapter {
   return {
     async *run(options: ChatModelRunOptions): AsyncGenerator<ChatModelRunResult, void> {
-      const text = promptText(options)
+      const { text, attachments } = promptContent(options)
       if (!sessionId) throw new Error('No active session is available.')
-      if (text.trim().length === 0) throw new Error('The prompt must not be blank.')
+      if (text.trim().length === 0 && attachments.length === 0) {
+        throw new Error('The prompt must not be blank.')
+      }
 
       let requestId: string | null = null
       let wake: (() => void) | null = null
@@ -96,7 +127,51 @@ export function createChatModelAdapter(
           }
           return
         }
-        const submission = await api.sendPrompt({ sessionId, text })
+        let submission: Awaited<ReturnType<PromptBridge['sendPrompt']>> | null = null
+        for (let attempt = 0; attempt <= 3; attempt += 1) {
+          if (options.abortSignal.aborted) {
+            yield {
+              content: [],
+              status: { type: 'incomplete', reason: 'cancelled' },
+            }
+            return
+          }
+
+          try {
+            submission = await api.sendPrompt({
+              sessionId,
+              text,
+              ...(attachments.length > 0 ? { attachments } : {}),
+            })
+            break
+          } catch (error) {
+            if (options.abortSignal.aborted) {
+              yield {
+                content: [],
+                status: { type: 'incomplete', reason: 'cancelled' },
+              }
+              return
+            }
+            if (!isBusyError(error) || attempt === 3) throw error
+            const retry = await waitForRetry(options.abortSignal)
+            if (!retry) {
+              yield {
+                content: [],
+                status: { type: 'incomplete', reason: 'cancelled' },
+              }
+              return
+            }
+          }
+        }
+
+        if (!submission) {
+          yield {
+            content: [],
+            status: { type: 'incomplete', reason: 'cancelled' },
+          }
+          return
+        }
+
         const runId = submission.requestId
         requestId = runId
         if (aborted) {

@@ -62,7 +62,7 @@ describe('Composer draft handling', () => {
     type('keep me')
     await pressEnter()
 
-    expect(onSend).toHaveBeenCalledWith('keep me')
+    expect(onSend).toHaveBeenCalledWith('keep me', [])
     expect(textarea().value).toBe('keep me')
   })
 

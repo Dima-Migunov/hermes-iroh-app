@@ -1,5 +1,6 @@
 import { useMemo, type WheelEvent } from 'react'
 import type { StoredMessage } from '@shared/protocol'
+import type { IpcApi } from '@shared/ipc'
 import { useTranscriptScroll } from '../useTranscriptScroll'
 import { useUserMessageRail } from '../useUserMessageRail'
 import { MessageItem } from './MessageItem'
@@ -9,6 +10,7 @@ interface TranscriptProps {
   messages: StoredMessage[]
   generating: boolean
   sessionId: string | null
+  attachmentRead?: IpcApi['attachmentRead']
   answeredPresentIds?: ReadonlySet<string>
   onCopy: (text: string) => Promise<void>
   onAnswer?: (toolCallId: string, value: unknown) => boolean
@@ -18,6 +20,7 @@ export function Transcript({
   messages,
   generating,
   sessionId,
+  attachmentRead,
   answeredPresentIds,
   onCopy,
   onAnswer,
@@ -92,6 +95,8 @@ export function Transcript({
                 <MessageItem
                   key={message.id}
                   message={message}
+                  sessionId={sessionId}
+                  attachmentRead={attachmentRead}
                   generating={generating}
                   answeredPresentIds={answeredPresentIds}
                   onCopy={onCopy}

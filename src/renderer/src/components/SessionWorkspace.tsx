@@ -10,12 +10,14 @@ import {
 } from 'react'
 import { AssistantRuntimeProvider, useLocalRuntime } from '@assistant-ui/react'
 import type { StoredMessage } from '@shared/protocol'
+import type { PendingAttachment } from '../attachments'
 import { answerMessageToolId, buildAnswerPrompt } from '../answerMessage'
 import { bridge } from '../bridge'
 import { createChatModelAdapter } from '../chatModelAdapter'
 import { isCancelKey } from '../composer'
 import { fromThreadMessages, toThreadMessages } from '../threadMessages'
 import { Composer } from './Composer'
+import { PromptQueue, type QueuedDraft } from './PromptQueue'
 import { Transcript } from './Transcript'
 
 interface SessionWorkspaceProps {
@@ -25,6 +27,26 @@ interface SessionWorkspaceProps {
   inputRef?: RefObject<HTMLTextAreaElement | null>
   onWorkingChange: (sessionId: string, working: boolean) => void
   onCopy: (text: string) => Promise<void>
+}
+
+function draftContent(text: string, attachments: PendingAttachment[]) {
+  return [
+    ...(text.trim().length > 0 ? [{ type: 'text' as const, text }] : []),
+    ...attachments.map((attachment) =>
+      attachment.kind === 'image' && attachment.previewUrl
+        ? {
+            type: 'image' as const,
+            image: attachment.previewUrl,
+            filename: attachment.name,
+          }
+        : {
+            type: 'file' as const,
+            data: attachment.data,
+            mimeType: attachment.mime,
+            filename: attachment.name,
+          },
+    ),
+  ]
 }
 
 export function SessionWorkspace({
@@ -40,6 +62,7 @@ export function SessionWorkspace({
   const threadState = useSyncExternalStore(runtime.thread.subscribe, runtime.thread.getState)
   const messages = useMemo(() => fromThreadMessages(threadState.messages), [threadState.messages])
   const generating = threadState.isRunning
+  const [queued, setQueued] = useState<QueuedDraft[]>([])
 
   const answeredPresentIdsRef = useRef<ReadonlySet<string>>(new Set())
   const answeredPresentIds = useMemo(() => {
@@ -106,14 +129,11 @@ export function SessionWorkspace({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [active, generating, runtime])
 
-  const sendMessage = useCallback(
-    (text: string): boolean => {
-      if (runtime.thread.getState().isRunning || text.trim().length === 0) {
-        return false
-      }
+  const startDraft = useCallback(
+    (text: string, attachments: PendingAttachment[]): boolean => {
       runtime.thread.append({
         role: 'user',
-        content: [{ type: 'text', text }],
+        content: draftContent(text, attachments),
         createdAt: new Date(),
         startRun: false,
       })
@@ -126,7 +146,38 @@ export function SessionWorkspace({
     [runtime],
   )
 
-  const sendPrompt = useCallback(async (text: string) => sendMessage(text), [sendMessage])
+  const sendMessage = useCallback(
+    (text: string, attachments: PendingAttachment[] = []): boolean => {
+      if (text.trim().length === 0 && attachments.length === 0) return false
+      if (runtime.thread.getState().isRunning) {
+        setQueued((current) => [...current, { id: crypto.randomUUID(), text, attachments }])
+        return true
+      }
+      return startDraft(text, attachments)
+    },
+    [runtime, startDraft],
+  )
+
+  const drainedIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (generating || queued.length === 0) return
+    if (runtime.thread.getState().isRunning) return
+    const next = queued[0]
+    if (!next || drainedIdRef.current === next.id) return
+    // The id guard makes the drain StrictMode-safe; the running check prevents a
+    // second draft from starting while the first startRun is settling.
+    drainedIdRef.current = next.id
+    setQueued((current) => current.filter((draft) => draft.id !== next.id))
+    startDraft(next.text, next.attachments)
+  }, [generating, queued, runtime, startDraft])
+
+  const sendPrompt = useCallback(
+    async (text: string, attachments: PendingAttachment[]) => sendMessage(text, attachments),
+    [sendMessage],
+  )
+  const removeQueued = useCallback((id: string) => {
+    setQueued((current) => current.filter((draft) => draft.id !== id))
+  }, [])
   const answerPresent = useCallback(
     (toolCallId: string, value: unknown) =>
       !answeredPresentIds.has(toolCallId) && sendMessage(buildAnswerPrompt(toolCallId, value)),
@@ -153,9 +204,12 @@ export function SessionWorkspace({
           generating={generating}
           answeredPresentIds={answeredPresentIds}
           sessionId={sessionId}
+          attachmentRead={bridge.attachmentRead}
           onCopy={onCopy}
           onAnswer={answerPresent}
         />
+
+        <PromptQueue queued={queued} onRemove={removeQueued} />
 
         <Composer
           disabled={false}
@@ -163,6 +217,8 @@ export function SessionWorkspace({
           metadata={latestMetadata}
           onSend={sendPrompt}
           onStop={() => runtime.thread.cancelRun()}
+          attachmentSupported={bridge.attachmentSupported}
+          readClipboardImage={bridge.clipboardReadImage}
           inputRef={inputRef}
           inputId={active ? 'composer-input' : `composer-input-${sessionId}`}
         />

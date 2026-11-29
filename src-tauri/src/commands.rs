@@ -1,13 +1,21 @@
+use std::collections::HashSet;
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
+use crate::attachments::{
+    is_safe_attachment_name, is_valid_attachment_count, is_valid_attachment_id,
+    is_valid_attachment_mime, is_valid_attachment_size, is_valid_total_attachment_size,
+    MAX_ATTACHMENT_BYTES,
+};
 use crate::errors::{AppError, ErrorCode};
 use crate::prompt::PromptSubmission;
 use crate::protocol::{
-    AppNotice, ClientConfig, ConnectionStatus, PromptSubmissionResult, SessionDeletionResult,
-    SessionSnapshot, SessionSummary,
+    AppNotice, AttachmentPayload, ClientConfig, ConnectionStatus, PromptSubmissionResult,
+    SessionDeletionResult, SessionSnapshot, SessionSummary,
 };
 use crate::state::AppState;
 use crate::storage::config::normalize_config;
@@ -28,6 +36,8 @@ pub struct IdentityResponse {
 pub struct PromptPayload {
     session_id: String,
     text: String,
+    #[serde(default)]
+    attachments: Vec<AttachmentPayload>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -173,11 +183,90 @@ fn parse_session_title(value: Value) -> Result<String, AppError> {
 
 fn parse_prompt(payload: PromptPayload) -> Result<PromptSubmission, AppError> {
     validate_session_id(&payload.session_id)?;
-    require_length(&payload.text, "text", 1, PROMPT_TEXT_LIMIT)?;
+    let text_is_empty = payload.text.trim().is_empty();
+    if text_is_empty && payload.attachments.is_empty() {
+        return Err(AppError::configuration(
+            "Invalid request: text cannot be empty without attachments.",
+        ));
+    }
+    require_length(
+        &payload.text,
+        "text",
+        if text_is_empty { 0 } else { 1 },
+        PROMPT_TEXT_LIMIT,
+    )?;
+    validate_attachments(&payload.attachments)?;
     Ok(PromptSubmission {
         session_id: payload.session_id,
         text: payload.text,
+        attachments: payload.attachments,
     })
+}
+
+fn validate_attachments(attachments: &[AttachmentPayload]) -> Result<(), AppError> {
+    if !is_valid_attachment_count(attachments.len()) {
+        return Err(AppError::configuration(format!(
+            "Invalid request: a prompt may contain at most {} attachments.",
+            crate::attachments::MAX_ATTACHMENT_COUNT
+        )));
+    }
+
+    let mut ids = HashSet::with_capacity(attachments.len());
+    let mut total_size = 0u64;
+    for (index, attachment) in attachments.iter().enumerate() {
+        if !is_valid_attachment_id(&attachment.id) {
+            return Err(AppError::configuration(format!(
+                "Invalid request: attachment {index} has an invalid id."
+            )));
+        }
+        if !ids.insert(attachment.id.as_str()) {
+            return Err(AppError::configuration(format!(
+                "Invalid request: attachment id `{}` is duplicated.",
+                attachment.id
+            )));
+        }
+        if !is_safe_attachment_name(&attachment.name) {
+            return Err(AppError::configuration(format!(
+                "Invalid request: attachment {index} has an invalid name."
+            )));
+        }
+        if !is_valid_attachment_mime(&attachment.mime) {
+            return Err(AppError::configuration(format!(
+                "Invalid request: attachment {index} has an invalid MIME type."
+            )));
+        }
+        if !is_valid_attachment_size(attachment.size) {
+            return Err(AppError::configuration(format!(
+                "Invalid request: attachment {index} has an invalid size."
+            )));
+        }
+        total_size = total_size.saturating_add(attachment.size);
+        if !is_valid_total_attachment_size(total_size) {
+            return Err(AppError::configuration(
+                "Invalid request: attachments exceed the total byte limit.".to_owned(),
+            ));
+        }
+    }
+
+    for (index, attachment) in attachments.iter().enumerate() {
+        let expected_length = attachment.size.div_ceil(3) * 4;
+        if attachment.data.len() as u64 != expected_length {
+            return Err(AppError::configuration(format!(
+                "Invalid request: attachment {index} data does not match its declared size."
+            )));
+        }
+        let decoded = STANDARD.decode(&attachment.data).map_err(|_| {
+            AppError::configuration(format!(
+                "Invalid request: attachment {index} data is not valid base64."
+            ))
+        })?;
+        if decoded.len() as u64 != attachment.size || STANDARD.encode(&decoded) != attachment.data {
+            return Err(AppError::configuration(format!(
+                "Invalid request: attachment {index} data is not canonical base64 for its declared size."
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn parse_prompt_cancel(payload: Option<PromptCancelPayload>) -> Result<Option<String>, AppError> {
@@ -197,6 +286,77 @@ fn parse_clipboard_text(value: Value) -> Result<String, AppError> {
     })?;
     require_length(text, "text", 0, CLIPBOARD_TEXT_LIMIT)?;
     Ok(text.to_owned())
+}
+
+#[derive(Debug, Serialize)]
+pub struct ClipboardImage {
+    mime: String,
+    data: String,
+}
+
+fn parse_attachment_id(value: Value) -> Result<String, AppError> {
+    let id = value
+        .as_str()
+        .ok_or_else(|| AppError::configuration("The attachment id must be a string."))?;
+    if !is_valid_attachment_id(id) {
+        return Err(AppError::configuration("Invalid attachment id."));
+    }
+    Ok(id.to_owned())
+}
+
+fn is_clipboard_content_unavailable(message: &str) -> bool {
+    message == "The clipboard contents were not available in the requested format or the clipboard is empty."
+}
+
+fn encode_clipboard_image_png(width: u32, height: u32, rgba: &[u8]) -> Result<String, AppError> {
+    if width == 0 || height == 0 {
+        return Err(AppError::configuration(
+            "The clipboard image dimensions must be positive.",
+        ));
+    }
+    let expected = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| AppError::configuration("The clipboard image dimensions are too large."))?;
+    if expected != rgba.len() as u64 {
+        return Err(AppError::configuration(
+            "The clipboard image RGBA data does not match its dimensions.",
+        ));
+    }
+    if rgba.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(AppError::configuration(
+            "The clipboard image is larger than 10 MiB.",
+        ));
+    }
+
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut encoder = png::Encoder::new(&mut cursor, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|error| {
+            AppError::internal(format!(
+                "The clipboard image could not be encoded. ({error})"
+            ))
+        })?;
+        writer.write_image_data(rgba).map_err(|error| {
+            AppError::internal(format!(
+                "The clipboard image could not be encoded. ({error})"
+            ))
+        })?;
+        writer.finish().map_err(|error| {
+            AppError::internal(format!(
+                "The clipboard image could not be encoded. ({error})"
+            ))
+        })?;
+    }
+    let bytes = cursor.into_inner();
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(AppError::configuration(
+            "The encoded clipboard image is larger than 10 MiB.",
+        ));
+    }
+    Ok(STANDARD.encode(bytes))
 }
 
 #[tauri::command]
@@ -388,6 +548,54 @@ pub async fn clipboard_write(
 }
 
 #[tauri::command]
+pub async fn attachment_supported(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, AppError> {
+    ensure_main_window(&window)?;
+    state.client.attachment_supported().await
+}
+
+#[tauri::command]
+pub async fn attachment_read(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: Value,
+    attachment_id: Value,
+) -> Result<String, AppError> {
+    ensure_main_window(&window)?;
+    let session_id = parse_session_id(session_id)?;
+    let attachment_id = parse_attachment_id(attachment_id)?;
+    let bytes = state
+        .sessions
+        .read_attachment(&session_id, &attachment_id)
+        .await?;
+    Ok(STANDARD.encode(bytes))
+}
+
+#[tauri::command]
+pub async fn clipboard_read_image(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<ClipboardImage>, AppError> {
+    ensure_main_window(&window)?;
+    let image = match state.app.clipboard().read_image() {
+        Ok(image) => image,
+        Err(error) if is_clipboard_content_unavailable(&error.to_string()) => return Ok(None),
+        Err(error) => {
+            return Err(AppError::internal(format!(
+                "The clipboard image could not be read. ({error})"
+            )))
+        }
+    };
+    let data = encode_clipboard_image_png(image.width(), image.height(), image.rgba())?;
+    Ok(Some(ClipboardImage {
+        mime: "image/png".to_owned(),
+        data,
+    }))
+}
+
+#[tauri::command]
 pub async fn notices_get(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -559,13 +767,16 @@ mod tests {
     }
 
     #[test]
-    fn wires_cancellation_and_busy_target_deletion_without_adding_commands() {
+    fn wires_attachment_commands_cancellation_and_busy_target_deletion() {
         let handlers = include_str!("lib.rs");
         let source = include_str!("commands.rs");
 
         assert!(handlers.contains("commands::prompt_cancel"));
         assert!(handlers.contains("commands::sessions_delete"));
-        assert_eq!(handlers.matches("commands::").count(), 17);
+        assert!(handlers.contains("commands::attachment_supported"));
+        assert!(handlers.contains("commands::attachment_read"));
+        assert!(handlers.contains("commands::clipboard_read_image"));
+        assert_eq!(handlers.matches("commands::").count(), 20);
         assert!(source.contains("is_session_busy(&session_id)"));
         assert!(source.contains("cancel_prompt(session_id.as_deref())"));
     }
@@ -633,6 +844,99 @@ mod tests {
     }
 
     #[test]
+    fn defines_attachment_commands_with_main_window_guards() {
+        let source = include_str!("commands.rs");
+
+        for name in [
+            "attachment_supported",
+            "attachment_read",
+            "clipboard_read_image",
+        ] {
+            let signature = format!("pub async fn {name}");
+            let start = source
+                .find(&signature)
+                .unwrap_or_else(|| panic!("missing command {name}"));
+            let body = source[start..].split_once('{').expect("command body").1;
+            assert!(
+                body.trim_start()
+                    .starts_with("ensure_main_window(&window)?;"),
+                "{name} must reject non-main windows before doing work"
+            );
+        }
+
+        assert!(source.contains("state.client.attachment_supported().await"));
+        assert!(source.contains("state.sessions.read_attachment("));
+        assert!(source.contains("encode_clipboard_image_png("));
+    }
+
+    #[test]
+    fn parses_attachment_ids_with_the_shared_boundary() {
+        for value in [json!("a1"), json!("A_2-"), json!("a".repeat(64))] {
+            parse_attachment_id(value).expect("safe attachment id");
+        }
+
+        for value in [
+            json!(42),
+            json!(""),
+            json!("../escape"),
+            json!("a/b"),
+            json!("with space"),
+            json!("a".repeat(65)),
+        ] {
+            assert_eq!(
+                parse_attachment_id(value)
+                    .expect_err("invalid attachment id")
+                    .code,
+                ErrorCode::Configuration
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_only_missing_clipboard_content_as_null() {
+        assert!(is_clipboard_content_unavailable(
+            "The clipboard contents were not available in the requested format or the clipboard is empty."
+        ));
+        assert!(!is_clipboard_content_unavailable(
+            "clipboard permission denied"
+        ));
+        assert!(!is_clipboard_content_unavailable(""));
+    }
+
+    #[test]
+    fn encodes_clipboard_images_as_bounded_png() {
+        let encoded =
+            encode_clipboard_image_png(1, 1, &[255, 0, 0, 255]).expect("encode clipboard image");
+        let bytes = STANDARD.decode(encoded).expect("decode base64 png");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let reader = decoder.read_header_info().expect("png header");
+        assert_eq!(reader.width, 1);
+        assert_eq!(reader.height, 1);
+        assert_eq!(reader.color_type, png::ColorType::Rgba);
+        assert_eq!(reader.bit_depth, png::BitDepth::Eight);
+
+        for (width, height, rgba) in [
+            (0, 1, Vec::new()),
+            (1, 0, Vec::new()),
+            (1, 1, vec![0, 0, 0]),
+            (
+                1,
+                1,
+                vec![0; crate::attachments::MAX_ATTACHMENT_BYTES as usize + 1],
+            ),
+        ] {
+            assert_eq!(
+                encode_clipboard_image_png(width, height, &rgba)
+                    .expect_err("invalid clipboard image")
+                    .code,
+                ErrorCode::Configuration
+            );
+        }
+    }
+
+    #[test]
     fn parses_and_validates_session_ids() {
         assert_eq!(
             parse_session_id(json!("session-1")).expect("session id"),
@@ -693,6 +997,7 @@ mod tests {
         let submission = parse_prompt(payload).expect("prompt");
         assert_eq!(submission.session_id, "session-1");
         assert_eq!(submission.text, "hello");
+        assert!(submission.attachments.is_empty());
     }
 
     #[test]
@@ -700,5 +1005,229 @@ mod tests {
         let title_source = "x".repeat(PROMPT_TEXT_LIMIT);
         let payload = prompt_payload(json!({ "sessionId": "session-1", "text": title_source }));
         assert!(parse_prompt(payload).is_ok());
+    }
+
+    fn attachment(id: &str, name: &str, mime: &str, size: u64, data: &str) -> Value {
+        json!({
+            "id": id,
+            "kind": "file",
+            "name": name,
+            "mime": mime,
+            "size": size,
+            "data": data
+        })
+    }
+
+    fn assert_prompt_rejected(value: Value) {
+        let error = parse_prompt(prompt_payload(value)).expect_err("invalid prompt");
+        assert_eq!(error.code, ErrorCode::Configuration, "{error}");
+    }
+
+    #[test]
+    fn accepts_an_attachment_only_prompt_and_preserves_its_payload() {
+        let submission = parse_prompt(prompt_payload(json!({
+            "sessionId": "session-1",
+            "text": "",
+            "attachments": [attachment("a1", "report.pdf", "application/pdf", 1, "Zg==")]
+        })))
+        .expect("attachment-only prompt");
+
+        assert_eq!(submission.text, "");
+        assert_eq!(submission.attachments.len(), 1);
+        assert_eq!(submission.attachments[0].id, "a1");
+        assert_eq!(submission.attachments[0].name, "report.pdf");
+        assert_eq!(submission.attachments[0].mime, "application/pdf");
+        assert_eq!(submission.attachments[0].size, 1);
+        assert_eq!(submission.attachments[0].data, "Zg==");
+    }
+
+    #[test]
+    fn rejects_empty_text_without_attachments() {
+        assert_prompt_rejected(json!({ "sessionId": "session-1", "text": "" }));
+        assert_prompt_rejected(json!({ "sessionId": "session-1", "text": "   " }));
+    }
+
+    #[test]
+    fn rejects_invalid_attachment_metadata() {
+        for invalid in [
+            attachment("", "report.pdf", "application/pdf", 1, "Zg=="),
+            attachment("../escape", "report.pdf", "application/pdf", 1, "Zg=="),
+            attachment(&"a".repeat(65), "report.pdf", "application/pdf", 1, "Zg=="),
+            attachment("a1", "", "application/pdf", 1, "Zg=="),
+            attachment("a1", ".", "application/pdf", 1, "Zg=="),
+            attachment("a1", "..", "application/pdf", 1, "Zg=="),
+            attachment("a1", "folder/report.pdf", "application/pdf", 1, "Zg=="),
+            attachment("a1", &"a".repeat(256), "application/pdf", 1, "Zg=="),
+            attachment("a1", "report.pdf", "", 1, "Zg=="),
+            attachment("a1", "report.pdf", &"a".repeat(256), 1, "Zg=="),
+        ] {
+            assert_prompt_rejected(json!({
+                "sessionId": "session-1",
+                "text": "hello",
+                "attachments": [invalid]
+            }));
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_attachment_ids() {
+        assert_prompt_rejected(json!({
+            "sessionId": "session-1",
+            "text": "hello",
+            "attachments": [
+                attachment("a1", "one.pdf", "application/pdf", 1, "Zg=="),
+                attachment("a1", "two.pdf", "application/pdf", 1, "Zg==")
+            ]
+        }));
+    }
+
+    #[test]
+    fn rejects_too_many_attachments() {
+        let attachments: Vec<Value> = (0..11)
+            .map(|index| {
+                attachment(
+                    &format!("a{index}"),
+                    "file.pdf",
+                    "application/pdf",
+                    1,
+                    "Zg==",
+                )
+            })
+            .collect();
+        assert_prompt_rejected(json!({
+            "sessionId": "session-1",
+            "text": "hello",
+            "attachments": attachments
+        }));
+    }
+
+    #[test]
+    fn accepts_ten_attachments() {
+        let attachments: Vec<Value> = (0..10)
+            .map(|index| {
+                attachment(
+                    &format!("a{index}"),
+                    "file.pdf",
+                    "application/pdf",
+                    1,
+                    "Zg==",
+                )
+            })
+            .collect();
+        let submission = parse_prompt(prompt_payload(json!({
+            "sessionId": "session-1",
+            "text": "hello",
+            "attachments": attachments
+        })))
+        .expect("ten attachments");
+        assert_eq!(submission.attachments.len(), 10);
+    }
+
+    #[test]
+    fn rejects_oversized_attachment_declarations_before_decoding() {
+        assert_prompt_rejected(json!({
+            "sessionId": "session-1",
+            "text": "hello",
+            "attachments": [attachment(
+                "a1",
+                "large.pdf",
+                "application/pdf",
+                crate::attachments::MAX_ATTACHMENT_BYTES + 1,
+                ""
+            )]
+        }));
+    }
+
+    #[test]
+    fn rejects_total_attachment_size_over_the_limit_before_decoding() {
+        let size = 9 * 1024 * 1024;
+        assert_prompt_rejected(json!({
+            "sessionId": "session-1",
+            "text": "hello",
+            "attachments": [
+                attachment("a1", "one.pdf", "application/pdf", size, ""),
+                attachment("a2", "two.pdf", "application/pdf", size, ""),
+                attachment("a3", "three.pdf", "application/pdf", size, "")
+            ]
+        }));
+    }
+
+    #[test]
+    fn rejects_empty_invalid_noncanonical_or_mismatched_attachment_data() {
+        for (size, data) in [(0, ""), (1, "!!!"), (1, "Zh=="), (2, "Zg==")] {
+            assert_prompt_rejected(json!({
+                "sessionId": "session-1",
+                "text": "hello",
+                "attachments": [attachment("a1", "file.pdf", "application/pdf", size, data)]
+            }));
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_attachment_payloads() {
+        for attachments in [
+            json!({}),
+            json!([{}]),
+            json!([{
+                "id": "a1",
+                "kind": "video",
+                "name": "file.pdf",
+                "mime": "application/pdf",
+                "size": 1,
+                "data": "Zg=="
+            }]),
+            json!([{
+                "id": "a1",
+                "kind": "file",
+                "name": "file.pdf",
+                "mime": "application/pdf",
+                "size": -1,
+                "data": "Zg=="
+            }]),
+            json!([{
+                "id": "a1",
+                "kind": "file",
+                "name": "file.pdf",
+                "mime": "application/pdf",
+                "size": 1,
+                "data": 5
+            }]),
+        ] {
+            assert!(serde_json::from_value::<PromptPayload>(json!({
+                "sessionId": "session-1",
+                "text": "hello",
+                "attachments": attachments
+            }))
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn defines_the_planned_twenty_command_surface() {
+        let commands = [
+            "identity_get",
+            "config_get",
+            "config_save",
+            "connection_status",
+            "connection_connect",
+            "connection_disconnect",
+            "sessions_list",
+            "sessions_create",
+            "sessions_activate",
+            "sessions_get",
+            "sessions_get_active",
+            "sessions_rename",
+            "sessions_delete",
+            "prompt_send",
+            "prompt_cancel",
+            "clipboard_write",
+            "notices_get",
+            "attachment_supported",
+            "attachment_read",
+            "clipboard_read_image",
+        ];
+        let unique: std::collections::HashSet<_> = commands.iter().collect();
+        assert_eq!(commands.len(), 20);
+        assert_eq!(unique.len(), 20);
     }
 }

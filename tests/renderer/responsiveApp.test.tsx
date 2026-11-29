@@ -91,6 +91,7 @@ const api = vi.hoisted(() => ({
   getNotices: vi.fn(),
   sendPrompt: vi.fn(),
   cancelPrompt: vi.fn(),
+  attachmentSupported: vi.fn(),
   copyText: vi.fn(),
   onPromptEvent: vi.fn(),
   onConnectionStatus: vi.fn(),
@@ -199,6 +200,14 @@ async function selectSession(element: HTMLElement, title: string): Promise<void>
   })
 }
 
+function visibleWorkspace(element: HTMLElement): HTMLElement {
+  return element.querySelector<HTMLElement>('.chat-view:not([hidden])')!
+}
+
+function queueTexts(scope: ParentNode): string[] {
+  return [...scope.querySelectorAll('.prompt-queue-text')].map((item) => item.textContent ?? '')
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   viewportWidth = 721
@@ -226,6 +235,7 @@ beforeEach(() => {
   api.getActiveSession.mockResolvedValue(snapshot())
   api.getNotices.mockResolvedValue([])
   api.sendPrompt.mockResolvedValue({ requestId: 'request-a' })
+  api.attachmentSupported.mockResolvedValue(true)
   api.cancelPrompt.mockResolvedValue(true)
   api.createSession.mockResolvedValue(secondSession)
   api.activateSession.mockImplementation(async (id: string) => ({
@@ -319,6 +329,248 @@ describe('responsive app state', () => {
 
     expect(element.querySelector('button.copy-button')?.textContent).toBe('Copy answer')
     expect(element.querySelector('.composer-metadata')?.textContent).toContain('hermes-test')
+  })
+
+  it('submits an attachment-only prompt with the file part and payload', async () => {
+    const element = await mount()
+    const input = element.querySelector<HTMLInputElement>('.composer input[type="file"]')
+    if (!input) throw new Error('file input not found')
+    const file = new File([new Uint8Array([1, 2, 3])], 'notes.txt', { type: 'text/plain' })
+
+    await act(async () => {
+      Object.defineProperty(input, 'files', { configurable: true, value: [file] })
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+
+    expect(element.querySelector('.pending-attachment-name')?.textContent).toBe('notes.txt')
+    await pressEnter(element)
+    await flushRuntime()
+
+    expect(runtimeAppend).toHaveBeenCalledWith(
+      expect.objectContaining({
+        role: 'user',
+        content: [
+          { type: 'file', data: 'AQID', mimeType: 'text/plain', filename: 'notes.txt' },
+        ],
+        startRun: false,
+      }),
+    )
+    expect(api.sendPrompt).toHaveBeenCalledWith({
+      sessionId: session.id,
+      text: '',
+      attachments: [
+        expect.objectContaining({
+          kind: 'file',
+          name: 'notes.txt',
+          mime: 'text/plain',
+          size: 3,
+          data: 'AQID',
+        }),
+      ],
+    })
+    expect(element.querySelector('.pending-attachments')).toBeNull()
+  })
+
+  it('queues a follow-up while generating without starting a second run', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+
+    expect(api.sendPrompt).toHaveBeenCalledTimes(1)
+
+    type(element, 'follow up')
+    await pressEnter(element)
+    await flushRuntime()
+
+    expect(queueTexts(visibleWorkspace(element))).toEqual(['follow up'])
+    expect(textarea(element).value).toBe('')
+    expect(api.sendPrompt).toHaveBeenCalledTimes(1)
+    expect(runtimeAppend).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps queued drafts in order and removes only the selected one', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+
+    type(element, 'second')
+    await pressEnter(element)
+    await flushRuntime()
+    type(element, 'third')
+    await pressEnter(element)
+    await flushRuntime()
+
+    const workspace = visibleWorkspace(element)
+    expect(queueTexts(workspace)).toEqual(['second', 'third'])
+
+    const remove = workspace.querySelector<HTMLButtonElement>('.prompt-queue-remove')
+    expect(remove?.getAttribute('aria-label')).toBe('Remove queued message second')
+
+    await act(async () => {
+      remove?.click()
+      await Promise.resolve()
+    })
+
+    expect(queueTexts(workspace)).toEqual(['third'])
+  })
+
+  it('keeps queues isolated per session', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+
+    type(element, 'queued in a')
+    await pressEnter(element)
+    await flushRuntime()
+    expect(queueTexts(visibleWorkspace(element))).toEqual(['queued in a'])
+
+    await selectSession(element, 'Session B')
+    expect(queueTexts(visibleWorkspace(element))).toEqual([])
+    expect(
+      element.querySelector('[data-session-id="session-a"] .prompt-queue-text')?.textContent,
+    ).toBe('queued in a')
+
+    await selectSession(element, 'Session A')
+    expect(queueTexts(visibleWorkspace(element))).toEqual(['queued in a'])
+  })
+
+  it('starts the first queued draft when the active response completes', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+    type(element, 'follow up')
+    await pressEnter(element)
+    await flushRuntime()
+
+    expect(queueTexts(visibleWorkspace(element))).toEqual(['follow up'])
+
+    api.sendPrompt.mockResolvedValueOnce({ requestId: 'request-b' })
+    await act(async () => {
+      promptListener?.({ type: 'done', requestId: 'request-a', sessionId: session.id })
+      await Promise.resolve()
+    })
+    await flushRuntime()
+
+    expect(queueTexts(visibleWorkspace(element))).toEqual([])
+    expect(api.sendPrompt).toHaveBeenCalledTimes(2)
+    expect(api.sendPrompt).toHaveBeenLastCalledWith({
+      sessionId: session.id,
+      text: 'follow up',
+    })
+    expect(runtimeStartRun).toHaveBeenCalledTimes(2)
+  })
+
+  it('starts the next queued draft after a failure', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+    type(element, 'follow up')
+    await pressEnter(element)
+    await flushRuntime()
+
+    api.sendPrompt.mockResolvedValueOnce({ requestId: 'request-b' })
+    await act(async () => {
+      promptListener?.({
+        type: 'error',
+        requestId: 'request-a',
+        sessionId: session.id,
+        code: 'server',
+        message: 'boom',
+      })
+      await Promise.resolve()
+    })
+    await flushRuntime()
+
+    expect(queueTexts(visibleWorkspace(element))).toEqual([])
+    expect(api.sendPrompt).toHaveBeenLastCalledWith({
+      sessionId: session.id,
+      text: 'follow up',
+    })
+  })
+
+  it('keeps the queue after stop and starts the next draft', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+    type(element, 'second')
+    await pressEnter(element)
+    await flushRuntime()
+    type(element, 'third')
+    await pressEnter(element)
+    await flushRuntime()
+
+    api.sendPrompt.mockResolvedValueOnce({ requestId: 'request-b' })
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      await Promise.resolve()
+    })
+    await flushRuntime()
+
+    expect(runtimeCancelRun).toHaveBeenCalled()
+    expect(queueTexts(visibleWorkspace(element))).toEqual(['third'])
+    expect(api.sendPrompt).toHaveBeenLastCalledWith({
+      sessionId: session.id,
+      text: 'second',
+    })
+  })
+
+  it('retries a queued draft when the server is still busy', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+    type(element, 'follow up')
+    await pressEnter(element)
+    await flushRuntime()
+
+    api.sendPrompt.mockRejectedValueOnce({ code: 'busy', message: 'Session is busy.' })
+    api.sendPrompt.mockResolvedValueOnce({ requestId: 'request-b' })
+    await act(async () => {
+      promptListener?.({ type: 'done', requestId: 'request-a', sessionId: session.id })
+      await Promise.resolve()
+    })
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 300))
+    })
+    await flushRuntime()
+
+    expect(api.sendPrompt).toHaveBeenCalledTimes(3)
+    expect(api.sendPrompt).toHaveBeenLastCalledWith({
+      sessionId: session.id,
+      text: 'follow up',
+    })
+  })
+
+  it('does not restore or send queued drafts after a remount', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+    type(element, 'queued before restart')
+    await pressEnter(element)
+    await flushRuntime()
+
+    expect(queueTexts(visibleWorkspace(element))).toEqual(['queued before restart'])
+    expect(api.sendPrompt).toHaveBeenCalledTimes(1)
+
+    await act(async () => root?.unmount())
+    container?.remove()
+    root = null
+    container = null
+
+    const restarted = await mount()
+    await flushRuntime()
+
+    expect(visibleWorkspace(restarted).querySelector('.prompt-queue-text')).toBeNull()
+    expect(api.sendPrompt).toHaveBeenCalledTimes(1)
+    expect(runtimeAppend).toHaveBeenCalledTimes(1)
   })
 
   it('appends a present answer once and disables its controls while running', async () => {

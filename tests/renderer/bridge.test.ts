@@ -13,7 +13,10 @@ vi.mock('@tauri-apps/api/event', () => ({
 
 const DOCUMENTED_MEMBERS = [
   'activateSession',
+  'attachmentRead',
+  'attachmentSupported',
   'cancelPrompt',
+  'clipboardReadImage',
   'connect',
   'copyText',
   'createSession',
@@ -155,6 +158,96 @@ describe('renderer bridge', () => {
       >[0]),
     ).rejects.toBeInstanceOf(TypeError)
     expect(vi.mocked(invoke)).not.toHaveBeenCalled()
+  })
+
+  it('preserves valid prompt attachments and omits them for text-only prompts', async () => {
+    vi.mocked(invoke).mockReset().mockResolvedValue({})
+    const attachment = {
+      id: 'a1',
+      kind: 'file' as const,
+      name: 'notes.pdf',
+      mime: 'application/pdf',
+      size: 5,
+      data: 'aGVsbG8=',
+    }
+
+    await bridge.sendPrompt({ sessionId: 's1', text: 'look', attachments: [attachment] })
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('prompt_send', {
+      payload: { sessionId: 's1', text: 'look', attachments: [attachment] },
+    })
+
+    vi.mocked(invoke).mockClear()
+    await bridge.sendPrompt({ sessionId: 's2', text: 'hello' })
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('prompt_send', {
+      payload: { sessionId: 's2', text: 'hello' },
+    })
+  })
+
+  it('rejects invalid prompt attachments before dispatch', async () => {
+    vi.mocked(invoke).mockClear()
+    const attachment = {
+      id: 'a1',
+      kind: 'file',
+      name: 'notes.pdf',
+      mime: 'application/pdf',
+      size: 5,
+      data: 'aGVsbG8=',
+    }
+    const invalidAttachments: unknown[] = [
+      'not-an-array',
+      [{ ...attachment, id: '../escape' }],
+      [{ ...attachment, kind: 'video' }],
+      [{ ...attachment, name: '../escape' }],
+      [{ ...attachment, mime: '' }],
+      [{ ...attachment, size: 0 }],
+      [{ ...attachment, data: 5 }],
+      [attachment, { ...attachment, name: 'duplicate.pdf' }],
+      Array.from({ length: 11 }, (_, index) => ({ ...attachment, id: `a${index}` })),
+      [
+        { ...attachment, id: 'a1', size: 9 * 1024 * 1024 },
+        { ...attachment, id: 'a2', size: 9 * 1024 * 1024 },
+        { ...attachment, id: 'a3', size: 9 * 1024 * 1024 },
+      ],
+    ]
+
+    for (const attachments of invalidAttachments) {
+      await expect(
+        bridge.sendPrompt({
+          sessionId: 's1',
+          text: 'look',
+          attachments,
+        } as unknown as Parameters<typeof bridge.sendPrompt>[0]),
+      ).rejects.toBeInstanceOf(TypeError)
+    }
+    expect(vi.mocked(invoke)).not.toHaveBeenCalled()
+  })
+
+  it('dispatches attachment capability and read commands', async () => {
+    vi.mocked(invoke).mockReset().mockResolvedValueOnce(true)
+    await expect(bridge.attachmentSupported()).resolves.toBe(true)
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('attachment_supported', undefined)
+
+    vi.mocked(invoke).mockResolvedValueOnce('aGVsbG8=')
+    await expect(bridge.attachmentRead('s1', 'a1')).resolves.toBe('aGVsbG8=')
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('attachment_read', {
+      sessionId: 's1',
+      attachmentId: 'a1',
+    })
+
+    vi.mocked(invoke).mockClear()
+    await expect(bridge.attachmentRead('s1', '../escape')).rejects.toBeInstanceOf(TypeError)
+    expect(vi.mocked(invoke)).not.toHaveBeenCalled()
+  })
+
+  it('dispatches clipboard image reads and preserves nullable results', async () => {
+    vi.mocked(invoke).mockReset()
+    const image = { mime: 'image/png', data: 'aGVsbG8=' }
+    vi.mocked(invoke).mockResolvedValueOnce(image)
+    await expect(bridge.clipboardReadImage()).resolves.toEqual(image)
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('clipboard_read_image', undefined)
+
+    vi.mocked(invoke).mockResolvedValueOnce(null)
+    await expect(bridge.clipboardReadImage()).resolves.toBeNull()
   })
 
   it('rejects invalid session ids and clipboard values before dispatch', async () => {

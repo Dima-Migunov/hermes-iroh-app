@@ -1322,6 +1322,57 @@ textarea:disabled {
   opacity: 0.6;
 }
 
+.prompt-queue {
+  flex: none;
+  padding: 8px clamp(16px, 4vw, 40px);
+  border-top: 1px solid var(--border);
+  background: #0f151a;
+}
+
+.prompt-queue-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.prompt-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.prompt-queue-thumbnail {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  object-fit: cover;
+}
+
+.prompt-queue-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.prompt-queue-count {
+  flex: none;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.prompt-queue-remove {
+  flex: none;
+}
+
 .composer {
   display: flex;
   flex: none;
@@ -1338,6 +1389,165 @@ textarea:disabled {
 .composer textarea {
   resize: none;
   min-height: 64px;
+}
+
+.composer--dragging .composer-field {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.composer-drop-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--accent);
+}
+
+.composer-attachments {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pending-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pending-attachment {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #0b0f13;
+}
+
+.pending-attachment-thumbnail {
+  flex: none;
+  width: 48px;
+  height: 48px;
+  border-radius: 4px;
+  object-fit: cover;
+}
+
+.pending-attachment-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 4px;
+  background: var(--panel-raised);
+  color: var(--text-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.pending-attachment-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pending-attachment-size {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.pending-attachment-remove {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  margin: 0;
+  padding: 0;
+  font-size: 16px;
+  line-height: 1;
+}
+
+.composer-attachment-error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--danger);
+}
+
+.message-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.message--user .message-attachments:last-child {
+  margin-bottom: 0;
+}
+
+.message-attachment {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #0b0f13;
+}
+
+.message-attachment--image {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.message-attachment-thumbnail {
+  display: block;
+  width: min(100%, 320px);
+  height: 160px;
+  max-height: 240px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-raised);
+  object-fit: contain;
+}
+
+.message-attachment-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 4px;
+  background: var(--panel-raised);
+  color: var(--text-muted);
+  font-size: 11px;
+  text-transform: uppercase;
+}
+
+.message-attachment-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.message-attachment-size {
+  flex: none;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .composer-field {
@@ -1488,6 +1698,7 @@ textarea:disabled {
   .app--compact .new-chat-button,
   .app--compact .session-actions-trigger,
   .app--compact .composer-send-button,
+  .app--compact .pending-attachment-remove,
   .app--compact .copy-button,
   .app--compact .notice-dismiss,
   .app--compact .primary-button,
@@ -1495,6 +1706,26 @@ textarea:disabled {
   .app--compact .danger-button {
     min-width: 44px;
     min-height: 44px;
+  }
+
+  .app--compact .message-attachment--image {
+    width: 100%;
+  }
+
+  .app--compact .message-attachment-thumbnail {
+    width: 100%;
+    height: 120px;
+    max-height: 160px;
+  }
+
+  .app--compact .message-attachment-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .app--compact .pending-attachment-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
 
   .app--compact .session-actions {

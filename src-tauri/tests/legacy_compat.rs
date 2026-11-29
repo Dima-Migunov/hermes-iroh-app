@@ -106,8 +106,33 @@ async fn reads_and_writes_data_produced_by_an_earlier_desktop_build() {
     assert_eq!(alpha.messages[1].status, MessageStatus::Complete);
     assert_eq!(alpha.messages[1].content, "Hello from the old build");
     assert!(
+        alpha
+            .messages
+            .iter()
+            .all(|message| message.attachments.is_none()),
+        "a transcript written before attachments must load without attachment metadata"
+    );
+    assert!(
         alpha.messages[1].tool_calls.is_none(),
         "a transcript written before tool calls must load without them"
+    );
+
+    sessions
+        .flush("session-alpha")
+        .await
+        .expect("rewrite legacy session");
+    let rewritten: Value = serde_json::from_str(
+        &std::fs::read_to_string(directory.join("history/session-alpha.json"))
+            .expect("read rewritten legacy session"),
+    )
+    .expect("parse rewritten legacy session");
+    assert!(
+        rewritten["messages"]
+            .as_array()
+            .expect("legacy messages")
+            .iter()
+            .all(|message| message.get("attachments").is_none()),
+        "rewriting a legacy transcript must not add attachment fields"
     );
 
     let metadata = alpha.messages[1].metadata.as_ref().expect("metadata");

@@ -13,8 +13,10 @@ import rehypeHighlight from 'rehype-highlight'
 import rehypeSanitize from 'rehype-sanitize'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
-import type { StoredMessage, ToolCall } from '@shared/protocol'
+import type { StoredAttachment, StoredMessage, ToolCall } from '@shared/protocol'
+import type { IpcApi } from '@shared/ipc'
 import { answerMessageSummary } from '../answerMessage'
+import { formatAttachmentSize } from '../attachments'
 import {
   TOOLTIP_MARGIN_PX,
   TOOLTIP_MAX_WIDTH_PX,
@@ -32,6 +34,8 @@ import { PresentBlock } from './PresentBlock'
 
 interface MessageItemProps {
   message: StoredMessage
+  sessionId?: string | null
+  attachmentRead?: IpcApi['attachmentRead']
   generating?: boolean
   answeredPresentIds?: ReadonlySet<string>
   onCopy: (text: string) => Promise<void>
@@ -204,8 +208,93 @@ function ToolProgressLine({ call, text, open, onOpen, onClose }: ToolProgressLin
   )
 }
 
+const previewCache = new Map<string, string>()
+
+export function clearAttachmentPreviewCache(): void {
+  previewCache.clear()
+}
+
+function AttachmentPreview({
+  attachment,
+  sessionId,
+  read,
+}: {
+  attachment: StoredAttachment
+  sessionId: string | null
+  read?: IpcApi['attachmentRead']
+}) {
+  const key = sessionId ? `${sessionId}:${attachment.id}` : null
+  const [src, setSrc] = useState<string | null>(() =>
+    key ? (previewCache.get(key) ?? null) : null,
+  )
+
+  useEffect(() => {
+    if (!key || !sessionId || !read) return
+    const cached = previewCache.get(key)
+    if (cached) {
+      setSrc(cached)
+      return
+    }
+
+    let active = true
+    void read(sessionId, attachment.id)
+      .then((data) => {
+        if (!data) return
+        const url = `data:${attachment.mime};base64,${data}`
+        previewCache.set(key, url)
+        if (active) setSrc(url)
+      })
+      .catch(() => {})
+    return () => {
+      active = false
+    }
+  }, [attachment.id, attachment.mime, key, read, sessionId])
+
+  if (!src) return <span className="message-attachment-thumbnail" aria-hidden="true" />
+  return <img className="message-attachment-thumbnail" src={src} alt={attachment.name} />
+}
+
+function MessageAttachments({
+  attachments,
+  sessionId,
+  attachmentRead,
+}: {
+  attachments: StoredAttachment[]
+  sessionId: string | null
+  attachmentRead?: IpcApi['attachmentRead']
+}) {
+  return (
+    <ul className="message-attachments">
+      {attachments.map((attachment) => (
+        <li
+          key={attachment.id}
+          className={`message-attachment message-attachment--${attachment.kind}`}
+        >
+          {attachment.kind === 'image' ? (
+            <AttachmentPreview
+              attachment={attachment}
+              sessionId={sessionId}
+              read={attachmentRead}
+            />
+          ) : (
+            <span className="message-attachment-chip" aria-hidden="true">
+              File
+            </span>
+          )}
+          <span className="message-attachment-name">{attachment.name}</span>
+          <span className="message-attachment-size">
+            {formatAttachmentSize(attachment.size)}
+          </span>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
 export const MessageItem = memo(function MessageItem({
   message,
+  sessionId = null,
+  attachmentRead,
   generating = false,
   answeredPresentIds,
   onCopy,
@@ -221,6 +310,7 @@ export const MessageItem = memo(function MessageItem({
   )
   const [activeLine, setActiveLine] = useState<number | null>(null)
   const hasTools = segments.length > 0
+  const attachments = isUser ? (message.attachments ?? []) : []
 
   return (
     <li className={`message message--${message.role}`} data-message-id={message.id}>
@@ -233,6 +323,14 @@ export const MessageItem = memo(function MessageItem({
           <CopyButton text={message.content} label="Copy answer" onCopy={onCopy} />
         ) : null}
       </header>
+
+      {attachments.length > 0 ? (
+        <MessageAttachments
+          attachments={attachments}
+          sessionId={sessionId}
+          attachmentRead={attachmentRead}
+        />
+      ) : null}
 
       {!isUser && message.content.length === 0 && message.status === 'streaming' ? (
         <p className="thinking">Assistant is responding…</p>
@@ -272,7 +370,7 @@ export const MessageItem = memo(function MessageItem({
             ),
           )}
         </div>
-      ) : (
+      ) : isUser && displayContent.trim().length === 0 ? null : (
         <div className="markdown">
           <ReactMarkdown
             remarkPlugins={REMARK_PLUGINS}

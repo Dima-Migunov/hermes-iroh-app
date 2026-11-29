@@ -1,3 +1,4 @@
+pub mod attachments;
 pub mod commands;
 pub mod errors;
 pub mod events;
@@ -65,6 +66,9 @@ pub fn run() {
             commands::prompt_send,
             commands::prompt_cancel,
             commands::clipboard_write,
+            commands::attachment_supported,
+            commands::attachment_read,
+            commands::clipboard_read_image,
             commands::notices_get,
         ])
         .setup(|app| {
@@ -257,6 +261,7 @@ fn create_main_window(app: &tauri::App) -> Result<(), AppError> {
         .title(format!("Hermes Iroh: {version} - Disconnected"))
         .inner_size(DESKTOP_INITIAL_WIDTH, DESKTOP_INITIAL_HEIGHT)
         .min_inner_size(DESKTOP_MIN_WIDTH, DESKTOP_MIN_HEIGHT)
+        .disable_drag_drop_handler()
         .visible(false)
         .background_color(tauri::window::Color(0x10, 0x14, 0x18, 0xff))
         .on_navigation(navigation_allowed)
@@ -276,6 +281,7 @@ fn create_main_window(app: &tauri::App) -> Result<(), AppError> {
 #[cfg(mobile)]
 fn create_main_window(app: &tauri::App) -> Result<(), AppError> {
     WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .disable_drag_drop_handler()
         .on_navigation(navigation_allowed)
         .on_new_window(|_url, _features| NewWindowResponse::Deny)
         .build()

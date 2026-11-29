@@ -1,5 +1,6 @@
 import type {
   AppNotice,
+  AttachmentPayload,
   ClientConfig,
   ConnectionStatus,
   PromptEvent,
@@ -11,6 +12,7 @@ import type {
 export interface PromptSubmission {
   sessionId: string
   text: string
+  attachments?: AttachmentPayload[]
 }
 
 export interface PromptSubmissionResult {
@@ -39,6 +41,9 @@ export interface IpcApi {
   sendPrompt(input: PromptSubmission): Promise<PromptSubmissionResult>
   cancelPrompt(target?: PromptCancelTarget): Promise<boolean>
   copyText(text: string): Promise<void>
+  attachmentSupported(): Promise<boolean>
+  attachmentRead(sessionId: string, attachmentId: string): Promise<string>
+  clipboardReadImage(): Promise<{ mime: string; data: string } | null>
   onPromptEvent(handler: (event: PromptEvent) => void): () => void
   onConnectionStatus(handler: (status: ConnectionStatus) => void): () => void
   onHistoryChanged(handler: () => void): () => void

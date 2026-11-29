@@ -35,6 +35,7 @@ describe('compact touch targets', () => {
       '.new-chat-button',
       '.session-actions-trigger',
       '.composer-send-button',
+      '.pending-attachment-remove',
       '.copy-button',
       '.notice-dismiss',
     ]) {
@@ -200,6 +201,60 @@ describe('bounded message overflow', () => {
 
     expect(rule).toMatch(/min-width:\s*0/)
     expect(rule).toMatch(/overflow-wrap:\s*anywhere/)
+  })
+})
+
+describe('attachment styling', () => {
+  it('bounds wide-layout attachment rows and long names', () => {
+    const list = cssRule('.message-attachments')
+
+    expect(list).toMatch(/max-width:\s*100%/)
+    expect(list).toMatch(/flex-wrap:\s*wrap/)
+
+    const thumbnail = cssRule('.message-attachment-thumbnail')
+    expect(thumbnail).toMatch(/width:\s*min\(100%,\s*320px\)/)
+    expect(thumbnail).toMatch(/max-height:\s*240px/)
+    expect(thumbnail).toMatch(/object-fit:\s*contain/)
+
+    const name = cssRule('.message-attachment-name')
+    expect(name).toMatch(/min-width:\s*0/)
+    expect(name).toMatch(/text-overflow:\s*ellipsis/)
+    expect(name).toMatch(/white-space:\s*nowrap/)
+  })
+
+  it('removes the trailing gap on attachment-only messages', () => {
+    expect(cssRule('.message--user .message-attachments:last-child')).toMatch(
+      /margin-bottom:\s*0/,
+    )
+  })
+
+  it('keeps compact attachments inside the message column', () => {
+    const block = compactBlock()
+
+    expect(block).toMatch(
+      /\.app--compact \.message-attachment--image\s*\{[^}]*width:\s*100%/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.message-attachment-thumbnail\s*\{[^}]*width:\s*100%;[^}]*height:\s*120px/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.message-attachment-name\s*\{[^}]*overflow-wrap:\s*anywhere/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.pending-attachment-name\s*\{[^}]*overflow-wrap:\s*anywhere/,
+    )
+  })
+})
+
+describe('prompt queue styling', () => {
+  it('keeps queued rows compact with a single-line preview', () => {
+    const row = cssRule('.prompt-queue-item')
+    expect(row).toMatch(/min-width:\s*0/)
+
+    const preview = cssRule('.prompt-queue-text')
+    expect(preview).toMatch(/overflow:\s*hidden/)
+    expect(preview).toMatch(/text-overflow:\s*ellipsis/)
+    expect(preview).toMatch(/white-space:\s*nowrap/)
   })
 })
 

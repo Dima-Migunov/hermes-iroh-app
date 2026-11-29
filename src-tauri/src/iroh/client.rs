@@ -13,14 +13,16 @@ use crate::errors::{map_iroh_error_with, AppError, ErrorCode};
 use crate::iroh::bindings::endpoint_builder;
 use crate::line_decoder::LineDecoder;
 use crate::protocol::{
-    parse_server_frame, serialize_prompt, ClientConfig, ConnectionStatus, PromptEvent,
-    PromptStateMachine,
+    parse_server_frame, serialize_attachment_frames, serialize_prompt, AttachmentPayload,
+    ClientConfig, ConnectionStatus, PromptEvent, PromptStateMachine,
 };
 use crate::targets::resolve_address;
 
 pub const ALPN_PROTOCOL: &[u8] = b"iroh-channel/1";
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+pub const ATTACHMENT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+pub const ATTACHMENT_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 const RETRY_SENTENCE: &str = "Retrying automatically in ";
@@ -33,6 +35,7 @@ pub struct PromptStreamRequest {
     pub request_id: String,
     pub session_id: String,
     pub text: String,
+    pub attachments: Vec<AttachmentPayload>,
     pub emit: EventEmitter,
     pub cancel: CancellationToken,
 }
@@ -40,6 +43,43 @@ pub struct PromptStreamRequest {
 enum OpenError {
     Cancelled,
     Failed(AppError),
+}
+
+fn parse_attachment_support_response(line: &str) -> Result<bool, AppError> {
+    let response: serde_json::Value = serde_json::from_str(line).map_err(|_| {
+        AppError::protocol("The server returned an invalid attachment capability response.")
+    })?;
+
+    match response.get("type").and_then(serde_json::Value::as_str) {
+        Some("hello") => {
+            if response.get("protocol").and_then(serde_json::Value::as_u64) != Some(2) {
+                return Err(AppError::protocol(
+                    "The server returned an unsupported attachment capability protocol.",
+                ));
+            }
+            Ok(response
+                .get("features")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|features| {
+                    features
+                        .iter()
+                        .any(|feature| feature.as_str() == Some("attachments"))
+                }))
+        }
+        Some("error") => {
+            if response.get("code").and_then(serde_json::Value::as_str) == Some("invalid_prompt") {
+                return Ok(false);
+            }
+            let message = response
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("The server rejected the attachment capability probe.");
+            Err(AppError::new(ErrorCode::Server, message))
+        }
+        _ => Err(AppError::protocol(
+            "The server returned an invalid attachment capability response.",
+        )),
+    }
 }
 
 struct Shared {
@@ -85,7 +125,10 @@ pub struct IrohClient {
     get_config: ConfigProvider,
     connect_timeout: Duration,
     idle_timeout: Duration,
+    attachment_upload_timeout: Duration,
+    attachment_chunk_idle_timeout: Duration,
     endpoint: Mutex<Option<Endpoint>>,
+    capability: Mutex<Option<(ClientConfig, Option<bool>)>>,
     shared: Arc<Shared>,
     shutting_down: AtomicBool,
     connecting: Mutex<Option<CancellationToken>>,
@@ -111,7 +154,10 @@ impl IrohClient {
             get_config,
             connect_timeout: connect_timeout.unwrap_or(CONNECT_TIMEOUT),
             idle_timeout: PROMPT_IDLE_TIMEOUT,
+            attachment_upload_timeout: ATTACHMENT_UPLOAD_TIMEOUT,
+            attachment_chunk_idle_timeout: ATTACHMENT_CHUNK_IDLE_TIMEOUT,
             endpoint: Mutex::new(None),
+            capability: Mutex::new(None),
             shared: Arc::new(Shared {
                 status: std::sync::Mutex::new(ConnectionStatus::disconnected()),
                 status_tx,
@@ -183,7 +229,81 @@ impl IrohClient {
 
     pub async fn restart(&self) -> ConnectionStatus {
         self.shutting_down.store(false, Ordering::SeqCst);
+        self.capability.lock().await.take();
         self.connect().await
+    }
+
+    pub async fn attachment_supported(&self) -> Result<bool, AppError> {
+        let mut capability = self.capability.lock().await;
+        let config = (self.get_config)();
+
+        if let Some((cached_config, supported)) = capability.as_ref() {
+            if cached_config == &config {
+                if let Some(supported) = supported {
+                    return Ok(*supported);
+                }
+            } else {
+                capability.take();
+                self.disconnect().await;
+            }
+        }
+
+        let result = self.probe_attachment_support().await;
+        *capability = Some((config, result.as_ref().ok().copied()));
+        result
+    }
+
+    async fn probe_attachment_support(&self) -> Result<bool, AppError> {
+        let cancel = CancellationToken::new();
+        let (mut send, mut recv) = match self.open_with_reconnect(&cancel).await {
+            Ok(streams) => streams,
+            Err(OpenError::Cancelled) => {
+                return Err(AppError::internal(
+                    "The attachment capability probe was cancelled.",
+                ));
+            }
+            Err(OpenError::Failed(error)) => return Err(error),
+        };
+
+        if let Err(error) = send
+            .write_all(b"{\"type\":\"hello\",\"protocol\":2}\n")
+            .await
+        {
+            let _ = recv.stop(0u32.into());
+            return Err(map_iroh_error_with(&error, true));
+        }
+        let _ = send.finish();
+
+        let mut decoder = LineDecoder::new();
+        let mut buffer = [0u8; READ_CHUNK_BYTES];
+        let result = loop {
+            match tokio::time::timeout(self.connect_timeout, recv.read(&mut buffer)).await {
+                Ok(Ok(Some(size))) => {
+                    let lines = match decoder.push(&buffer[..size]) {
+                        Ok(lines) => lines,
+                        Err(error) => break Err(error),
+                    };
+                    if let Some(line) = lines.into_iter().next() {
+                        break parse_attachment_support_response(&line);
+                    }
+                }
+                Ok(Ok(None)) => {
+                    break Err(AppError::new(
+                        ErrorCode::ConnectionClosed,
+                        "The server closed the connection during the attachment capability probe.",
+                    ));
+                }
+                Ok(Err(error)) => break Err(map_iroh_error_with(&error, true)),
+                Err(_) => {
+                    break Err(AppError::new(
+                        ErrorCode::Timeout,
+                        "The server did not respond to the attachment capability probe in time.",
+                    ));
+                }
+            }
+        };
+        let _ = recv.stop(0u32.into());
+        result
     }
 
     async fn connect_with(&self, cancel: Option<CancellationToken>) -> ConnectionStatus {
@@ -287,7 +407,7 @@ impl IrohClient {
         };
         let (mut send, mut recv) = connection;
 
-        let line = serialize_prompt(&request.session_id, &request.text);
+        let line = serialize_prompt(&request.session_id, &request.text, &request.attachments);
         let written = tokio::select! {
             _ = cancel.cancelled() => None,
             result = send.write_all(line.as_bytes()) => Some(result),
@@ -305,6 +425,54 @@ impl IrohClient {
                 return;
             }
             Some(Ok(())) => {}
+        }
+
+        let attachment_frames = serialize_attachment_frames(&request.attachments);
+        if !attachment_frames.is_empty() {
+            let deadline = tokio::time::Instant::now() + self.attachment_upload_timeout;
+            let timeout_error = AppError::new(
+                ErrorCode::Timeout,
+                "Attachment upload timed out. The partial upload was discarded.",
+            );
+            for bytes in attachment_frames.split_inclusive('\n') {
+                let written = tokio::select! {
+                    _ = cancel.cancelled() => None,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        if !cancel.is_cancelled() {
+                            machine.handle_transport_error(&timeout_error);
+                        }
+                        let _ = recv.stop(0u32.into());
+                        return;
+                    }
+                    result = tokio::time::timeout(
+                        self.attachment_chunk_idle_timeout,
+                        send.write_all(bytes.as_bytes()),
+                    ) => match result {
+                        Ok(result) => Some(result),
+                        Err(_) => {
+                            if !cancel.is_cancelled() {
+                                machine.handle_transport_error(&timeout_error);
+                            }
+                            let _ = recv.stop(0u32.into());
+                            return;
+                        }
+                    },
+                };
+                match written {
+                    None => {
+                        let _ = recv.stop(0u32.into());
+                        return;
+                    }
+                    Some(Err(error)) => {
+                        if !cancel.is_cancelled() {
+                            machine.handle_transport_error(&error);
+                        }
+                        let _ = recv.stop(0u32.into());
+                        return;
+                    }
+                    Some(Ok(())) => {}
+                }
+            }
         }
         let _ = send.finish();
 
@@ -601,10 +769,13 @@ fn forward_lines(machine: &mut PromptStateMachine<'_>, lines: Vec<String>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::errors::ErrorCode;
     use crate::protocol::{ConnectionState, PromptEvent};
+    use base64::Engine as _;
     use iroh::endpoint::{presets, RecvStream, SendStream};
     use iroh_tickets::endpoint::EndpointTicket;
     use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
 
     async fn read_prompt_line(recv: &mut RecvStream) -> String {
@@ -625,6 +796,45 @@ mod tests {
         }
 
         String::from_utf8_lossy(&buffer).into_owned()
+    }
+
+    async fn read_prompt_line_with_remainder(recv: &mut RecvStream) -> (String, Vec<u8>) {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+
+        loop {
+            match recv.read(&mut chunk).await {
+                Ok(Some(size)) => {
+                    buffer.extend_from_slice(&chunk[..size]);
+                    if buffer.contains(&b'\n') {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+
+        let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') else {
+            return (String::from_utf8_lossy(&buffer).into_owned(), Vec::new());
+        };
+        let line = String::from_utf8_lossy(&buffer[..=newline]).into_owned();
+        (line, buffer[newline + 1..].to_vec())
+    }
+
+    async fn read_prompt_bytes(recv: &mut RecvStream) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+
+        loop {
+            match recv.read(&mut chunk).await {
+                Ok(Some(size)) => buffer.extend_from_slice(&chunk[..size]),
+                Ok(None) => break,
+                Err(_) => break,
+            }
+        }
+
+        buffer
     }
 
     async fn write_line(send: &mut SendStream, value: serde_json::Value) {
@@ -663,6 +873,68 @@ mod tests {
         });
 
         (endpoint, ticket)
+    }
+
+    async fn start_mock_server_with_rounds<F, Fut>(
+        rounds: usize,
+        mut handler: F,
+    ) -> (Endpoint, String)
+    where
+        F: FnMut(usize, Connection, SendStream, RecvStream) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::generate())
+            .alpns(vec![ALPN_PROTOCOL.to_vec()])
+            .bind_addr("127.0.0.1:0")
+            .expect("bind address")
+            .bind()
+            .await
+            .expect("bind endpoint");
+        let ticket = EndpointTicket::new(endpoint.addr()).to_string();
+        let accepting = endpoint.clone();
+        tokio::spawn(async move {
+            for round in 0..rounds {
+                let Some(incoming) = accepting.accept().await else {
+                    return;
+                };
+                let Ok(connection) = incoming.await else {
+                    return;
+                };
+                let Ok((send, recv)) = connection.accept_bi().await else {
+                    return;
+                };
+                handler(round, connection.clone(), send, recv).await;
+                let _ = connection.closed().await;
+            }
+        });
+        (endpoint, ticket)
+    }
+
+    async fn start_stalled_upload_server() -> (
+        Endpoint,
+        String,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<Vec<u8>>,
+    ) {
+        let (prompt_tx, prompt_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+        let (server, ticket) =
+            start_mock_server(move |_connection, mut send, mut recv| async move {
+                let (line, remainder) = read_prompt_line_with_remainder(&mut recv).await;
+                let _ = prompt_tx.send(());
+                let _ = release_rx.await;
+                let rest = read_prompt_bytes(&mut recv).await;
+                let mut received = line.into_bytes();
+                received.extend(remainder);
+                received.extend(rest);
+                let _ = received_tx.send(received);
+                let _ = send.finish();
+            })
+            .await;
+        (server, ticket, prompt_rx, release_tx, received_rx)
     }
 
     fn create_client(
@@ -726,6 +998,18 @@ mod tests {
         text: &str,
         cancel: CancellationToken,
     ) -> Vec<PromptEvent> {
+        collect_prompt_with_attachments(client, request_id, session_id, text, Vec::new(), cancel)
+            .await
+    }
+
+    async fn collect_prompt_with_attachments(
+        client: &IrohClient,
+        request_id: &str,
+        session_id: &str,
+        text: &str,
+        attachments: Vec<AttachmentPayload>,
+        cancel: CancellationToken,
+    ) -> Vec<PromptEvent> {
         let events = Arc::new(StdMutex::new(Vec::new()));
         let emitted = Arc::clone(&events);
         client
@@ -733,6 +1017,7 @@ mod tests {
                 request_id: request_id.to_owned(),
                 session_id: session_id.to_owned(),
                 text: text.to_owned(),
+                attachments,
                 emit: Arc::new(move |event| {
                     emitted.lock().expect("event lock").push(event);
                 }),
@@ -741,6 +1026,283 @@ mod tests {
             .await;
         let collected = events.lock().expect("event lock").clone();
         collected
+    }
+
+    fn large_attachment_payload() -> AttachmentPayload {
+        let bytes = vec![0u8; 10 * 1024 * 1024];
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        AttachmentPayload {
+            id: "large-attachment".to_owned(),
+            kind: crate::protocol::AttachmentKind::File,
+            name: "large.bin".to_owned(),
+            mime: "application/octet-stream".to_owned(),
+            size: bytes.len() as u64,
+            data,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn probes_attachment_support_once_per_configured_target() {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let server_probes = Arc::clone(&probes);
+        let (server, ticket) =
+            start_mock_server(move |_connection, mut send, mut recv| async move {
+                assert_eq!(
+                    read_prompt_line(&mut recv).await,
+                    "{\"type\":\"hello\",\"protocol\":2}\n"
+                );
+                server_probes.fetch_add(1, Ordering::SeqCst);
+                write_line(
+                    &mut send,
+                    serde_json::json!({
+                        "type": "hello",
+                        "protocol": 2,
+                        "features": ["attachments"]
+                    }),
+                )
+                .await;
+                let _ = send.finish();
+            })
+            .await;
+
+        let client = create_client(ticket, None);
+        assert!(client.attachment_supported().await.expect("probe"));
+        assert!(client.attachment_supported().await.expect("cached probe"));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn treats_invalid_prompt_as_an_old_server_and_caches_it() {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let server_probes = Arc::clone(&probes);
+        let (server, ticket) =
+            start_mock_server(move |_connection, mut send, mut recv| async move {
+                assert_eq!(
+                    read_prompt_line(&mut recv).await,
+                    "{\"type\":\"hello\",\"protocol\":2}\n"
+                );
+                server_probes.fetch_add(1, Ordering::SeqCst);
+                write_line(
+                    &mut send,
+                    serde_json::json!({
+                        "type": "error",
+                        "code": "invalid_prompt",
+                        "message": "Attachments require a newer server."
+                    }),
+                )
+                .await;
+                let _ = send.finish();
+            })
+            .await;
+
+        let client = create_client(ticket, None);
+        assert!(!client.attachment_supported().await.expect("old server"));
+        assert!(!client
+            .attachment_supported()
+            .await
+            .expect("cached old server"));
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn preserves_other_server_errors_from_the_probe() {
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "error",
+                    "code": "unauthorized",
+                    "message": "This node is not allowed."
+                }),
+            )
+            .await;
+            let _ = send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        let error = client
+            .attachment_supported()
+            .await
+            .expect_err("server error");
+        assert_eq!(error.code, ErrorCode::Server);
+        assert_eq!(error.message, "This node is not allowed.");
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn times_out_when_the_server_does_not_answer_the_probe() {
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = send.finish();
+        })
+        .await;
+
+        let mut client = create_client(ticket, None);
+        client.connect_timeout = Duration::from_millis(100);
+        let error = client
+            .attachment_supported()
+            .await
+            .expect_err("probe timeout");
+        assert_eq!(error.code, ErrorCode::Timeout);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnects_and_reprobes_when_the_configured_target_changes() {
+        let (first_server, first_ticket) =
+            start_mock_server(|_connection, mut send, mut recv| async move {
+                let _ = read_prompt_line(&mut recv).await;
+                write_line(
+                    &mut send,
+                    serde_json::json!({
+                        "type": "hello",
+                        "protocol": 2,
+                        "features": ["attachments"]
+                    }),
+                )
+                .await;
+                let _ = send.finish();
+            })
+            .await;
+        let (second_server, second_ticket) =
+            start_mock_server(|_connection, mut send, mut recv| async move {
+                let _ = read_prompt_line(&mut recv).await;
+                write_line(
+                    &mut send,
+                    serde_json::json!({
+                        "type": "error",
+                        "code": "invalid_prompt",
+                        "message": "Attachments require a newer server."
+                    }),
+                )
+                .await;
+                let _ = send.finish();
+            })
+            .await;
+
+        let config = Arc::new(StdMutex::new(ClientConfig {
+            server_ticket: Some(first_ticket),
+            server_node_id: None,
+            relay_url: None,
+        }));
+        let provided = Arc::clone(&config);
+        let client = IrohClient::new(
+            SecretKey::generate(),
+            Arc::new(move || provided.lock().expect("config lock").clone()),
+            None,
+            Some(Duration::from_secs(15)),
+        );
+
+        assert!(client.attachment_supported().await.expect("first target"));
+        *config.lock().expect("config lock") = ClientConfig {
+            server_ticket: Some(second_ticket),
+            server_node_id: None,
+            relay_url: None,
+        };
+        assert!(!client.attachment_supported().await.expect("second target"));
+
+        client.close().await;
+        first_server.close().await;
+        second_server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retries_a_failed_probe_after_reconnecting() {
+        let (server, ticket) =
+            start_mock_server_with_rounds(2, |round, _connection, mut send, mut recv| async move {
+                assert_eq!(
+                    read_prompt_line(&mut recv).await,
+                    "{\"type\":\"hello\",\"protocol\":2}\n"
+                );
+                if round == 0 {
+                    write_line(
+                        &mut send,
+                        serde_json::json!({
+                            "type": "error",
+                            "code": "rate_limited",
+                            "message": "Try again later."
+                        }),
+                    )
+                    .await;
+                } else {
+                    write_line(
+                        &mut send,
+                        serde_json::json!({
+                            "type": "hello",
+                            "protocol": 2,
+                            "features": ["attachments"]
+                        }),
+                    )
+                    .await;
+                }
+                let _ = send.finish();
+            })
+            .await;
+
+        let client = create_client(ticket, None);
+        let error = client
+            .attachment_supported()
+            .await
+            .expect_err("first probe fails");
+        assert_eq!(error.code, ErrorCode::Server);
+        client.disconnect().await;
+        assert!(client.attachment_supported().await.expect("retry succeeds"));
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clears_the_probe_cache_on_restart() {
+        let (server, ticket) =
+            start_mock_server_with_rounds(2, |round, _connection, mut send, mut recv| async move {
+                let _ = read_prompt_line(&mut recv).await;
+                if round == 0 {
+                    write_line(
+                        &mut send,
+                        serde_json::json!({
+                            "type": "hello",
+                            "protocol": 2,
+                            "features": ["attachments"]
+                        }),
+                    )
+                    .await;
+                } else {
+                    write_line(
+                        &mut send,
+                        serde_json::json!({
+                            "type": "error",
+                            "code": "invalid_prompt",
+                            "message": "Attachments require a newer server."
+                        }),
+                    )
+                    .await;
+                }
+                let _ = send.finish();
+            })
+            .await;
+
+        let client = create_client(ticket, None);
+        assert!(client.attachment_supported().await.expect("before restart"));
+        client.close().await;
+        client.restart().await;
+        assert!(!client.attachment_supported().await.expect("after restart"));
+
+        client.close().await;
+        server.close().await;
     }
 
     #[tokio::test]
@@ -885,6 +1447,198 @@ mod tests {
 
         client.close().await;
         server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sends_attachment_frames_after_the_prompt_line_and_finishes() {
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let bytes = read_prompt_bytes(&mut recv).await;
+            let _ = received_tx.send(bytes);
+            write_line(
+                &mut send,
+                serde_json::json!({ "type": "start", "session_id": "session-1" }),
+            )
+            .await;
+            write_line(&mut send, serde_json::json!({ "type": "done" })).await;
+            let _ = send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        let attachment = crate::protocol::AttachmentPayload {
+            id: "a1".to_owned(),
+            kind: crate::protocol::AttachmentKind::File,
+            name: "notes.pdf".to_owned(),
+            mime: "application/pdf".to_owned(),
+            size: 5,
+            data: "aGVsbG8=".to_owned(),
+        };
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let emitted = Arc::clone(&events);
+        client
+            .stream_prompt(PromptStreamRequest {
+                request_id: "request-1".to_owned(),
+                session_id: "session-1".to_owned(),
+                text: "look".to_owned(),
+                attachments: vec![attachment],
+                emit: Arc::new(move |event| {
+                    emitted.lock().expect("event lock").push(event);
+                }),
+                cancel: CancellationToken::new(),
+            })
+            .await;
+
+        let received = String::from_utf8(received_rx.await.expect("received prompt"))
+            .expect("prompt bytes are utf-8");
+        assert_eq!(
+            received,
+            concat!(
+                "{\"type\":\"prompt\",\"session_id\":\"session-1\",\"text\":\"look\",",
+                "\"attachments\":[{\"id\":\"a1\",\"name\":\"notes.pdf\",",
+                "\"mime\":\"application/pdf\",\"size\":5}]}\n",
+                "{\"type\":\"attachment\",\"id\":\"a1\",\"data\":\"aGVsbG8=\"}\n"
+            )
+        );
+        assert_eq!(
+            event_types(&events.lock().expect("event lock")),
+            vec!["start", "done"]
+        );
+
+        client.close().await;
+        server.close().await;
+    }
+
+    async fn expect_stalled_upload_timeout(upload_timeout: Duration, idle_timeout: Duration) {
+        let (server, ticket, prompt_rx, release_tx, received_rx) =
+            start_stalled_upload_server().await;
+        let mut client = create_client(ticket, None);
+        client.attachment_upload_timeout = upload_timeout;
+        client.attachment_chunk_idle_timeout = idle_timeout;
+        let client = Arc::new(client);
+        let attachment = large_attachment_payload();
+        let prompt_line = serialize_prompt("session-1", "upload", &[attachment.clone()]);
+        let expected_len =
+            prompt_line.len() + serialize_attachment_frames(&[attachment.clone()]).len();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let emitted = Arc::clone(&events);
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            task_client
+                .stream_prompt(PromptStreamRequest {
+                    request_id: "request-1".to_owned(),
+                    session_id: "session-1".to_owned(),
+                    text: "upload".to_owned(),
+                    attachments: vec![attachment],
+                    emit: Arc::new(move |event| {
+                        emitted.lock().expect("event lock").push(event);
+                    }),
+                    cancel: CancellationToken::new(),
+                })
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), prompt_rx)
+            .await
+            .expect("prompt line arrives")
+            .expect("prompt signal");
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("upload returns")
+            .expect("upload task");
+        let _ = release_tx.send(());
+        let received = tokio::time::timeout(Duration::from_secs(5), received_rx)
+            .await
+            .expect("server observes EOF")
+            .expect("received bytes");
+
+        assert!(received.starts_with(prompt_line.as_bytes()));
+        assert!(
+            received.len() < expected_len,
+            "partial upload must be discarded"
+        );
+        let events = events.lock().expect("event lock");
+        assert_eq!(event_types(&events), vec!["error"]);
+        match &events[0] {
+            PromptEvent::Error { code, message, .. } => {
+                assert_eq!(*code, ErrorCode::Timeout);
+                let normalized = message.to_lowercase();
+                assert!(normalized.contains("attachment"));
+                assert!(normalized.contains("upload"));
+            }
+            other => panic!("expected an upload timeout, got {other:?}"),
+        }
+        drop(events);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellation_during_attachment_upload_discards_the_partial_stream() {
+        let (server, ticket, prompt_rx, release_tx, received_rx) =
+            start_stalled_upload_server().await;
+        let client = Arc::new(create_client(ticket, None));
+        let attachment = large_attachment_payload();
+        let prompt_line = serialize_prompt("session-1", "upload", &[attachment.clone()]);
+        let expected_len =
+            prompt_line.len() + serialize_attachment_frames(&[attachment.clone()]).len();
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let emitted = Arc::clone(&events);
+        let cancel = CancellationToken::new();
+        let task_client = Arc::clone(&client);
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            task_client
+                .stream_prompt(PromptStreamRequest {
+                    request_id: "request-1".to_owned(),
+                    session_id: "session-1".to_owned(),
+                    text: "upload".to_owned(),
+                    attachments: vec![attachment],
+                    emit: Arc::new(move |event| {
+                        emitted.lock().expect("event lock").push(event);
+                    }),
+                    cancel: task_cancel,
+                })
+                .await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), prompt_rx)
+            .await
+            .expect("prompt line arrives")
+            .expect("prompt signal");
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("cancelled upload returns")
+            .expect("upload task");
+        let _ = release_tx.send(());
+        let received = tokio::time::timeout(Duration::from_secs(5), received_rx)
+            .await
+            .expect("server observes EOF")
+            .expect("received bytes");
+
+        assert!(received.starts_with(prompt_line.as_bytes()));
+        assert!(
+            received.len() < expected_len,
+            "partial upload must be discarded"
+        );
+        let event_types = event_types(&events.lock().expect("event lock"));
+        assert!(!event_types.contains(&"done"));
+        assert!(!event_types.contains(&"error"));
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn times_out_an_idle_attachment_upload() {
+        expect_stalled_upload_timeout(Duration::from_secs(5), Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn enforces_the_total_attachment_upload_deadline() {
+        expect_stalled_upload_timeout(Duration::from_millis(100), Duration::from_secs(5)).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1136,6 +1890,7 @@ mod tests {
                 request_id: "request-1".to_owned(),
                 session_id: "session-1".to_owned(),
                 text: "hello".to_owned(),
+                attachments: Vec::new(),
                 emit: Arc::new(move |event| {
                     emitted.lock().expect("event lock").push(event);
                 }),

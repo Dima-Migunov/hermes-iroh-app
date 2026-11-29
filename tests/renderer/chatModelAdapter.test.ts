@@ -2,6 +2,7 @@ import {
   fromThreadMessageLike,
   type ChatModelRunOptions,
   type ChatModelRunResult,
+  type ThreadMessageLike,
 } from '@assistant-ui/react'
 import type { IpcApi } from '@shared/ipc'
 import type { PromptEvent } from '@shared/protocol'
@@ -13,10 +14,12 @@ type PromptBridge = Pick<IpcApi, 'sendPrompt' | 'cancelPrompt' | 'onPromptEvent'
 
 function deferred<T>() {
   let resolve!: (value: T) => void
-  const promise = new Promise<T>((res) => {
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
     resolve = res
+    reject = rej
   })
-  return { promise, resolve }
+  return { promise, resolve, reject }
 }
 
 function fakeBridge() {
@@ -43,11 +46,11 @@ function fakeBridge() {
 }
 
 function runOptions(
-  text = 'hello',
+  content: ThreadMessageLike['content'] = 'hello',
   abortSignal = new AbortController().signal,
 ): ChatModelRunOptions {
   const user = fromThreadMessageLike(
-    { role: 'user', id: 'user-1', content: text },
+    { role: 'user', id: 'user-1', content },
     'user-1',
     { type: 'complete', reason: 'unknown' },
   )
@@ -321,6 +324,190 @@ describe('createChatModelAdapter', () => {
     expect((await stream.next()).done).toBe(true)
     expect(bridge.cancelPrompt).toHaveBeenCalledOnce()
     expect(bridge.cancelPrompt).toHaveBeenCalledWith({ sessionId: 'session-a' })
+    expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('extracts data-backed image and file parts into the prompt payload', async () => {
+    const bridge = fakeBridge()
+    bridge.sendPrompt.mockResolvedValue({ requestId: 'request-1' })
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const settled = collect(
+      adapter.run(
+        runOptions([
+          { type: 'text', text: 'look' },
+          {
+            type: 'image',
+            image: 'data:image/png;base64,aGVsbG8=',
+            filename: 'shot.png',
+          },
+          {
+            type: 'file',
+            id: 'file-1',
+            data: 'aGVsbG8=',
+            mimeType: 'application/pdf',
+            filename: 'notes.pdf',
+          },
+          { type: 'image', image: 'https://example.com/remote.png' },
+          {
+            type: 'file',
+            data: 'aGVsbG8=',
+            mimeType: 'application/pdf',
+            filename: 'remote.pdf',
+            sourceType: 'url',
+          },
+        ]),
+      ),
+    ).then(
+      (updates) => ({ updates }),
+      (error) => ({ error }),
+    )
+
+    bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
+    expect(await settled).not.toHaveProperty('error')
+    expect(bridge.sendPrompt).toHaveBeenCalledWith({
+      sessionId: 'session-a',
+      text: 'look',
+      attachments: [
+        {
+          id: 'attachment-1',
+          kind: 'image',
+          name: 'shot.png',
+          mime: 'image/png',
+          size: 5,
+          data: 'aGVsbG8=',
+        },
+        {
+          id: 'file-1',
+          kind: 'file',
+          name: 'notes.pdf',
+          mime: 'application/pdf',
+          size: 5,
+          data: 'aGVsbG8=',
+        },
+      ],
+    })
+  })
+
+  it('allows an attachment-only prompt with empty text', async () => {
+    const bridge = fakeBridge()
+    bridge.sendPrompt.mockResolvedValue({ requestId: 'request-1' })
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const settled = collect(
+      adapter.run(
+        runOptions([
+          {
+            type: 'file',
+            id: 'file-1',
+            data: 'aGVsbG8=',
+            mimeType: 'application/pdf',
+            filename: 'notes.pdf',
+          },
+        ]),
+      ),
+    ).then(
+      (updates) => ({ updates }),
+      (error) => ({ error }),
+    )
+
+    bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
+    expect(await settled).not.toHaveProperty('error')
+    expect(bridge.sendPrompt).toHaveBeenCalledWith({
+      sessionId: 'session-a',
+      text: '',
+      attachments: [
+        {
+          id: 'file-1',
+          kind: 'file',
+          name: 'notes.pdf',
+          mime: 'application/pdf',
+          size: 5,
+          data: 'aGVsbG8=',
+        },
+      ],
+    })
+  })
+
+  it('still rejects blank text without attachments before sending', async () => {
+    const bridge = fakeBridge()
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+
+    await expect(collect(adapter.run(runOptions('   ')))).rejects.toThrow()
+    expect(bridge.sendPrompt).not.toHaveBeenCalled()
+  })
+
+  it('retries a transient busy submission after 200 ms', async () => {
+    const bridge = fakeBridge()
+    bridge.sendPrompt
+      .mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'busy' }))
+      .mockResolvedValueOnce({ requestId: 'request-1' })
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const settled = collect(adapter.run(runOptions())).then(
+      (updates) => ({ updates }),
+      (error) => ({ error }),
+    )
+
+    await vi.waitFor(() => expect(bridge.sendPrompt).toHaveBeenCalledTimes(2))
+    bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
+    expect(await settled).not.toHaveProperty('error')
+    expect(bridge.sendPrompt).toHaveBeenCalledTimes(2)
+  })
+
+  it('fails after the initial busy attempt and three retries', async () => {
+    const bridge = fakeBridge()
+    bridge.sendPrompt.mockRejectedValue(
+      Object.assign(new Error('busy'), { code: 'busy' }),
+    )
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+
+    await expect(collect(adapter.run(runOptions()))).rejects.toMatchObject({
+      code: 'busy',
+    })
+    expect(bridge.sendPrompt).toHaveBeenCalledTimes(4)
+    expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('does not retry non-busy submission errors', async () => {
+    const bridge = fakeBridge()
+    bridge.sendPrompt.mockRejectedValue(
+      Object.assign(new Error('network'), { code: 'network' }),
+    )
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+
+    await expect(collect(adapter.run(runOptions()))).rejects.toMatchObject({
+      code: 'network',
+    })
+    expect(bridge.sendPrompt).toHaveBeenCalledOnce()
+    expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+  })
+
+  it('stops busy retries when aborted during the delay', async () => {
+    const bridge = fakeBridge()
+    const first = deferred<{ requestId: string }>()
+    bridge.sendPrompt.mockReturnValueOnce(first.promise)
+    const controller = new AbortController()
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const settled = collect(
+      adapter.run(runOptions('hello', controller.signal)),
+    ).then(
+      (updates) => ({ updates }),
+      (error) => ({ error }),
+    )
+
+    await vi.waitFor(() => expect(bridge.sendPrompt).toHaveBeenCalledOnce())
+    first.reject(Object.assign(new Error('busy'), { code: 'busy' }))
+    await Promise.resolve()
+    controller.abort()
+
+    expect(await settled).toEqual({
+      updates: [
+        {
+          content: [],
+          status: { type: 'incomplete', reason: 'cancelled' },
+        },
+      ],
+    })
+    expect(bridge.sendPrompt).toHaveBeenCalledOnce()
+    expect(bridge.cancelPrompt).not.toHaveBeenCalled()
     expect(bridge.unsubscribe).toHaveBeenCalledOnce()
   })
 })

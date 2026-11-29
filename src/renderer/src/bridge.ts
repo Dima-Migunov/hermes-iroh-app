@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { IpcApi, PromptSubmission } from '@shared/ipc'
 import type {
+  AttachmentPayload,
   AppNotice,
   ClientConfig,
   ConnectionStatus,
@@ -10,6 +11,14 @@ import type {
   SessionSnapshot,
   SessionSummary,
 } from '@shared/protocol'
+import {
+  isValidAttachmentCount,
+  isValidAttachmentSize,
+  isValidTotalAttachmentSize,
+  isValidAttachmentId,
+  isSafeAttachmentName,
+  isValidAttachmentMime,
+} from './attachments'
 
 const EVENTS = {
   promptEvent: 'prompt:event',
@@ -69,11 +78,67 @@ function requireConfig(value: unknown): ClientConfig {
   }
 }
 
+function requireAttachments(value: unknown): AttachmentPayload[] {
+  if (!Array.isArray(value)) throw new TypeError('prompt.attachments must be an array.')
+  if (!isValidAttachmentCount(value.length)) {
+    throw new TypeError('prompt.attachments exceeds the attachment count limit.')
+  }
+
+  const ids = new Set<string>()
+  let totalSize = 0
+  return value.map((entry, index): AttachmentPayload => {
+    if (!isRecord(entry)) {
+      throw new TypeError(`prompt.attachments[${index}] must be an object.`)
+    }
+
+    const id = requireNonEmptyString(entry.id, `prompt.attachments[${index}].id`)
+    if (!isValidAttachmentId(id) || ids.has(id)) {
+      throw new TypeError(`prompt.attachments[${index}].id is invalid or duplicated.`)
+    }
+    ids.add(id)
+
+    const kind = entry.kind
+    if (kind !== 'image' && kind !== 'file') {
+      throw new TypeError(`prompt.attachments[${index}].kind is invalid.`)
+    }
+
+    const name = requireString(entry.name, `prompt.attachments[${index}].name`)
+    if (!isSafeAttachmentName(name)) {
+      throw new TypeError(`prompt.attachments[${index}].name is invalid.`)
+    }
+
+    const mime = requireString(entry.mime, `prompt.attachments[${index}].mime`)
+    if (!isValidAttachmentMime(mime)) {
+      throw new TypeError(`prompt.attachments[${index}].mime is invalid.`)
+    }
+
+    const size = entry.size
+    if (
+      typeof size !== 'number' ||
+      !Number.isSafeInteger(size) ||
+      !isValidAttachmentSize(size)
+    ) {
+      throw new TypeError(`prompt.attachments[${index}].size is invalid.`)
+    }
+
+    const data = requireString(entry.data, `prompt.attachments[${index}].data`)
+    totalSize += size
+    if (!isValidTotalAttachmentSize(totalSize)) {
+      throw new TypeError('prompt.attachments exceeds the total size limit.')
+    }
+
+    return { id, kind, name, mime, size, data }
+  })
+}
+
 function requirePromptSubmission(value: unknown): PromptSubmission {
   if (!isRecord(value)) throw new TypeError('prompt must be an object.')
+  const attachments =
+    value.attachments === undefined ? undefined : requireAttachments(value.attachments)
   return {
     sessionId: requireNonEmptyString(value.sessionId, 'prompt.sessionId'),
     text: requireString(value.text, 'prompt.text'),
+    ...(attachments === undefined ? {} : { attachments }),
   }
 }
 
@@ -189,6 +254,18 @@ const api: IpcApi = {
   copyText: async (text: string) => {
     await call('clipboard_write', { text: requireString(text, 'text') })
   },
+
+  attachmentSupported: async () => call<boolean>('attachment_supported'),
+
+  attachmentRead: async (sessionId: string, attachmentId: string) => {
+    const session = requireNonEmptyString(sessionId, 'session id')
+    const attachment = requireNonEmptyString(attachmentId, 'attachment id')
+    if (!isValidAttachmentId(attachment)) throw new TypeError('attachment id is invalid.')
+    return call<string>('attachment_read', { sessionId: session, attachmentId: attachment })
+  },
+
+  clipboardReadImage: async () =>
+    call<{ mime: string; data: string } | null>('clipboard_read_image'),
 
   onPromptEvent: (handler: (event: PromptEvent) => void) =>
     subscribe(EVENTS.promptEvent, handler),

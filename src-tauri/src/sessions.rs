@@ -2,14 +2,16 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use chrono::{DateTime, SecondsFormat, Utc};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+use crate::attachments::is_safe_attachment_name;
 use crate::errors::{AppError, ErrorCode};
 use crate::protocol::{
-    MessageRole, MessageStatus, ResponseMetadata, SessionDeletionResult, SessionSnapshot,
-    SessionSummary, StoredError, StoredMessage, ToolCall,
+    AttachmentPayload, MessageRole, MessageStatus, ResponseMetadata, SessionDeletionResult,
+    SessionSnapshot, SessionSummary, StoredAttachment, StoredError, StoredMessage, ToolCall,
 };
 use crate::storage::history::{write_document, HistoryIndex, HistoryStore};
 
@@ -72,6 +74,7 @@ struct PreparedWrite {
     history: HistoryStore,
     write_lock: Arc<Mutex<()>>,
     session_id: String,
+    sidecar_bytes: Vec<u8>,
     session_bytes: Vec<u8>,
     index_bytes: Option<Vec<u8>>,
 }
@@ -94,12 +97,17 @@ impl PreparedWrite {
         let PreparedWrite {
             history,
             session_id,
+            sidecar_bytes,
             session_bytes,
             index_bytes,
             ..
         } = self;
 
         tokio::task::spawn_blocking(move || -> Result<(), String> {
+            write_document(
+                &history.attachment_sidecar_path(&session_id),
+                &sidecar_bytes,
+            )?;
             write_document(&history.session_path(&session_id), &session_bytes)?;
             if let Some(bytes) = index_bytes {
                 write_document(&history.index_path(), &bytes)?;
@@ -154,6 +162,8 @@ fn prepare_session_write(
         )));
     };
 
+    let sidecar_bytes =
+        HistoryStore::attachment_sidecar_document(&messages).map_err(history_save_error)?;
     let session_bytes =
         HistoryStore::session_document(session_id, &messages).map_err(history_save_error)?;
     let index_bytes = if inner.index_dirty {
@@ -174,6 +184,7 @@ fn prepare_session_write(
         history: inner.history.clone(),
         write_lock,
         session_id: session_id.to_owned(),
+        sidecar_bytes,
         session_bytes,
         index_bytes,
     }))
@@ -312,6 +323,33 @@ impl SessionStore {
             .clone()
             .ok_or_else(|| AppError::not_found("No active session is available."))?;
         self.get_snapshot(&session_id).await
+    }
+
+    pub async fn read_attachment(
+        &self,
+        session_id: &str,
+        attachment_id: &str,
+    ) -> Result<Vec<u8>, AppError> {
+        let history = {
+            let inner = self.inner.lock().await;
+            ensure_session(&inner, session_id)?;
+            inner.history.clone()
+        };
+        let session_id = session_id.to_owned();
+        let attachment_id = attachment_id.to_owned();
+
+        tokio::task::spawn_blocking(move || history.read_attachment(&session_id, &attachment_id))
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("The attachment reader failed. ({error})"))
+            })?
+            .map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => AppError::not_found("Attachment not found."),
+                std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData => {
+                    AppError::configuration("Invalid attachment path or size.")
+                }
+                _ => AppError::internal(format!("The attachment could not be read. ({error})")),
+            })
     }
 
     pub async fn create(&self) -> Result<SessionSummary, AppError> {
@@ -545,9 +583,10 @@ impl SessionStore {
             return Err(error);
         }
 
-        let transcript_path = plan.history.session_path(&plan.session_id);
+        let history = plan.history.clone();
+        let session_id = plan.session_id.clone();
         let removal =
-            tokio::task::spawn_blocking(move || std::fs::remove_file(transcript_path)).await;
+            tokio::task::spawn_blocking(move || history.remove_session_files(&session_id)).await;
         let removal_error = match removal {
             Ok(Ok(())) => None,
             Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -578,7 +617,53 @@ impl SessionStore {
         &self,
         session_id: &str,
         text: &str,
+        attachments: &[AttachmentPayload],
     ) -> Result<StoredMessage, AppError> {
+        let (history, write_lock) = {
+            let mut inner = self.inner.lock().await;
+            ensure_session(&inner, session_id)?;
+            load_session_locked(&mut inner, session_id);
+            let write_lock = Arc::clone(
+                inner
+                    .write_locks
+                    .entry(session_id.to_owned())
+                    .or_insert_with(|| Arc::new(Mutex::new(()))),
+            );
+            (inner.history.clone(), write_lock)
+        };
+        let write_guard = write_lock.lock().await;
+        {
+            let inner = self.inner.lock().await;
+            ensure_session(&inner, session_id)?;
+        }
+
+        let decoded = attachments
+            .iter()
+            .map(decode_attachment)
+            .collect::<Result<Vec<_>, _>>()?;
+        let metadata: Vec<StoredAttachment> = if decoded.is_empty() {
+            Vec::new()
+        } else {
+            let session_id = session_id.to_owned();
+            tokio::task::spawn_blocking(move || -> Result<Vec<StoredAttachment>, AppError> {
+                let mut metadata = Vec::with_capacity(decoded.len());
+                for (attachment, bytes) in decoded {
+                    history
+                        .write_attachment(&session_id, &attachment.id, &bytes)
+                        .map_err(|error| {
+                            AppError::internal(format!(
+                                "An attachment could not be saved. ({error})"
+                            ))
+                        })?;
+                    metadata.push(attachment);
+                }
+                Ok(metadata)
+            })
+            .await
+            .map_err(|error| {
+                AppError::internal(format!("The attachment writer failed. ({error})"))
+            })??
+        };
         let (message, listener) = {
             let mut inner = self.inner.lock().await;
             ensure_session(&inner, session_id)?;
@@ -594,6 +679,7 @@ impl SessionStore {
                 tool_calls: None,
                 error: None,
                 metadata: None,
+                attachments: (!metadata.is_empty()).then_some(metadata.clone()),
             };
 
             let is_first_user_message = {
@@ -611,7 +697,16 @@ impl SessionStore {
                     .find(|session| session.id == session_id)
                 {
                     if !session.custom_title {
-                        session.title = derive_title(text);
+                        let title_source = if text.trim().is_empty() {
+                            metadata
+                                .first()
+                                .map(|attachment| attachment.name.as_str())
+                                .filter(|name| is_safe_attachment_name(name))
+                                .unwrap_or(text)
+                        } else {
+                            text
+                        };
+                        session.title = derive_title(title_source);
                     }
                 }
             }
@@ -620,6 +715,7 @@ impl SessionStore {
 
             (message, inner.listener.clone())
         };
+        drop(write_guard);
 
         // The user message is durable before the prompt is sent.
         flush_session(&self.inner, session_id).await?;
@@ -645,6 +741,7 @@ impl SessionStore {
             tool_calls: None,
             error: None,
             metadata: None,
+            attachments: None,
         };
 
         inner
@@ -1032,6 +1129,29 @@ fn history_save_error(error: String) -> AppError {
     AppError::internal(format!("Chat history could not be saved: {error}"))
 }
 
+fn decode_attachment(
+    attachment: &AttachmentPayload,
+) -> Result<(StoredAttachment, Vec<u8>), AppError> {
+    let bytes = STANDARD
+        .decode(&attachment.data)
+        .map_err(|_| AppError::configuration("Attachment data is not valid base64."))?;
+    if bytes.len() as u64 != attachment.size {
+        return Err(AppError::configuration(
+            "Attachment size does not match its data.",
+        ));
+    }
+    Ok((
+        StoredAttachment {
+            id: attachment.id.clone(),
+            kind: attachment.kind,
+            name: attachment.name.clone(),
+            mime: attachment.mime.clone(),
+            size: attachment.size,
+        },
+        bytes,
+    ))
+}
+
 fn notify(listener: Option<ChangeListener>) {
     if let Some(listener) = listener {
         listener();
@@ -1097,6 +1217,7 @@ pub fn derive_title(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{AttachmentKind, AttachmentPayload, StoredAttachment};
     use crate::storage::history::HistoryStore;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -1141,6 +1262,17 @@ mod tests {
         store
     }
 
+    fn attachment_payload(name: &str, size: u64, data: &str) -> AttachmentPayload {
+        AttachmentPayload {
+            id: "attachment-1".to_owned(),
+            kind: AttachmentKind::File,
+            name: name.to_owned(),
+            mime: "application/pdf".to_owned(),
+            size,
+            data: data.to_owned(),
+        }
+    }
+
     #[tokio::test]
     async fn creates_one_default_empty_session_on_first_launch() {
         let harness = harness(5);
@@ -1169,7 +1301,7 @@ mod tests {
         let active = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&active, "hello there")
+            .append_user_message(&active, "hello there", &[])
             .await
             .expect("append");
 
@@ -1185,6 +1317,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn flush_persists_attachment_metadata_in_the_sidecar() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+        let message = harness
+            .store
+            .append_user_message(&session_id, "with a photo", &[])
+            .await
+            .expect("append");
+        let attachment = StoredAttachment {
+            id: "attachment-1".to_owned(),
+            kind: AttachmentKind::Image,
+            name: "photo.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: 4,
+        };
+        {
+            let mut inner = harness.store.inner.lock().await;
+            inner
+                .messages
+                .get_mut(&session_id)
+                .expect("messages")
+                .iter_mut()
+                .find(|entry| entry.id == message.id)
+                .expect("message")
+                .attachments = Some(vec![attachment.clone()]);
+        }
+
+        harness.store.flush(&session_id).await.expect("flush");
+
+        let history = HistoryStore::new(harness.directory.join("history"));
+        assert!(history.attachment_sidecar_path(&session_id).exists());
+        let reopened = reopen(&harness.directory).await;
+        let snapshot = reopened.get_active_snapshot().await.expect("snapshot");
+        assert_eq!(snapshot.messages[0].attachments, Some(vec![attachment]));
+    }
+
+    #[tokio::test]
     async fn isolates_messages_between_sessions() {
         let harness = harness(5);
         harness.store.initialize().await.expect("initialize");
@@ -1193,12 +1363,12 @@ mod tests {
 
         harness
             .store
-            .append_user_message(&second.id, "session B")
+            .append_user_message(&second.id, "session B", &[])
             .await
             .expect("append b");
         harness
             .store
-            .append_user_message(&first, "session A")
+            .append_user_message(&first, "session A", &[])
             .await
             .expect("append a");
 
@@ -1220,7 +1390,7 @@ mod tests {
 
         harness
             .store
-            .append_user_message(&session_id, "  hello   world  ")
+            .append_user_message(&session_id, "  hello   world  ", &[])
             .await
             .expect("append");
         assert_eq!(harness.store.list().await[0].title, "hello world");
@@ -1228,7 +1398,7 @@ mod tests {
         let long = harness.store.create().await.expect("create");
         harness
             .store
-            .append_user_message(&long.id, &"x".repeat(120))
+            .append_user_message(&long.id, &"x".repeat(120), &[])
             .await
             .expect("append long");
         let title = harness
@@ -1244,6 +1414,206 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn persists_an_attachment_only_message_and_derives_its_title() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+        let attachment = attachment_payload("quarterly-report.pdf", 5, "aGVsbG8=");
+
+        let message = harness
+            .store
+            .append_user_message(&session_id, " \n\t ", std::slice::from_ref(&attachment))
+            .await
+            .expect("append attachment");
+
+        assert_eq!(message.content, " \n\t ");
+        assert_eq!(message.attachments.as_ref().expect("metadata").len(), 1);
+        assert_eq!(
+            message.attachments.as_ref().expect("metadata")[0].name,
+            "quarterly-report.pdf"
+        );
+        assert_eq!(harness.store.list().await[0].title, "quarterly-report.pdf");
+
+        let history = HistoryStore::new(harness.directory.join("history"));
+        assert_eq!(
+            history
+                .read_attachment(&session_id, "attachment-1")
+                .expect("read attachment"),
+            b"hello"
+        );
+
+        let reopened = reopen(&harness.directory).await;
+        let snapshot = reopened.get_snapshot(&session_id).await.expect("snapshot");
+        assert_eq!(snapshot.session.title, "quarterly-report.pdf");
+        assert_eq!(snapshot.messages[0].attachments, message.attachments);
+    }
+
+    #[tokio::test]
+    async fn reads_attachment_bytes_through_the_session_store() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+        let attachment = attachment_payload("report.pdf", 5, "aGVsbG8=");
+
+        harness
+            .store
+            .append_user_message(&session_id, "hello", std::slice::from_ref(&attachment))
+            .await
+            .expect("append attachment");
+
+        let bytes = harness
+            .store
+            .read_attachment(&session_id, "attachment-1")
+            .await
+            .expect("read attachment");
+        assert_eq!(bytes, b"hello");
+    }
+
+    #[tokio::test]
+    async fn returns_not_found_for_unknown_attachment_reads() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+
+        for (session, attachment) in [
+            ("missing", "attachment-1"),
+            (session_id.as_str(), "missing"),
+        ] {
+            let error = harness
+                .store
+                .read_attachment(session, attachment)
+                .await
+                .expect_err("missing attachment");
+            assert_eq!(error.code, ErrorCode::NotFound);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_traversal_in_attachment_reads() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+
+        let error = harness
+            .store
+            .read_attachment(&session_id, "../escape")
+            .await
+            .expect_err("invalid attachment id");
+        assert_eq!(error.code, ErrorCode::Configuration);
+    }
+
+    #[tokio::test]
+    async fn keeps_a_custom_title_for_an_attachment_only_first_message() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+        harness
+            .store
+            .rename(&session_id, "Manual title")
+            .await
+            .expect("rename");
+        let attachment = attachment_payload("quarterly-report.pdf", 5, "aGVsbG8=");
+
+        harness
+            .store
+            .append_user_message(&session_id, "", std::slice::from_ref(&attachment))
+            .await
+            .expect("append attachment");
+
+        assert_eq!(harness.store.list().await[0].title, "Manual title");
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_the_default_title_for_an_unusable_attachment_name() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+        let attachment = attachment_payload("", 5, "aGVsbG8=");
+
+        harness
+            .store
+            .append_user_message(&session_id, "", std::slice::from_ref(&attachment))
+            .await
+            .expect("append attachment");
+
+        assert_eq!(harness.store.list().await[0].title, FALLBACK_TITLE);
+    }
+
+    #[tokio::test]
+    async fn does_not_append_a_message_when_an_attachment_write_fails() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+        fs::write(harness.directory.join("history/attachments"), b"blocked")
+            .expect("block attachment directory");
+        let attachment = attachment_payload("quarterly-report.pdf", 5, "aGVsbG8=");
+
+        let result = harness
+            .store
+            .append_user_message(&session_id, "", std::slice::from_ref(&attachment))
+            .await;
+
+        assert!(result.is_err(), "the attachment write must fail");
+        let snapshot = harness
+            .store
+            .get_snapshot(&session_id)
+            .await
+            .expect("snapshot");
+        assert!(snapshot.messages.is_empty());
+        assert_eq!(snapshot.session.title, FALLBACK_TITLE);
+    }
+
+    #[tokio::test]
+    async fn does_not_append_a_message_when_the_decoded_size_mismatches() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+        let attachment = attachment_payload("quarterly-report.pdf", 4, "aGVsbG8=");
+
+        let result = harness
+            .store
+            .append_user_message(&session_id, "", std::slice::from_ref(&attachment))
+            .await;
+
+        assert!(result.is_err(), "the declared size must match the bytes");
+        let snapshot = harness
+            .store
+            .get_snapshot(&session_id)
+            .await
+            .expect("snapshot");
+        assert!(snapshot.messages.is_empty());
+        let history = HistoryStore::new(harness.directory.join("history"));
+        assert_eq!(
+            history
+                .read_attachment(&session_id, "attachment-1")
+                .expect_err("missing attachment")
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn does_not_append_a_message_when_attachment_base64_is_invalid() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+        let attachment = attachment_payload("quarterly-report.pdf", 5, "not base64!");
+
+        let result = harness
+            .store
+            .append_user_message(&session_id, "", std::slice::from_ref(&attachment))
+            .await;
+
+        assert!(result.is_err(), "invalid base64 must be rejected");
+        let snapshot = harness
+            .store
+            .get_snapshot(&session_id)
+            .await
+            .expect("snapshot");
+        assert!(snapshot.messages.is_empty());
+    }
+
+    #[tokio::test]
     async fn orders_sessions_by_most_recent_activity() {
         let harness = harness(5);
         harness.store.initialize().await.expect("initialize");
@@ -1251,7 +1621,7 @@ mod tests {
         harness.store.create().await.expect("create");
         harness
             .store
-            .append_user_message(&first, "activity")
+            .append_user_message(&first, "activity", &[])
             .await
             .expect("append");
 
@@ -1276,6 +1646,7 @@ mod tests {
                     tool_calls: None,
                     error: None,
                     metadata: None,
+                    attachments: None,
                 }],
             )
             .expect("seed");
@@ -1300,7 +1671,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "fail me")
+            .append_user_message(&session_id, "fail me", &[])
             .await
             .expect("append");
         let assistant = harness
@@ -1352,7 +1723,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "hi")
+            .append_user_message(&session_id, "hi", &[])
             .await
             .expect("append");
         let assistant = harness
@@ -1398,7 +1769,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "use a tool")
+            .append_user_message(&session_id, "use a tool", &[])
             .await
             .expect("append");
         let assistant = harness
@@ -1470,7 +1841,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "stop me")
+            .append_user_message(&session_id, "stop me", &[])
             .await
             .expect("append");
         let assistant = harness
@@ -1524,7 +1895,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "fail me")
+            .append_user_message(&session_id, "fail me", &[])
             .await
             .expect("append");
         let assistant = harness
@@ -1583,7 +1954,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "stop me")
+            .append_user_message(&session_id, "stop me", &[])
             .await
             .expect("append");
         let assistant = harness
@@ -1629,7 +2000,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "stop me")
+            .append_user_message(&session_id, "stop me", &[])
             .await
             .expect("append");
 
@@ -1677,7 +2048,7 @@ mod tests {
 
         let error = harness
             .store
-            .append_user_message("missing", "hello")
+            .append_user_message("missing", "hello", &[])
             .await
             .expect_err("missing session");
         assert_eq!(error.code, ErrorCode::NotFound);
@@ -1767,7 +2138,7 @@ mod tests {
             .expect("rename");
         harness
             .store
-            .append_user_message(&session_id, "this must not become the title")
+            .append_user_message(&session_id, "this must not become the title", &[])
             .await
             .expect("append");
 
@@ -1821,7 +2192,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "keep me")
+            .append_user_message(&session_id, "keep me", &[])
             .await
             .expect("append");
 
@@ -1843,7 +2214,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "delete me")
+            .append_user_message(&session_id, "delete me", &[])
             .await
             .expect("append");
 
@@ -1903,6 +2274,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deleting_a_session_removes_its_attachment_sidecar_and_bytes() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+        let history = HistoryStore::new(harness.directory.join("history"));
+        history
+            .write_attachment(&session_id, "attachment-1", b"png!")
+            .expect("write attachment");
+        fs::write(
+            history.attachment_sidecar_path(&session_id),
+            r#"{"version":1,"messages":{}}"#,
+        )
+        .expect("write sidecar");
+
+        harness
+            .store
+            .delete(&session_id)
+            .await
+            .expect("delete session");
+
+        assert!(!history.session_path(&session_id).exists());
+        assert!(!history.attachment_sidecar_path(&session_id).exists());
+        assert!(!harness
+            .directory
+            .join("history/attachments")
+            .join(&session_id)
+            .exists());
+    }
+
+    #[tokio::test]
     async fn deleting_the_active_session_selects_the_most_recently_updated_one() {
         let harness = harness(5);
         harness.store.initialize().await.expect("initialize");
@@ -1911,7 +2312,7 @@ mod tests {
         let third = harness.store.create().await.expect("third");
         harness
             .store
-            .append_user_message(&first, "most recent activity")
+            .append_user_message(&first, "most recent activity", &[])
             .await
             .expect("append");
         {
@@ -1943,7 +2344,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "gone")
+            .append_user_message(&session_id, "gone", &[])
             .await
             .expect("append");
 
@@ -1980,7 +2381,7 @@ mod tests {
         let first = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&first, "keep this transcript")
+            .append_user_message(&first, "keep this transcript", &[])
             .await
             .expect("append");
         harness.store.create().await.expect("second");
@@ -2043,7 +2444,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "quit mid-stream")
+            .append_user_message(&session_id, "quit mid-stream", &[])
             .await
             .expect("append");
         let assistant = harness
@@ -2078,7 +2479,7 @@ mod tests {
             let session = harness.store.create().await.expect("create");
             harness
                 .store
-                .append_user_message(&session.id, &format!("message {index}"))
+                .append_user_message(&session.id, &format!("message {index}"), &[])
                 .await
                 .expect("append");
             harness.store.flush(&session.id).await.expect("flush");
@@ -2125,7 +2526,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "hi")
+            .append_user_message(&session_id, "hi", &[])
             .await
             .expect("append");
         harness.store.flush(&session_id).await.expect("flush");
@@ -2177,7 +2578,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "compact please")
+            .append_user_message(&session_id, "compact please", &[])
             .await
             .expect("append");
         harness.store.flush(&session_id).await.expect("flush");
@@ -2208,6 +2609,7 @@ mod tests {
             tool_calls: None,
             error: None,
             metadata: None,
+            attachments: None,
         };
         let compact = HistoryStore::session_document("session-1", std::slice::from_ref(&message))
             .expect("compact");
@@ -2235,7 +2637,7 @@ mod tests {
 
         let result = harness
             .store
-            .append_user_message(&session_id, "keep me")
+            .append_user_message(&session_id, "keep me", &[])
             .await;
         assert!(result.is_err(), "the write must report the failure");
 
@@ -2258,7 +2660,7 @@ mod tests {
         let first = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&first, "first")
+            .append_user_message(&first, "first", &[])
             .await
             .expect("append");
 
@@ -2308,7 +2710,7 @@ mod tests {
         let session_id = harness.store.get_active_session_id().await.expect("active");
         harness
             .store
-            .append_user_message(&session_id, "start")
+            .append_user_message(&session_id, "start", &[])
             .await
             .expect("append");
 

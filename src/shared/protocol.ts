@@ -88,6 +88,20 @@ export interface ToolCall {
   lineIndex: number
 }
 
+export type AttachmentKind = 'image' | 'file'
+
+export interface StoredAttachment {
+  id: string
+  kind: AttachmentKind
+  name: string
+  mime: string
+  size: number
+}
+
+export interface AttachmentPayload extends StoredAttachment {
+  data: string
+}
+
 export interface StoredMessage {
   id: string
   role: 'user' | 'assistant'
@@ -100,6 +114,7 @@ export interface StoredMessage {
     message: string
   }
   metadata?: ResponseMetadata
+  attachments?: StoredAttachment[]
 }
 
 export interface SessionSummary {
