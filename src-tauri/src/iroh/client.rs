@@ -14,7 +14,7 @@ use crate::iroh::bindings::endpoint_builder;
 use crate::line_decoder::LineDecoder;
 use crate::protocol::{
     parse_server_frame, serialize_attachment_frames, serialize_prompt, AttachmentPayload,
-    ClientConfig, ConnectionStatus, PromptEvent, PromptStateMachine,
+    ClientConfig, ConnectionState, ConnectionStatus, PromptEvent, PromptStateMachine,
 };
 use crate::targets::resolve_address;
 
@@ -26,6 +26,23 @@ pub const ATTACHMENT_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 const RETRY_SENTENCE: &str = "Retrying automatically in ";
+
+fn duration_to_rtt_ms(rtt: Duration) -> Option<u64> {
+    if rtt.is_zero() {
+        return None;
+    }
+    let millis = rtt.as_millis() + u128::from(!rtt.subsec_nanos().is_multiple_of(1_000_000));
+    Some(u64::try_from(millis).unwrap_or(u64::MAX))
+}
+
+fn connection_rtt_ms(connection: &Connection) -> Option<u64> {
+    // Iroh exposes its current estimate, including a positive pre-sample default, not sample presence.
+    connection
+        .paths()
+        .iter()
+        .find(|path| path.is_selected())
+        .and_then(|path| duration_to_rtt_ms(path.rtt()))
+}
 
 pub type StatusCallback = Arc<dyn Fn(ConnectionStatus) + Send + Sync>;
 pub type EventEmitter = Arc<dyn Fn(PromptEvent) + Send + Sync>;
@@ -183,6 +200,17 @@ impl IrohClient {
     /// published, never repeated values.
     pub fn subscribe_status(&self) -> watch::Receiver<ConnectionStatus> {
         self.shared.status_tx.subscribe()
+    }
+
+    pub async fn refresh_rtt(&self) {
+        let slot = self.shared.connection.lock().await;
+        if self.shared.get_status().state != ConnectionState::Connected {
+            return;
+        }
+        let rtt_ms = slot.as_ref().and_then(connection_rtt_ms);
+        // Keep the slot lock through publication so a concurrent disconnect clears the RTT last.
+        self.shared
+            .set_status(ConnectionStatus::connected_with_rtt(rtt_ms));
     }
 
     /// Resets the reported state without closing anything. Used by the supervisor when no
@@ -646,7 +674,10 @@ impl IrohClient {
 
         match result {
             Ok(connection) => {
-                self.shared.set_status(ConnectionStatus::connected());
+                self.shared
+                    .set_status(ConnectionStatus::connected_with_rtt(connection_rtt_ms(
+                        &connection,
+                    )));
                 Ok(connection)
             }
             Err(error) => {
@@ -1303,6 +1334,113 @@ mod tests {
 
         client.close().await;
         server.close().await;
+    }
+
+    #[test]
+    fn rounds_positive_rtt_up_to_whole_milliseconds() {
+        assert_eq!(duration_to_rtt_ms(Duration::ZERO), None);
+        assert_eq!(duration_to_rtt_ms(Duration::from_nanos(1)), Some(1));
+        assert_eq!(duration_to_rtt_ms(Duration::from_millis(42)), Some(42));
+        assert_eq!(duration_to_rtt_ms(Duration::from_micros(1_001)), Some(2));
+    }
+
+    #[tokio::test]
+    async fn refresh_rtt_omits_missing_estimates() {
+        let config = ClientConfig::default();
+        let client = IrohClient::new(
+            SecretKey::generate(),
+            Arc::new(move || config.clone()),
+            None,
+            None,
+        );
+        client
+            .shared
+            .set_status(ConnectionStatus::connected_with_rtt(Some(42)));
+
+        client.refresh_rtt().await;
+
+        assert_eq!(client.get_status(), ConnectionStatus::connected());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn publishes_rtt_immediately_and_refreshes_it_from_the_supervisor() {
+        let (server, ticket) = start_mock_server(|_connection, _send, _recv| async move {}).await;
+        let config = ClientConfig {
+            server_ticket: Some(ticket),
+            server_node_id: None,
+            relay_url: None,
+        };
+        let provider: ConfigProvider = Arc::new(move || config.clone());
+        let client = Arc::new(IrohClient::new(
+            SecretKey::generate(),
+            Arc::clone(&provider),
+            None,
+            Some(Duration::from_secs(10)),
+        ));
+        let supervisor = crate::iroh::supervisor::ConnectionSupervisor::new(
+            Arc::clone(&client),
+            provider,
+            crate::iroh::retry::RetryPolicy::new(
+                vec![Duration::from_millis(20)],
+                0.0,
+                Duration::from_millis(20),
+            ),
+        );
+        let mut statuses = client.subscribe_status();
+
+        let status = supervisor.connect().await;
+        assert_eq!(status.state, ConnectionState::Connected);
+        assert!(
+            status.rtt_ms.is_some(),
+            "connect should publish an available RTT"
+        );
+
+        client.shared.set_status(ConnectionStatus::connected());
+        statuses.borrow_and_update();
+
+        let refreshed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                statuses.changed().await.expect("status channel is open");
+                let status = statuses.borrow_and_update().clone();
+                if status.state == ConnectionState::Connected && status.rtt_ms.is_some() {
+                    break status;
+                }
+            }
+        })
+        .await
+        .expect("the supervisor should refresh RTT on its timer");
+        assert_eq!(refreshed.state, ConnectionState::Connected);
+        assert!(refreshed.rtt_ms.is_some());
+
+        supervisor.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn disconnect_and_error_clear_rtt() {
+        let config = ClientConfig::default();
+        let client = IrohClient::new(
+            SecretKey::generate(),
+            Arc::new(move || config.clone()),
+            None,
+            None,
+        );
+        client
+            .shared
+            .set_status(ConnectionStatus::connected_with_rtt(Some(42)));
+
+        client.disconnect().await;
+        let disconnected = client.get_status();
+        assert_eq!(disconnected.state, ConnectionState::Disconnected);
+        assert_eq!(disconnected.rtt_ms, None);
+
+        client
+            .shared
+            .set_status(ConnectionStatus::connected_with_rtt(Some(42)));
+        client.report_automatic_retry(Duration::from_secs(1));
+        let error = client.get_status();
+        assert_eq!(error.state, ConnectionState::Error);
+        assert_eq!(error.rtt_ms, None);
     }
 
     #[tokio::test]

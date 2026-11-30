@@ -1,5 +1,20 @@
 import { describe, expect, it } from 'vitest'
-import { formatWindowTitle } from '@renderer/connection'
+import type { ConnectionStatus } from '@shared/protocol'
+import { connectionStatusLabel, formatWindowTitle } from '@renderer/connection'
+
+describe('connectionStatusLabel', () => {
+  it.each<[ConnectionStatus, string]>([
+    [{ state: 'connected', rttMs: 42 }, 'Connected 42ms'],
+    [{ state: 'connected' }, 'Connected'],
+    [{ state: 'connected', rttMs: 0 }, 'Connected'],
+    [{ state: 'connected', rttMs: 1.5 }, 'Connected'],
+    [{ state: 'disconnected', rttMs: 42 }, 'Disconnected'],
+    [{ state: 'connecting', rttMs: 42 }, 'Connecting…'],
+    [{ state: 'error', rttMs: 42 }, 'Error'],
+  ])('formats %j as %s', (status, expected) => {
+    expect(connectionStatusLabel(status)).toBe(expected)
+  })
+})
 
 describe('formatWindowTitle', () => {
   const version = '1.2.3'

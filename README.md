@@ -341,6 +341,15 @@ so switching away during a response does not interrupt it or discard unsent text
    the send arrow (↑) or press `Escape`. You can send one prompt per session and keep several
    sessions generating at once; each row shows a `Working` badge until its response ends.
 
+While connected, Settings and the expanded sidebar append the selected Iroh path's current RTT
+estimate to the label, for example `Connected 42ms`. Positive estimates are rounded up to whole
+milliseconds and refreshed every 30 seconds. Iroh may expose an initialized estimate before its
+first measured sample, so the label reports Iroh's current estimate rather than guaranteeing a
+measured value. The value is omitted when no selected path or no positive estimate is available and
+cleared on disconnect or error. The collapsed rail keeps its status dot while exposing the full
+label through its tooltip and accessible text. The window title stays `Connected`, and the value
+measures network latency only, not assistant processing time.
+
 Provide a server target: either an endpoint ticket or a server NodeId. A ticket is preferred and
 wins when both fields are filled in, in which case the NodeId is dropped. A save with neither
 target, or with an unparseable target, is rejected and the previously saved settings stay in effect.
@@ -521,9 +530,9 @@ Server response (JSON Lines):
 - `done` and `error` are terminal. Unknown frame types are ignored.
 - `done` may carry an optional `metadata` object. A bare `{"type":"done"}` remains valid and
   completes the response exactly as before. `error` never carries metadata.
-- The client shows the latest completed response's model, compact context, and estimated cost in
-  small right-aligned text under the message field. Metadata is never rendered inside transcript
-  messages.
+- The client shows the latest completed response's model, output token throughput, compact
+  context, and estimated cost in small right-aligned text under the message field, separated by
+  ` · `. Metadata is never rendered inside transcript messages.
 - Malformed JSON, invalid UTF-8, missing fields on known frames, and lines over 1 MiB are
   protocol errors that terminate the request. The one exception is an unusable optional `tool`
   frame, which is ignored.
@@ -821,8 +830,9 @@ git tag --delete v0.2.1
 3. Copy the client NodeId from the settings page and run `/iroh_allow <client_node_id>` on the
    server. Expected: the server confirms the allowlist entry.
 4. On the settings page, enter the server ticket (or NodeId), choose **Save & connect**.
-   Expected: the status indicator and window title become `Hermes Iroh: <version> - Connected`; restarting the app
-   restores the saved settings and NodeId.
+   Expected: the status indicator becomes `Connected` or `Connected <n>ms` when Iroh exposes a
+   positive RTT estimate, while the window title remains `Hermes Iroh: <version> - Connected`;
+   restarting the app restores the saved settings and NodeId.
 5. Send `Write a short Python function and explain it`. Expected: the user message appears
    immediately; the assistant message appears when streaming starts and grows in place;
    Markdown and a highlighted fenced code block render; embedded HTML is escaped.
@@ -858,10 +868,11 @@ git tag --delete v0.2.1
     is marked interrupted, no error banner appears, and another prompt can be sent immediately.
     If the server briefly answers `session_busy`, retrying after a moment succeeds.
 14. With `Iroh-channel` plugin 1.2.0 or newer running on the server, send a prompt. Expected:
-    small right-aligned text under the message field shows the model, compact context, and
-    estimated cost from the latest completed response, for example
-    `Qwen/Qwen3.7-Flash 217.4K / 1M (22%) $0.00`. The completed message itself shows no metadata
-    text, and absent values are omitted rather than shown as `null`, `0`, or a dash.
+    small right-aligned text under the message field shows the model, output token throughput,
+    compact context, and estimated cost from the latest completed response, separated by ` · `,
+    for example `Qwen/Qwen3.7-Flash · 103.4 tok/s · 217.4K / 1M (22%) · $0.00`. The completed
+    message itself shows no metadata text, and absent values are omitted rather than shown as
+    `null`, `0`, or a dash.
 15. Restart the desktop app and reopen the session. Expected: the composer status shows the
     restored values. Switch to another session and back: expected, the status follows the active
     session and is absent when that session has no completed metadata.

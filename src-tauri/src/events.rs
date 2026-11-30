@@ -53,7 +53,6 @@ impl EventSink for TauriEventSink {
 mod tests {
     use super::*;
     use crate::errors::ErrorCode;
-    use crate::protocol::ConnectionState;
     use serde_json::json;
 
     #[test]
@@ -132,11 +131,7 @@ mod tests {
     #[test]
     fn serializes_status_and_notice_payloads() {
         assert_eq!(
-            serde_json::to_value(ConnectionStatus {
-                state: ConnectionState::Connected,
-                message: None,
-            })
-            .expect("status"),
+            serde_json::to_value(ConnectionStatus::connected()).expect("status"),
             json!({ "state": "connected" })
         );
 

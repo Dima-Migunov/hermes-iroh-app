@@ -24,10 +24,13 @@ pub enum ConnectionState {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectionStatus {
     pub state: ConnectionState,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
 }
 
 impl ConnectionStatus {
@@ -35,6 +38,7 @@ impl ConnectionStatus {
         Self {
             state: ConnectionState::Disconnected,
             message: None,
+            rtt_ms: None,
         }
     }
 
@@ -42,6 +46,7 @@ impl ConnectionStatus {
         Self {
             state: ConnectionState::Connecting,
             message: None,
+            rtt_ms: None,
         }
     }
 
@@ -49,6 +54,15 @@ impl ConnectionStatus {
         Self {
             state: ConnectionState::Connected,
             message: None,
+            rtt_ms: None,
+        }
+    }
+
+    pub fn connected_with_rtt(rtt_ms: Option<u64>) -> Self {
+        Self {
+            state: ConnectionState::Connected,
+            message: None,
+            rtt_ms: rtt_ms.filter(|value| *value > 0),
         }
     }
 
@@ -56,6 +70,7 @@ impl ConnectionStatus {
         Self {
             state: ConnectionState::Error,
             message: Some(message.into()),
+            rtt_ms: None,
         }
     }
 }
@@ -763,6 +778,40 @@ impl<'a> PromptStateMachine<'a> {
 mod tests {
     use super::*;
     use crate::errors::AppError;
+
+    #[test]
+    fn connection_status_serializes_optional_rtt() {
+        let without_rtt = serde_json::to_value(ConnectionStatus::connected()).expect("status");
+        assert_eq!(without_rtt, serde_json::json!({ "state": "connected" }));
+
+        let with_rtt = serde_json::to_value(ConnectionStatus {
+            state: ConnectionState::Connected,
+            message: None,
+            rtt_ms: Some(42),
+        })
+        .expect("status with RTT");
+        assert_eq!(
+            with_rtt,
+            serde_json::json!({ "state": "connected", "rttMs": 42 })
+        );
+    }
+
+    #[test]
+    fn connected_status_accepts_only_positive_rtt() {
+        assert_eq!(
+            ConnectionStatus::connected_with_rtt(None),
+            ConnectionStatus::connected()
+        );
+        assert_eq!(
+            ConnectionStatus::connected_with_rtt(Some(0)),
+            ConnectionStatus::connected()
+        );
+
+        let status = ConnectionStatus::connected_with_rtt(Some(42));
+        assert_eq!(status.state, ConnectionState::Connected);
+        assert_eq!(status.rtt_ms, Some(42));
+        assert_eq!(status.message, None);
+    }
 
     #[test]
     fn attachment_types_round_trip_with_the_shared_field_names() {

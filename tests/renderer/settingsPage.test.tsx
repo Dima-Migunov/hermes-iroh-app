@@ -71,6 +71,18 @@ describe('SettingsPage', () => {
     expect(html).toContain('>Error</span>')
     expect(html).toContain('Handshake failed')
   })
+
+  it('shows RTT only on a connected status', () => {
+    const connected = render({ state: 'connected', rttMs: 42 })
+    expect(connected).toContain('>Connected 42ms</span>')
+
+    const withoutRtt = render({ state: 'connected' })
+    expect(withoutRtt).toContain('>Connected</span>')
+
+    const error = render({ state: 'error', message: 'Handshake failed', rttMs: 42 })
+    expect(error).toContain('>Error</span>')
+    expect(error).not.toContain('42ms')
+  })
 })
 
 describe('SettingsPage appearance', () => {

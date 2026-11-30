@@ -22,6 +22,7 @@ export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'err
 export interface ConnectionStatus {
   state: ConnectionState
   message?: string
+  rttMs?: number
 }
 
 export type MessageStatus = 'complete' | 'streaming' | 'failed' | 'interrupted'

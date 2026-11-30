@@ -85,6 +85,13 @@ describe('Sidebar expanded state', () => {
     expect(html).toContain('aria-controls="app-sidebar"')
     expect(html).not.toContain('aria-label="Expand sidebar"')
   })
+
+  it('shows RTT in the expanded status and tooltip', () => {
+    const html = render({ status: { state: 'connected', rttMs: 42 } })
+
+    expect(html).toContain('>Connected 42ms</span>')
+    expect(html).toContain('title="Connected 42ms"')
+  })
 })
 
 describe('Sidebar session actions', () => {
@@ -132,6 +139,14 @@ describe('Sidebar rail state', () => {
     expect(html).toContain('status-dot--connected')
     expect(html).toContain('class="sidebar-sessions" inert="" aria-hidden="true"')
     expect(html).toContain('<div class="brand-banner-wrap" aria-hidden="true">')
+  })
+
+  it('keeps RTT in the collapsed rail tooltip and accessible text', () => {
+    const html = render({ expanded: false, status: { state: 'connected', rttMs: 42 } })
+
+    expect(html).toContain('class="sidebar sidebar--rail"')
+    expect(html).toContain('>Connected 42ms</span>')
+    expect(html).toContain('title="Connected 42ms"')
   })
 })
 

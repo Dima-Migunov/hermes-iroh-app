@@ -1,11 +1,11 @@
 import type { ConnectionStatus } from '@shared/protocol'
-import { connectionLabel } from '../connection'
+import { connectionStatusLabel } from '../connection'
 
 export function StatusIndicator({ status }: { status: ConnectionStatus }) {
   return (
     <div className="status" role="status" aria-live="polite">
       <span className={`status-dot status-dot--${status.state}`} aria-hidden="true" />
-      <span className="status-label">{connectionLabel(status.state)}</span>
+      <span className="status-label">{connectionStatusLabel(status)}</span>
       {status.message ? (
         <span className="status-message" title={status.message}>
           {status.message}

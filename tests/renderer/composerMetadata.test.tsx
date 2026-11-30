@@ -17,10 +17,10 @@ const stop = (): void => undefined
 const fullMetadata: ResponseMetadata = {
   schema: 1,
   generated_at: '2026-11-21T12:00:00.000Z',
-  latency_ms: 812,
+  latency_ms: 10000,
   model: 'Qwen/Qwen3.7-Flash',
   provider: 'commandcode',
-  usage: { input_tokens: 1200, output_tokens: 300, total_tokens: 1500 },
+  usage: { input_tokens: 1200, output_tokens: 1034, total_tokens: 2234 },
   session_usage: {
     input_tokens: 10200,
     output_tokens: 2400,
@@ -88,10 +88,108 @@ function decodeHtml(value: string): string {
 }
 
 describe('ComposerMetadata', () => {
-  it('shows only the model, compact context, and cost with single spaces', () => {
+  it('shows the model, throughput, compact context, and cost separated by middle dots', () => {
     expect(textContent(renderMetadata(fullMetadata))).toBe(
-      'Qwen/Qwen3.7-Flash 217.4K / 1M (22%) $0.00',
+      'Qwen/Qwen3.7-Flash · 103.4 tok/s · 217.4K / 1M (22%) · $0.00',
     )
+  })
+
+  it('derives throughput from output tokens and turn latency', () => {
+    expect(
+      textContent(
+        renderMetadata(
+          metadata({
+            model: 'Qwen/Qwen3.7-Flash',
+            usage: { output_tokens: 1034 },
+            latency_ms: 10000,
+            session_usage: {
+              context_tokens: 217400,
+              context_length: 1000000,
+              context_percent: 22,
+              estimated_cost_usd: 0,
+            },
+          }),
+        ),
+      ),
+    ).toBe('Qwen/Qwen3.7-Flash · 103.4 tok/s · 217.4K / 1M (22%) · $0.00')
+  })
+
+  it('does not add reasoning tokens to throughput', () => {
+    expect(
+      textContent(
+        renderMetadata(
+          metadata({
+            model: 'Qwen/Qwen3.7-Flash',
+            usage: { output_tokens: 1000, reasoning_tokens: 100 },
+            latency_ms: 10000,
+          }),
+        ),
+      ),
+    ).toBe('Qwen/Qwen3.7-Flash · 100.0 tok/s')
+  })
+
+  it('omits throughput when latency is zero', () => {
+    expect(
+      textContent(
+        renderMetadata(
+          metadata({
+            model: 'Qwen/Qwen3.7-Flash',
+            usage: { output_tokens: 300 },
+            latency_ms: 0,
+            session_usage: { estimated_cost_usd: 0 },
+          }),
+        ),
+      ),
+    ).toBe('Qwen/Qwen3.7-Flash · $0.00')
+  })
+
+  it('shows zero output tokens as zero throughput', () => {
+    expect(
+      textContent(
+        renderMetadata(
+          metadata({
+            model: 'Qwen/Qwen3.7-Flash',
+            usage: { output_tokens: 0 },
+            latency_ms: 10000,
+          }),
+        ),
+      ),
+    ).toBe('Qwen/Qwen3.7-Flash · 0.0 tok/s')
+  })
+
+  it('omits throughput when the model or output tokens are absent', () => {
+    expect(
+      textContent(
+        renderMetadata(
+          metadata({
+            usage: { output_tokens: 300 },
+            latency_ms: 10000,
+            session_usage: { estimated_cost_usd: 0 },
+          }),
+        ),
+      ),
+    ).toBe('$0.00')
+
+    expect(
+      textContent(
+        renderMetadata(
+          metadata({ model: 'Qwen/Qwen3.7-Flash', usage: {}, latency_ms: 10000 }),
+        ),
+      ),
+    ).toBe('Qwen/Qwen3.7-Flash')
+  })
+
+  it('leaves no empty separators when middle values are absent', () => {
+    expect(
+      textContent(
+        renderMetadata(
+          metadata({
+            model: 'Qwen/Qwen3.7-Flash',
+            session_usage: { estimated_cost_usd: 0 },
+          }),
+        ),
+      ),
+    ).toBe('Qwen/Qwen3.7-Flash · $0.00')
   })
 
   it('uses compact token counts and keeps a fractional percentage', () => {
@@ -108,7 +206,7 @@ describe('ComposerMetadata', () => {
       ),
     )
 
-    expect(text).toBe('8.4K / 128K (6.6%) $0.42')
+    expect(text).toBe('8.4K / 128K (6.6%) · $0.42')
   })
 
   it('shows the cost even when it is zero', () => {
@@ -142,7 +240,7 @@ describe('ComposerMetadata', () => {
     const text = textContent(renderMetadata(fullMetadata))
 
     expect(text).not.toContain('commandcode')
-    expect(text).not.toContain('812')
+    expect(text).not.toContain('10000')
     expect(text).not.toContain('Session')
     expect(text).not.toContain('Balance')
     expect(text).not.toContain('Input')
@@ -227,7 +325,9 @@ describe('Composer metadata placement', () => {
     expect(actions).toBeGreaterThan(field)
     expect(hint).toBeGreaterThan(actions)
     expect(status).toBeGreaterThan(hint)
-    expect(textContent(html)).toContain('Qwen/Qwen3.7-Flash 217.4K / 1M (22%) $0.00')
+    expect(textContent(html)).toContain(
+      'Qwen/Qwen3.7-Flash · 103.4 tok/s · 217.4K / 1M (22%) · $0.00',
+    )
   })
 
   it('renders no status without metadata', () => {

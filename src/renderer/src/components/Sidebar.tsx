@@ -1,7 +1,7 @@
 import { useRef, type KeyboardEvent, type RefObject } from 'react'
 import type { ConnectionStatus, SessionDeletionResult, SessionSummary } from '@shared/protocol'
 import brandBanner from '../assets/hermes-iroh-banner.png'
-import { connectionLabel } from '../connection'
+import { connectionStatusLabel } from '../connection'
 import { cyclePreference, THEME_LABELS, useTheme, type ThemePreference } from '../theme'
 import { SessionList } from './SessionList'
 
@@ -99,6 +99,7 @@ export function Sidebar({
   const toggleLabel = expanded ? 'Collapse sidebar' : 'Expand sidebar'
   const { preference } = useTheme()
   const themeLabel = `Theme: ${THEME_LABELS[preference]}`
+  const statusLabel = connectionStatusLabel(status)
   const drawerRef = useRef<HTMLElement>(null)
   const modal = compact && expanded
 
@@ -208,13 +209,13 @@ export function Sidebar({
             className="sidebar-status"
             role="status"
             aria-live="polite"
-            title={status.message ?? connectionLabel(status.state)}
+            title={status.message ?? statusLabel}
           >
             <span
               className={`status-dot status-dot--${status.state}`}
               aria-hidden="true"
             />
-            <span className="sidebar-status-label">{connectionLabel(status.state)}</span>
+            <span className="sidebar-status-label">{statusLabel}</span>
           </div>
           <div className="sidebar-actions">
             <button

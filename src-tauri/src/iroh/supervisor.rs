@@ -9,6 +9,11 @@ use crate::iroh::client::{ConfigProvider, IrohClient};
 use crate::iroh::retry::RetryPolicy;
 use crate::protocol::{ConnectionState, ConnectionStatus};
 
+#[cfg(not(test))]
+const RTT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const RTT_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
+
 /// Counts consecutive failed attempts for one supervising loop.
 #[derive(Debug, Default)]
 struct Backoff {
@@ -174,8 +179,16 @@ async fn run_loop(
         match status.state {
             ConnectionState::Connected => {
                 backoff.record_connected();
-                if !wait_for_change(&mut statuses, &token).await {
-                    return;
+                tokio::select! {
+                    _ = token.cancelled() => return,
+                    result = statuses.changed() => {
+                        if result.is_err() {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(RTT_REFRESH_INTERVAL) => {
+                        client.refresh_rtt().await;
+                    }
                 }
             }
             ConnectionState::Connecting => {

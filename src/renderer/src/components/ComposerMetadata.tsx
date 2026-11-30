@@ -11,6 +11,10 @@ const COMPACT_NUMBER = new Intl.NumberFormat('en-US', {
 })
 const PERCENT_FORMAT = new Intl.NumberFormat('en-US', { maximumFractionDigits: 1 })
 const USD_FORMAT = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' })
+const THROUGHPUT_FORMAT = new Intl.NumberFormat('en-US', {
+  minimumFractionDigits: 1,
+  maximumFractionDigits: 1,
+})
 
 export const ComposerMetadata = memo(function ComposerMetadata({
   metadata,
@@ -24,7 +28,11 @@ export const ComposerMetadata = memo(function ComposerMetadata({
 export function statusText(metadata: ResponseMetadata): string | undefined {
   const parts: string[] = []
 
-  if (metadata.model) parts.push(metadata.model)
+  if (metadata.model) {
+    parts.push(metadata.model)
+    const throughput = throughputText(metadata)
+    if (throughput) parts.push(throughput)
+  }
 
   const context = contextText(metadata)
   if (context) parts.push(context)
@@ -32,7 +40,17 @@ export function statusText(metadata: ResponseMetadata): string | undefined {
   const cost = metadata.session_usage?.estimated_cost_usd
   if (cost !== undefined) parts.push(USD_FORMAT.format(cost))
 
-  return parts.length > 0 ? parts.join(' ') : undefined
+  return parts.length > 0 ? parts.join(' · ') : undefined
+}
+
+function throughputText(metadata: ResponseMetadata): string | undefined {
+  const outputTokens = metadata.usage?.output_tokens
+  if (outputTokens === undefined || !Number.isFinite(outputTokens) || outputTokens < 0) {
+    return undefined
+  }
+  if (!Number.isFinite(metadata.latency_ms) || metadata.latency_ms <= 0) return undefined
+
+  return `${THROUGHPUT_FORMAT.format(outputTokens / (metadata.latency_ms / 1000))} tok/s`
 }
 
 function contextText(metadata: ResponseMetadata): string | undefined {
