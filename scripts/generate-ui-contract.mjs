@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { buildPresentParameters } from '@assistant-ui/generative-ui/react'
+import { z } from 'zod'
 import { generativeSchemaLibrary } from '../src/renderer/src/generativeRegistry.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -20,7 +20,58 @@ const GUIDANCE = [
   'Never ask a question in prose. Do not treat the legacy `⟨answer⟩` text marker as the UI response protocol.',
 ].join(' ')
 
-const NODE_SCHEMA = buildPresentParameters(generativeSchemaLibrary)
+const COMMON_PROPS = {
+  _key: { anyOf: [{ type: 'string' }, { type: 'number' }] },
+  _action: { $ref: '#/$defs/action' },
+  children: { $ref: '#/$defs/children' },
+}
+
+const COMPONENT_VARIANTS = Object.entries(generativeSchemaLibrary).map(([name, entry]) => {
+  const props = z.toJSONSchema(entry.properties, {
+    target: 'draft-2020-12',
+    io: 'input',
+    reused: 'inline',
+  })
+  const required = ['_type', ...(props.required ?? [])]
+  if (name === 'Form') required.push('_action')
+  const variant = {
+    type: 'object',
+    properties: { ...COMMON_PROPS, _type: { const: name }, ...(props.properties ?? {}) },
+    required: [...new Set(required)],
+    additionalProperties: false,
+  }
+  if (name === 'Button') {
+    variant.anyOf = [
+      { required: ['_action'] },
+      { properties: { submit: { const: true } }, required: ['submit'] },
+    ]
+  }
+  return variant
+})
+
+const SHARED_DEFS = {
+  $defs: {
+    node: { oneOf: COMPONENT_VARIANTS },
+    action: {
+      type: 'object',
+      properties: { type: { const: 'answer' }, value: {} },
+      required: ['type'],
+      additionalProperties: true,
+    },
+    children: {
+      anyOf: [
+        { type: 'string' },
+        { $ref: '#/$defs/node' },
+        {
+          type: 'array',
+          items: { anyOf: [{ type: 'string' }, { $ref: '#/$defs/node' }] },
+        },
+      ],
+    },
+  },
+}
+
+const NODE_ITEMS = { $ref: '#/$defs/node' }
 
 const SCHEMAS = {
   present: {
@@ -31,10 +82,11 @@ const SCHEMAS = {
       type: 'object',
       properties: {
         content: { type: 'string' },
-        components: { type: 'array', minItems: 1, items: NODE_SCHEMA },
+        components: { type: 'array', minItems: 1, items: NODE_ITEMS },
       },
       required: ['components'],
       additionalProperties: false,
+      ...SHARED_DEFS,
     },
   },
   prompt_user: {
@@ -47,10 +99,11 @@ const SCHEMAS = {
         question: { type: 'string' },
         title: { type: 'string' },
         display: { enum: ['inline', 'standalone'] },
-        components: { type: 'array', items: NODE_SCHEMA },
+        components: { type: 'array', items: NODE_ITEMS },
       },
       required: ['question'],
       additionalProperties: true,
+      ...SHARED_DEFS,
     },
   },
   render_spec: {
