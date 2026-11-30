@@ -45,9 +45,21 @@ function componentType(value: Record<string, unknown>): unknown {
   return value._type ?? value.$type ?? (typeof value.component === 'string' ? value.component : undefined)
 }
 
+function serverComponents(value: unknown): unknown[] | null {
+  if (Array.isArray(value)) return value
+  if (typeof value !== 'string') return null
+  try {
+    const parsed: unknown = JSON.parse(value)
+    return Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
 function normalizeServerWrapper(value: Record<string, unknown>): Record<string, unknown> {
+  const components = serverComponents(value.components)
   if (
-    !Array.isArray(value.components) ||
+    !components ||
     componentType(value) !== undefined ||
     'children' in value ||
     (value.content !== undefined && typeof value.content !== 'string')
@@ -56,8 +68,8 @@ function normalizeServerWrapper(value: Record<string, unknown>): Record<string, 
   }
   const children =
     typeof value.content === 'string' && value.content.length > 0
-      ? [{ _type: 'Text', value: value.content }, ...value.components]
-      : [...value.components]
+      ? [{ _type: 'Text', value: value.content }, ...components]
+      : [...components]
   return { children }
 }
 

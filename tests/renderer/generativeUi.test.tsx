@@ -91,6 +91,34 @@ describe('present generative UI', () => {
     expect(container!.querySelector('.generative-ui button')?.textContent).toBe('Continue')
   })
 
+  it('renders a server wrapper whose components arrive as a JSON string', () => {
+    renderPresent({
+      components: JSON.stringify([
+        {
+          _action: { type: 'answer' },
+          _type: 'Form',
+          children: [
+            {
+              _type: 'RadioGroup',
+              label: 'Идея',
+              name: 'idea',
+              options: [
+                { description: 'Первый вариант', label: 'Первая', value: 'one' },
+                { description: 'Второй вариант', label: 'Вторая', value: 'two' },
+              ],
+              required: true,
+            },
+            { _type: 'Button', label: 'Показать', submit: true },
+          ],
+        },
+      ]),
+    })
+
+    expect(container!.querySelector('.generative-ui__fallback')).toBeNull()
+    expect(container!.querySelector('[data-aui="radiogroup"]')).not.toBeNull()
+    expect(container!.querySelector('.generative-ui button')?.textContent).toBe('Показать')
+  })
+
   it('renders the plugin lowercase type and props dialect', () => {
     renderPresent({
       content: 'Choose a result',
