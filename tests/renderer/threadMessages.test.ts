@@ -349,4 +349,43 @@ describe('toThreadMessages', () => {
     }
     expect(second.at(-1)).not.toBe(first.at(-1))
   })
+  it('round-trips bounded UI result, interactions, and spec state', () => {
+    const stored = [
+      message({
+        id: 'assistant-ui',
+        content: 'Choose\n',
+        toolCalls: [
+          {
+            id: 'call-ui',
+            name: 'prompt_user',
+            arguments: { question: 'Continue?' },
+            lineIndex: -1,
+            mode: 'prompt_user',
+            title: 'Choose',
+            display: 'inline',
+            result: { value: 'Yes' },
+            interactions: { entries: [{ type: 'action', payload: { $input: 'Yes' } }] },
+            uiState: { city: 'Paris' },
+          },
+        ],
+      }),
+    ]
+
+    const thread = toThreadMessages(stored)
+    const back = fromThreadMessages(thread)
+
+    expect(back[0]?.toolCalls?.[0]).toMatchObject({
+      id: 'call-ui',
+      name: 'prompt_user',
+      lineIndex: -1,
+      mode: 'prompt_user',
+      title: 'Choose',
+      display: 'inline',
+      result: { value: 'Yes' },
+      interactions: { entries: [{ type: 'action', payload: { $input: 'Yes' } }] },
+      uiState: { city: 'Paris' },
+    })
+    expect(back[0]?.content).toBe('Choose\n')
+  })
+
 })

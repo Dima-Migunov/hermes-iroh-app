@@ -24,6 +24,13 @@ export interface PromptCancelTarget {
   sessionId: string
 }
 
+export interface PromptResponse {
+  requestId: string
+  toolCallId: string
+  responseType: 'answer' | 'spec_validation'
+  payload: Record<string, unknown>
+}
+
 export interface IpcApi {
   getIdentity(): Promise<{ nodeId: string }>
   getConfig(): Promise<ClientConfig>
@@ -41,6 +48,7 @@ export interface IpcApi {
   getNotices(): Promise<AppNotice[]>
   sendPrompt(input: PromptSubmission): Promise<PromptSubmissionResult>
   cancelPrompt(target?: PromptCancelTarget): Promise<boolean>
+  respondToPrompt(input: PromptResponse): Promise<boolean>
   copyText(text: string): Promise<void>
   attachmentSupported(): Promise<boolean>
   attachmentRead(sessionId: string, attachmentId: string): Promise<string>

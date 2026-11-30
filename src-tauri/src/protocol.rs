@@ -3,6 +3,23 @@ use serde_json::{Number, Value};
 
 use crate::errors::ErrorCode;
 
+/// ALPN bytes negotiated with the server (UTF-8 `iroh-channel/2`).
+pub const ALPN_PROTOCOL: &[u8] = b"iroh-channel/2";
+
+/// Hello probe protocol version (`{"type":"hello","protocol":3}`).
+pub const HELLO_PROTOCOL_VERSION: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HelloFrame {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub protocol: u32,
+}
+
+impl HelloFrame {
+    pub const KIND: &'static str = "hello";
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientConfig {
@@ -243,7 +260,7 @@ pub struct StoredError {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolCall {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -252,7 +269,19 @@ pub struct ToolCall {
     pub arguments: Value,
     #[serde(default, skip_serializing_if = "is_false")]
     pub truncated: bool,
-    pub line_index: usize,
+    pub line_index: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<UiToolMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<UiToolDisplay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactions: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_state: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,7 +381,26 @@ pub enum PromptEvent {
         name: String,
         arguments: Value,
         truncated: bool,
-        line_index: usize,
+        line_index: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ui: Option<UiToolMetadata>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ui_request_id: Option<String>,
+    },
+    ToolWait {
+        request_id: String,
+        session_id: String,
+        ui_request_id: String,
+        tool_call_id: String,
+        response_type: UiResponseType,
+    },
+    ToolResult {
+        request_id: String,
+        session_id: String,
+        ui_request_id: String,
+        tool_call_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
     },
     Done {
         request_id: String,
@@ -394,6 +442,96 @@ impl AppNotice {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiToolMode {
+    Present,
+    PromptUser,
+    RenderSpec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UiToolDisplay {
+    Inline,
+    Standalone,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiToolMetadata {
+    pub mode: UiToolMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<UiToolDisplay>,
+}
+
+impl UiToolMetadata {
+    fn from_record(record: &serde_json::Map<String, Value>) -> Option<Self> {
+        let mode = serde_json::from_value::<UiToolMode>(record.get("mode")?.clone()).ok()?;
+        let title = record
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let display = record
+            .get("display")
+            .and_then(|value| serde_json::from_value::<UiToolDisplay>(value.clone()).ok());
+        Some(Self {
+            mode,
+            title,
+            display,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiResponseType {
+    Answer,
+    SpecValidation,
+}
+
+impl UiResponseType {
+    pub fn for_mode(mode: UiToolMode) -> Option<Self> {
+        match mode {
+            UiToolMode::PromptUser => Some(Self::Answer),
+            UiToolMode::RenderSpec => Some(Self::SpecValidation),
+            UiToolMode::Present => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UiResponseFrame {
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub request_id: String,
+    pub tool_call_id: String,
+    pub response_type: UiResponseType,
+    pub payload: Value,
+}
+
+impl UiResponseFrame {
+    pub const KIND: &'static str = "ui_response";
+}
+
+/// Serializes one control frame and enforces the protocol's 256 KiB UI bound.
+pub fn serialize_ui_response(frame: &UiResponseFrame) -> Result<String, crate::errors::AppError> {
+    let mut line = serde_json::to_string(frame).map_err(|_| {
+        crate::errors::AppError::configuration("The UI response could not be encoded.")
+    })?;
+    line.push('\n');
+    if line.len() > MAX_UI_FRAME_BYTES {
+        return Err(crate::errors::AppError::configuration(
+            "The UI response exceeds the 256 KiB limit.",
+        ));
+    }
+    Ok(line)
+}
+
+pub const MAX_UI_FRAME_BYTES: usize = 256 * 1024;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ServerFrame {
     Start {
@@ -407,6 +545,18 @@ pub enum ServerFrame {
         name: String,
         arguments: Value,
         truncated: bool,
+        ui: Option<UiToolMetadata>,
+        ui_request_id: Option<String>,
+    },
+    ToolWait {
+        ui_request_id: String,
+        tool_call_id: String,
+        response_type: UiResponseType,
+    },
+    ToolResult {
+        ui_request_id: String,
+        tool_call_id: String,
+        result: Option<Value>,
     },
     Done {
         metadata: Option<Box<ResponseMetadata>>,
@@ -492,6 +642,33 @@ pub fn serialize_attachment_frames(attachments: &[AttachmentPayload]) -> String 
     frames
 }
 
+fn tool_call_id(record: &serde_json::Map<String, Value>) -> Option<String> {
+    record
+        .get("tool_call_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn ui_request_id(record: &serde_json::Map<String, Value>) -> Option<String> {
+    record
+        .get("request_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+/// Accepts the protocol's `mode` field and the legacy explicit `response_type`.
+fn response_type(record: &serde_json::Map<String, Value>) -> Option<UiResponseType> {
+    if let Some(value) = record.get("response_type").filter(|value| !value.is_null()) {
+        if let Ok(response_type) = serde_json::from_value::<UiResponseType>(value.clone()) {
+            return Some(response_type);
+        }
+    }
+    let mode = serde_json::from_value::<UiToolMode>(record.get("mode")?.clone()).ok()?;
+    UiResponseType::for_mode(mode)
+}
+
 pub fn parse_server_frame(line: &str) -> Result<Option<ServerFrame>, crate::errors::AppError> {
     use crate::errors::AppError;
     use crate::metadata::normalize_response_metadata;
@@ -549,6 +726,40 @@ pub fn parse_server_frame(line: &str) -> Result<Option<ServerFrame>, crate::erro
                     .get("truncated")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                ui: UiToolMetadata::from_record(record),
+                ui_request_id: ui_request_id(record),
+            }))
+        }
+        "tool_wait" => {
+            let Some(tool_call_id) = tool_call_id(record) else {
+                return Ok(None);
+            };
+            let Some(ui_request_id) = ui_request_id(record) else {
+                return Ok(None);
+            };
+            let Some(response_type) = response_type(record) else {
+                return Ok(None);
+            };
+            Ok(Some(ServerFrame::ToolWait {
+                ui_request_id,
+                tool_call_id,
+                response_type,
+            }))
+        }
+        "tool_result" => {
+            let Some(tool_call_id) = tool_call_id(record) else {
+                return Ok(None);
+            };
+            let Some(ui_request_id) = ui_request_id(record) else {
+                return Ok(None);
+            };
+            Ok(Some(ServerFrame::ToolResult {
+                ui_request_id,
+                tool_call_id,
+                result: record
+                    .get("result")
+                    .filter(|value| !value.is_null())
+                    .cloned(),
             }))
         }
         "done" => {
@@ -664,8 +875,25 @@ impl<'a> PromptStateMachine<'a> {
                 name,
                 arguments,
                 truncated,
+                ui,
+                ui_request_id,
             } => {
                 if !self.started {
+                    return;
+                }
+                if ui.is_some() {
+                    // UI calls need no progress line and keep their arrival order.
+                    (self.emit)(PromptEvent::Tool {
+                        request_id: self.request_id.clone(),
+                        session_id: self.expected_session_id.clone(),
+                        id,
+                        name,
+                        arguments,
+                        truncated,
+                        line_index: -1,
+                        ui,
+                        ui_request_id,
+                    });
                     return;
                 }
                 if self.pending_tools.len() >= MAX_PENDING_TOOLS {
@@ -677,6 +905,38 @@ impl<'a> PromptStateMachine<'a> {
                     name,
                     arguments,
                     truncated,
+                });
+            }
+            ServerFrame::ToolWait {
+                ui_request_id,
+                tool_call_id,
+                response_type,
+            } => {
+                if !self.started {
+                    return;
+                }
+                (self.emit)(PromptEvent::ToolWait {
+                    request_id: self.request_id.clone(),
+                    session_id: self.expected_session_id.clone(),
+                    ui_request_id,
+                    tool_call_id,
+                    response_type,
+                });
+            }
+            ServerFrame::ToolResult {
+                ui_request_id,
+                tool_call_id,
+                result,
+            } => {
+                if !self.started {
+                    return;
+                }
+                (self.emit)(PromptEvent::ToolResult {
+                    request_id: self.request_id.clone(),
+                    session_id: self.expected_session_id.clone(),
+                    ui_request_id,
+                    tool_call_id,
+                    result,
                 });
             }
             ServerFrame::Done { metadata } => {
@@ -729,7 +989,9 @@ impl<'a> PromptStateMachine<'a> {
                 name: tool.name,
                 arguments: tool.arguments,
                 truncated: tool.truncated,
-                line_index,
+                line_index: line_index as i64,
+                ui: None,
+                ui_request_id: None,
             });
         }
 
@@ -1065,6 +1327,8 @@ mod tests {
                 name: "web_search".to_owned(),
                 arguments: serde_json::json!({ "query": "rust" }),
                 truncated: true,
+                ui: None,
+                ui_request_id: None,
             }
         );
     }
@@ -1084,6 +1348,8 @@ mod tests {
                 name: "web_search".to_owned(),
                 arguments: serde_json::json!({}),
                 truncated: false,
+                ui: None,
+                ui_request_id: None,
             }
         );
     }
@@ -1170,6 +1436,8 @@ mod tests {
                 PromptEvent::Start { .. } => "start",
                 PromptEvent::Delta { .. } => "delta",
                 PromptEvent::Tool { .. } => "tool",
+                PromptEvent::ToolWait { .. } => "tool_wait",
+                PromptEvent::ToolResult { .. } => "tool_result",
                 PromptEvent::Done { .. } => "done",
                 PromptEvent::Cancelled { .. } => "cancelled",
                 PromptEvent::Error { .. } => "error",
@@ -1458,6 +1726,8 @@ mod tests {
             name: name.to_owned(),
             arguments: serde_json::json!({ "query": name }),
             truncated: false,
+            ui: None,
+            ui_request_id: None,
         }
     }
 
@@ -1483,13 +1753,14 @@ mod tests {
             .collect()
     }
 
-    fn tool_matches(events: &[PromptEvent]) -> Vec<(&str, usize)> {
+    fn tool_matches(events: &[PromptEvent]) -> Vec<(&str, i64)> {
         events
             .iter()
             .filter_map(|event| match event {
                 PromptEvent::Tool {
                     name, line_index, ..
-                } => Some((name.as_str(), *line_index)),
+                } if *line_index >= 0 => Some((name.as_str(), *line_index)),
+                PromptEvent::Tool { .. } => None,
                 _ => None,
             })
             .collect()
@@ -1715,6 +1986,292 @@ mod tests {
         assert_eq!(event_types(&events), vec!["start", "delta", "error"]);
         assert!(tool_matches(&events).is_empty());
         assert_eq!(reconstructed(&events), "partial");
+        assert!(settled);
+    }
+
+    #[test]
+    fn shares_the_alpn2_and_hello3_protocol_constants() {
+        assert_eq!(ALPN_PROTOCOL, b"iroh-channel/2".as_slice());
+        assert_eq!(HELLO_PROTOCOL_VERSION, 3);
+        assert_eq!(
+            serde_json::to_value(HelloFrame {
+                kind: HelloFrame::KIND,
+                protocol: HELLO_PROTOCOL_VERSION,
+            })
+            .expect("serialize"),
+            serde_json::json!({ "type": "hello", "protocol": 3 })
+        );
+    }
+
+    #[test]
+    fn ui_tool_metadata_round_trips_with_snake_case_modes() {
+        let metadata = UiToolMetadata {
+            mode: UiToolMode::PromptUser,
+            title: Some("Pick one".to_owned()),
+            display: Some(UiToolDisplay::Standalone),
+        };
+        let value = serde_json::to_value(&metadata).expect("serialize");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "mode": "prompt_user",
+                "title": "Pick one",
+                "display": "standalone"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<UiToolMetadata>(value).expect("deserialize"),
+            metadata
+        );
+
+        for (mode, name) in [
+            (UiToolMode::Present, "present"),
+            (UiToolMode::PromptUser, "prompt_user"),
+            (UiToolMode::RenderSpec, "render_spec"),
+        ] {
+            let value = serde_json::to_value(mode).expect("mode");
+            assert_eq!(value, serde_json::json!(name));
+            assert_eq!(
+                serde_json::from_value::<UiToolMode>(value).expect("mode"),
+                mode
+            );
+        }
+
+        assert!(serde_json::from_value::<UiToolMode>(serde_json::json!("unknown")).is_err());
+
+        let minimal: UiToolMetadata =
+            serde_json::from_value(serde_json::json!({ "mode": "present" })).expect("minimal");
+        assert_eq!(minimal.title, None);
+        assert_eq!(minimal.display, None);
+    }
+
+    #[test]
+    fn parses_a_tool_frame_with_ui_metadata() {
+        let frame = parse_server_frame(
+            r#"{"type":"tool","id":"call-1","name":"prompt_user","arguments":{},"mode":"prompt_user","title":"Choose","display":"inline","request_id":"ui-1"}"#,
+        )
+        .expect("tool")
+        .expect("frame");
+
+        match frame {
+            ServerFrame::Tool {
+                ui, ui_request_id, ..
+            } => {
+                assert_eq!(
+                    ui,
+                    Some(UiToolMetadata {
+                        mode: UiToolMode::PromptUser,
+                        title: Some("Choose".to_owned()),
+                        display: Some(UiToolDisplay::Inline),
+                    })
+                );
+                assert_eq!(ui_request_id.as_deref(), Some("ui-1"));
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drops_malformed_ui_metadata_but_keeps_the_tool_frame() {
+        for (mode, display) in [
+            (r#""present""#, None),
+            (r#""unknown""#, None),
+            ("5", None),
+            (r#""present""#, Some("popup")),
+        ] {
+            let line = match display {
+                Some(display) => format!(
+                    r#"{{"type":"tool","name":"prompt_user","arguments":{{}},"mode":{mode},"display":"{display}"}}"#
+                ),
+                None => format!(
+                    r#"{{"type":"tool","name":"prompt_user","arguments":{{}},"mode":{mode}}}"#
+                ),
+            };
+            match parse_server_frame(&line).expect("tool").expect("frame") {
+                ServerFrame::Tool { ui, .. } => {
+                    if mode == r#""present""# {
+                        let ui = ui.expect("present mode");
+                        assert_eq!(ui.mode, UiToolMode::Present);
+                        assert_eq!(ui.display, None, "invalid display is dropped: {line}");
+                    } else {
+                        assert_eq!(ui, None, "line: {line}");
+                    }
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parses_tool_wait_and_tool_result_frames() {
+        let wait = parse_server_frame(
+            r#"{"type":"tool_wait","request_id":"ui-1","tool_call_id":"call-1","mode":"prompt_user"}"#,
+        )
+        .expect("tool_wait")
+        .expect("frame");
+        assert_eq!(
+            wait,
+            ServerFrame::ToolWait {
+                ui_request_id: "ui-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                response_type: UiResponseType::Answer,
+            }
+        );
+
+        let explicit = parse_server_frame(
+            r#"{"type":"tool_wait","request_id":"ui-1","tool_call_id":"call-1","response_type":"spec_validation"}"#,
+        )
+        .expect("tool_wait")
+        .expect("frame");
+        assert_eq!(
+            explicit,
+            ServerFrame::ToolWait {
+                ui_request_id: "ui-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                response_type: UiResponseType::SpecValidation,
+            }
+        );
+
+        let result = parse_server_frame(
+            r#"{"type":"tool_result","request_id":"ui-1","tool_call_id":"call-1","result":{"value":"yes"}}"#,
+        )
+        .expect("tool_result")
+        .expect("frame");
+        assert_eq!(
+            result,
+            ServerFrame::ToolResult {
+                ui_request_id: "ui-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                result: Some(serde_json::json!({ "value": "yes" })),
+            }
+        );
+
+        let bare_result = parse_server_frame(
+            r#"{"type":"tool_result","request_id":"ui-1","tool_call_id":"call-1"}"#,
+        )
+        .expect("tool_result")
+        .expect("frame");
+        assert_eq!(
+            bare_result,
+            ServerFrame::ToolResult {
+                ui_request_id: "ui-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                result: None,
+            }
+        );
+    }
+
+    #[test]
+    fn ignores_malformed_tool_wait_and_tool_result_frames() {
+        for line in [
+            r#"{"type":"tool_wait"}"#,
+            r#"{"type":"tool_wait","request_id":"ui-1","tool_call_id":""}"#,
+            r#"{"type":"tool_wait","request_id":"ui-1","tool_call_id":5,"mode":"prompt_user"}"#,
+            r#"{"type":"tool_wait","request_id":"ui-1","tool_call_id":"c"}"#,
+            r#"{"type":"tool_wait","tool_call_id":"c","mode":"prompt_user"}"#,
+            r#"{"type":"tool_wait","request_id":"ui-1","tool_call_id":"c","mode":"unknown"}"#,
+            r#"{"type":"tool_result"}"#,
+            r#"{"type":"tool_result","request_id":"ui-1","tool_call_id":null}"#,
+            r#"{"type":"tool_result","tool_call_id":"c"}"#,
+        ] {
+            assert!(
+                parse_server_frame(line).expect("usable JSON").is_none(),
+                "expected malformed frame to be ignored: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_wait_and_tool_result_do_not_complete_the_turn() {
+        let (events, settled) = run(|machine| {
+            start(machine);
+            machine.handle_frame(ServerFrame::ToolWait {
+                ui_request_id: "ui-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                response_type: UiResponseType::Answer,
+            });
+            delta(machine, "hello");
+            machine.handle_frame(ServerFrame::ToolResult {
+                ui_request_id: "ui-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                result: Some(serde_json::json!({ "value": "yes" })),
+            });
+            machine.handle_frame(ServerFrame::Done { metadata: None });
+        });
+
+        assert_eq!(
+            event_types(&events),
+            vec!["start", "tool_wait", "delta", "tool_result", "done"]
+        );
+        assert_eq!(reconstructed(&events), "hello");
+        assert!(settled);
+    }
+
+    #[test]
+    fn serializes_a_ui_response_control_frame() {
+        let frame = UiResponseFrame {
+            kind: UiResponseFrame::KIND,
+            request_id: "req-1".to_owned(),
+            tool_call_id: "call-1".to_owned(),
+            response_type: UiResponseType::Answer,
+            payload: serde_json::json!({ "value": "yes" }),
+        };
+        let value = serde_json::to_value(&frame).expect("serialize");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "ui_response",
+                "request_id": "req-1",
+                "tool_call_id": "call-1",
+                "response_type": "answer",
+                "payload": { "value": "yes" }
+            })
+        );
+
+        let validation = serde_json::to_value(UiResponseType::SpecValidation).expect("mode");
+        assert_eq!(validation, serde_json::json!("spec_validation"));
+    }
+    #[test]
+    fn emits_ui_tool_frames_unbound_and_in_arrival_order() {
+        let (events, settled) = run(|machine| {
+            start(machine);
+            machine.handle_frame(ServerFrame::Tool {
+                id: Some("call-ui".to_owned()),
+                name: "prompt_user".to_owned(),
+                arguments: serde_json::json!({ "question": "Continue?" }),
+                truncated: false,
+                ui: Some(UiToolMetadata {
+                    mode: UiToolMode::PromptUser,
+                    title: Some("Choose".to_owned()),
+                    display: Some(UiToolDisplay::Inline),
+                }),
+                ui_request_id: Some("ui-1".to_owned()),
+            });
+            machine.handle_frame(tool("web_search"));
+            delta(machine, "Running a search\n");
+            machine.handle_frame(ServerFrame::Done { metadata: None });
+        });
+
+        assert_eq!(
+            event_types(&events),
+            vec!["start", "tool", "tool", "delta", "done"]
+        );
+        match &events[1] {
+            PromptEvent::Tool {
+                name,
+                line_index,
+                ui,
+                ui_request_id,
+                ..
+            } => {
+                assert_eq!(name, "prompt_user");
+                assert_eq!(*line_index, -1);
+                assert_eq!(ui.as_ref().map(|ui| ui.mode), Some(UiToolMode::PromptUser));
+                assert_eq!(ui_request_id.as_deref(), Some("ui-1"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        assert_eq!(tool_matches(&events), vec![("web_search", 0)]);
         assert!(settled);
     }
 }

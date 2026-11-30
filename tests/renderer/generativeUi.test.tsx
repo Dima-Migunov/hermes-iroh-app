@@ -3,10 +3,16 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StoredMessage, ToolCall } from '@shared/protocol'
 import { MessageItem } from '@renderer/components/MessageItem'
+import { createGenerativeLibrary, createGenerativeToolkit } from '@renderer/generativeUi'
+import { z } from 'zod'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
 const noop = async (): Promise<void> => undefined
+const { toolkit } = createGenerativeToolkit({
+  respond: async () => true,
+  recordResult: () => undefined,
+})
 let root: Root | null = null
 let container: HTMLDivElement | null = null
 
@@ -40,7 +46,7 @@ function renderPresent(
     toolCalls: [call],
   }
   act(() => {
-    root?.render(<MessageItem message={message} onCopy={noop} />)
+    root?.render(<MessageItem message={message} toolkit={toolkit} onCopy={noop} />)
   })
 }
 
@@ -228,7 +234,7 @@ describe('present generative UI', () => {
       _type: 'Card',
       children: [
         { _type: 'Text', value: 'before' },
-        { _type: 'Map', center: { lat: 1, lng: 2 } },
+        { _type: 'UnknownThing', title: 'nope' },
         { _type: 'Text', value: 'after' },
       ],
     })
@@ -261,5 +267,130 @@ describe('present generative UI', () => {
       'size or nesting limit',
     )
     expect(container!.querySelector('[data-aui="text"]')).toBeNull()
+  })
+
+  it('renders a prompt_user card and disables it after an answer', () => {
+    const call: ToolCall = {
+      id: 'prompt-1',
+      name: 'prompt_user',
+      mode: 'prompt_user',
+      arguments: {
+        question: 'Continue?',
+        components: [
+          { _type: 'Button', label: 'Yes', _action: { type: 'answer', value: 'Yes' } },
+        ],
+      },
+      lineIndex: -1,
+      result: { value: 'Yes' },
+    }
+    const message: StoredMessage = {
+      id: 'assistant-1',
+      role: 'assistant',
+      content: '',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      status: 'complete',
+      toolCalls: [call],
+    }
+    if (!root) {
+      container = document.createElement('div')
+      document.body.append(container)
+      root = createRoot(container)
+    }
+    act(() => {
+      root?.render(<MessageItem message={message} toolkit={toolkit} onCopy={noop} />)
+    })
+
+    expect(container!.querySelector('.generative-ui')?.textContent).toContain('Continue?')
+    expect(container!.querySelector('[data-aui="answered"]')).not.toBeNull()
+    expect(container!.textContent).toContain('Answered: Yes')
+    const button = container!.querySelector<HTMLButtonElement>('button[data-aui="button"]')!
+    expect(button.closest('fieldset')?.disabled).toBe(true)
+  })
+
+  it('renders a registered custom component and contains an unregistered one', () => {
+    const library = createGenerativeLibrary({
+      Rating: {
+        description: 'A rating value.',
+        properties: z.object({ score: z.number() }),
+        render: ({ score }) => <strong data-aui="rating">{score}</strong>,
+      },
+    })
+    const { toolkit: customToolkit } = createGenerativeToolkit({
+      library,
+      respond: async () => true,
+      recordResult: () => undefined,
+    })
+    const message: StoredMessage = {
+      id: 'assistant-1',
+      role: 'assistant',
+      content: '',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      status: 'complete',
+      toolCalls: [
+        {
+          id: 'present-1',
+          name: 'present',
+          arguments: {
+            components: [
+              { _type: 'Rating', score: 5 },
+              { _type: 'Unregistered', label: 'gone' },
+            ],
+          },
+          lineIndex: -1,
+        },
+      ],
+    }
+    if (!root) {
+      container = document.createElement('div')
+      document.body.append(container)
+      root = createRoot(container)
+    }
+    act(() => {
+      root?.render(
+        <MessageItem message={message} toolkit={customToolkit} onCopy={noop} />,
+      )
+    })
+
+    expect(container!.querySelector('[data-aui="rating"]')?.textContent).toBe('5')
+    expect(container!.querySelector('.generative-ui__fallback')?.textContent).toContain(
+      'unsupported component',
+    )
+    expect(container!.textContent).not.toContain('gone')
+  })
+
+  it('does not leave an unanswered restored prompt interactive', () => {
+    const message: StoredMessage = {
+      id: 'assistant-1',
+      role: 'assistant',
+      content: '',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      status: 'complete',
+      toolCalls: [
+        {
+          id: 'prompt-1',
+          name: 'prompt_user',
+          mode: 'prompt_user',
+          arguments: {
+            question: 'Continue?',
+            components: [
+              { _type: 'Button', label: 'Yes', _action: { type: 'answer', value: 'Yes' } },
+            ],
+          },
+          lineIndex: -1,
+        },
+      ],
+    }
+    if (!root) {
+      container = document.createElement('div')
+      document.body.append(container)
+      root = createRoot(container)
+    }
+    act(() => {
+      root?.render(<MessageItem message={message} toolkit={toolkit} onCopy={noop} />)
+    })
+
+    const button = container!.querySelector<HTMLButtonElement>('button[data-aui="button"]')!
+    expect(button.closest('fieldset')?.disabled).toBe(true)
+    expect(container!.textContent).toContain('no longer available')
   })
 })

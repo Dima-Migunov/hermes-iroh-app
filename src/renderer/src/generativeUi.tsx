@@ -1,0 +1,509 @@
+import {
+  Suspense,
+  createContext,
+  createElement,
+  lazy,
+  useContext,
+  type ComponentType,
+  type ReactNode,
+} from 'react'
+import ReactMarkdown, { type Options as MarkdownOptions } from 'react-markdown'
+import rehypeHighlight from 'rehype-highlight'
+import rehypeSanitize from 'rehype-sanitize'
+import remarkBreaks from 'remark-breaks'
+import remarkGfm from 'remark-gfm'
+import {
+  JSONGenerativeUI,
+  createActionRegistry,
+  type GenerativeUILibrary,
+} from '@assistant-ui/generative-ui/react'
+import { generativeSchemaLibrary } from './generativeRegistry'
+import type { ToolDefinition } from '@assistant-ui/react'
+
+const LazySpecTool = lazy(() => import('./spec/SpecTool'))
+
+/** Tool call ids whose controls can still reach the active request. */
+export const GenerativeUiAvailabilityContext = createContext<ReadonlySet<string> | null>(null)
+
+const REMARK_PLUGINS: MarkdownOptions['remarkPlugins'] = [remarkGfm, remarkBreaks]
+const REHYPE_PLUGINS: MarkdownOptions['rehypePlugins'] = [rehypeSanitize, rehypeHighlight]
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function SanitizedMarkdown({ value }: { value?: unknown; children?: ReactNode }) {
+  if (typeof value !== 'string') return null
+  return (
+    <div className="markdown" data-aui="markdown">
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
+        {value}
+      </ReactMarkdown>
+    </div>
+  )
+}
+
+function OfflineImage({ src, alt }: { src?: unknown; alt?: unknown }) {
+  if (typeof src !== 'string' || !/^data:image\//i.test(src)) {
+    return typeof alt === 'string' ? <span data-aui="image-alt">{alt}</span> : null
+  }
+  return <img data-aui="image" src={src} alt={typeof alt === 'string' ? alt : ''} />
+}
+
+function OfflineMap({ places }: { places?: unknown }) {
+  if (!Array.isArray(places)) return null
+  return (
+    <ol data-aui="map">
+      {places.flatMap((place, index) => {
+        if (!isRecord(place) || typeof place.label !== 'string') return []
+        return [
+          <li key={index} data-aui="map-place">
+            <span data-aui="map-place-label">{place.label}</span>
+            {typeof place.detail === 'string' ? (
+              <div data-aui="map-place-detail">{place.detail}</div>
+            ) : null}
+            {typeof place.lat === 'number' && typeof place.lng === 'number' ? (
+              <div data-aui="map-place-coordinates">
+                {place.lat}, {place.lng}
+              </div>
+            ) : null}
+          </li>,
+        ]
+      })}
+    </ol>
+  )
+}
+
+/**
+ * Builds the component allowlist. Entries may override a default or add a
+ * custom component; any type outside the result is never rendered.
+ */
+export function createGenerativeLibrary(
+  custom: GenerativeUILibrary = {},
+): GenerativeUILibrary {
+  return {
+    ...generativeSchemaLibrary,
+    Markdown: {
+      ...generativeSchemaLibrary.Markdown!,
+      render: ({ value }) => <SanitizedMarkdown value={value} />,
+    },
+    Image: {
+      ...generativeSchemaLibrary.Image!,
+      render: ({ src, alt }) => <OfflineImage src={src} alt={alt} />,
+    },
+    Map: {
+      ...generativeSchemaLibrary.Map!,
+      render: ({ places }) => <OfflineMap places={places} />,
+    },
+    Table: {
+      ...generativeSchemaLibrary.Table!,
+      render: (props) => (
+        <div className="generative-ui__table-wrap">
+          {generativeSchemaLibrary.Table!.render(props)}
+        </div>
+      ),
+    },
+    ...custom,
+  }
+}
+
+/** The default offline-safe vocabulary the model renders against. */
+export const generativeLibrary = createGenerativeLibrary()
+
+function componentType(value: Record<string, unknown>): unknown {
+  return value._type ?? value.$type ?? (typeof value.component === 'string' ? value.component : undefined)
+}
+
+function serverComponents(value: unknown): unknown[] | null {
+  if (Array.isArray(value)) return value
+  if (typeof value !== 'string') return null
+  try {
+    const parsed: unknown = JSON.parse(value)
+    return Array.isArray(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+/** Accepts the plugin's `{content, components}` wrapper and legacy dialects. */
+export function normalizeGenerativePayload(value: unknown): unknown {
+  if (!isRecord(value)) return value
+  const components = serverComponents(value.components)
+  if (
+    !components ||
+    componentType(value) !== undefined ||
+    'children' in value ||
+    (value.content !== undefined && typeof value.content !== 'string')
+  ) {
+    return value
+  }
+  const text =
+    typeof value.content === 'string'
+      ? value.content
+      : typeof value.question === 'string'
+        ? value.question
+        : undefined
+  return {
+    children: text ? [{ _type: 'Text', value: text }, ...components] : [...components],
+  }
+}
+
+const MAX_UI_BYTES = 256 * 1024
+const MAX_UI_DEPTH = 32
+
+type UnavailableReason = 'truncated' | 'invalid' | 'oversized' | 'unsupported' | 'rendering'
+
+const FALLBACK_REASONS: Record<UnavailableReason, string> = {
+  truncated: 'the payload was truncated',
+  invalid: 'the payload is invalid',
+  oversized: 'the payload exceeds the size or nesting limit',
+  unsupported: 'it contains an unsupported component',
+  rendering: 'rendering failed',
+}
+
+function GenerativeFallback({ reason }: { reason: UnavailableReason }) {
+  return (
+    <p className="generative-ui__fallback" role="note">
+      Interactive block unavailable: {FALLBACK_REASONS[reason]}.
+    </p>
+  )
+}
+
+const COMPONENT_TYPES = new Map(
+  Object.keys(generativeLibrary).map((name) => [name.toLowerCase(), name]),
+)
+
+function normalizeNodes(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeNodes)
+  if (!isRecord(value)) return value
+
+  const props = isRecord(value.props) ? value.props : {}
+  const normalized: Record<string, unknown> = { ...props }
+  for (const [key, child] of Object.entries(value)) {
+    if (['_type', '$type', 'component', 'type', 'props', 'children'].includes(key)) continue
+    normalized[key] = child
+  }
+
+  const type = componentType(value) ?? value.type
+  if (type !== undefined) {
+    normalized._type =
+      typeof type === 'string' ? (COMPONENT_TYPES.get(type.toLowerCase()) ?? type) : type
+  }
+  const children = 'children' in value ? value.children : props.children
+  if (children !== undefined) normalized.children = normalizeNodes(children)
+  if (normalized._type === 'Text' && typeof value.content === 'string' && !('value' in normalized)) {
+    normalized.value = value.content
+  }
+  return normalized
+}
+
+function validateShape(value: unknown): UnavailableReason | null {
+  const stack: Array<{ value: unknown; depth: number }> = [{ value, depth: 0 }]
+  while (stack.length > 0) {
+    const item = stack.pop()!
+    if (item.depth > MAX_UI_DEPTH) return 'oversized'
+    if (Array.isArray(item.value)) {
+      for (const child of item.value) stack.push({ value: child, depth: item.depth + 1 })
+      continue
+    }
+    if (isRecord(item.value)) {
+      const type = componentType(item.value)
+      if (type !== undefined && typeof type !== 'string') return 'invalid'
+      for (const child of Object.values(item.value)) {
+        stack.push({ value: child, depth: item.depth + 1 })
+      }
+      continue
+    }
+    if (
+      item.value !== null &&
+      typeof item.value !== 'string' &&
+      typeof item.value !== 'boolean' &&
+      !(typeof item.value === 'number' && Number.isFinite(item.value))
+    ) {
+      return 'invalid'
+    }
+  }
+  return null
+}
+
+function hasRenderableComponent(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasRenderableComponent)
+  if (!isRecord(value)) return false
+  const type = componentType(value)
+  if (typeof type === 'string' && Object.prototype.hasOwnProperty.call(generativeLibrary, type)) {
+    return true
+  }
+  return 'children' in value && hasRenderableComponent(value.children)
+}
+
+type PreparedGenerativePayload =
+  | { status: 'ready'; node: unknown; unsupported: boolean }
+  | { status: 'unavailable'; reason: UnavailableReason }
+
+export function prepareGenerativePayload(
+  value: unknown,
+  truncated: boolean,
+): PreparedGenerativePayload {
+  try {
+    if (truncated) return { status: 'unavailable', reason: 'truncated' }
+    if (!isRecord(value)) return { status: 'unavailable', reason: 'invalid' }
+    const wrapped = normalizeGenerativePayload(value)
+    const node = normalizeNodes(wrapped)
+    const shapeFailure = validateShape(node)
+    if (shapeFailure) return { status: 'unavailable', reason: shapeFailure }
+    const encoded = JSON.stringify(node)
+    if (typeof encoded !== 'string') return { status: 'unavailable', reason: 'invalid' }
+    if (new TextEncoder().encode(encoded).byteLength > MAX_UI_BYTES) {
+      return { status: 'unavailable', reason: 'oversized' }
+    }
+    if (!hasRenderableComponent(node) && !containsUnknownComponent(node)) {
+      return { status: 'unavailable', reason: 'invalid' }
+    }
+    return { status: 'ready', node, unsupported: containsUnknownComponent(node) }
+  } catch {
+    return { status: 'unavailable', reason: 'invalid' }
+  }
+}
+
+function containsUnknownComponent(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(containsUnknownComponent)
+  if (!isRecord(value)) return false
+  const type = componentType(value)
+  if (
+    typeof type === 'string' &&
+    !Object.prototype.hasOwnProperty.call(generativeLibrary, type)
+  ) {
+    return true
+  }
+  return 'children' in value && containsUnknownComponent(value.children)
+}
+
+function lastRecordedState(interactions: unknown): Record<string, unknown> | undefined {
+  const entries = (interactions as { entries?: unknown } | undefined)?.entries
+  if (!Array.isArray(entries)) return undefined
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index]
+    if (!isRecord(entry) || entry.type !== 'state' || !isRecord(entry.payload)) continue
+    return entry.payload
+  }
+  return undefined
+}
+
+function answerSummary(result: unknown): string | undefined {
+  if (!isRecord(result)) return undefined
+  if (!Object.hasOwn(result, 'value')) return undefined
+  const value = result.value
+  if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
+    return String(value)
+  }
+  if (value === null) return 'none'
+  if (Array.isArray(value)) return value.map(String).join(', ')
+  if (isRecord(value)) {
+    return Object.entries(value)
+      .map(([key, entry]) => `${key}: ${String(entry)}`)
+      .join(' · ')
+  }
+  return undefined
+}
+
+function GenerativeFrame({
+  title,
+  display,
+  result,
+  children,
+}: {
+  title?: unknown
+  display?: unknown
+  result?: unknown
+  children: ReactNode
+}) {
+  return (
+    <div
+      className={
+        display === 'standalone' ? 'generative-ui generative-ui--standalone' : 'generative-ui'
+      }
+      data-display={display === 'standalone' ? 'standalone' : 'inline'}
+    >
+      {typeof title === 'string' && title.length > 0 ? (
+        <p className="generative-ui__title">{title}</p>
+      ) : null}
+      {children}
+      {result !== undefined && answerSummary(result) ? (
+        <p className="generative-ui__answer" role="note">
+          Answered: {answerSummary(result)}
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
+export interface GenerativeToolkitOptions {
+  library?: GenerativeUILibrary
+  respond(
+    toolCallId: string,
+    responseType: 'answer' | 'spec_validation',
+    payload: Record<string, unknown>,
+  ): Promise<boolean>
+  recordResult(toolCallId: string, result: unknown): void
+}
+
+export function createGenerativeToolkit(options: GenerativeToolkitOptions): {
+  toolkit: Record<string, ToolDefinition>
+  dispose(): void
+} {
+  let activeToolCallId: string | null = null
+  const submitted = new Set<string>()
+  const library = options.library ?? generativeLibrary
+  const presentGenerative = new JSONGenerativeUI({ library })
+  const promptGenerative = new JSONGenerativeUI({
+    library,
+    actions: createActionRegistry({
+      answer: async ({ payload }) => {
+        const toolCallId = activeToolCallId
+        if (!toolCallId || submitted.has(toolCallId)) return undefined
+        submitted.add(toolCallId)
+        const value = Object.hasOwn(payload, '$input') ? payload.$input : payload.value
+        const body = { value: value === undefined ? null : value }
+        try {
+          if (!(await options.respond(toolCallId, 'answer', body))) {
+            submitted.delete(toolCallId)
+            return undefined
+          }
+          options.recordResult(toolCallId, body)
+          return body
+        } catch (error) {
+          submitted.delete(toolCallId)
+          throw error
+        }
+      },
+    }),
+  })
+
+  const present = presentGenerative.present()
+  const promptUser = promptGenerative.promptUser()
+  const renderPresent = present.render
+  const renderPrompt = promptUser.render
+  const toolkit: Record<string, ToolDefinition> = {
+    present: {
+      ...(present as unknown as ToolDefinition),
+      render: (props) => {
+        const prepared = prepareGenerativePayload(
+          props.args,
+          props.providerMetadata?.hermes?.truncated === true,
+        )
+        return (
+          <GenerativeFrame title={props.args.title} display={props.args.display}>
+            {prepared.status === 'unavailable' ? (
+              <GenerativeFallback reason={prepared.reason} />
+            ) : (
+              <>
+                {createElement(renderPresent as ComponentType<any>, {
+                  ...props,
+                  args: prepared.node,
+                })}
+                {prepared.unsupported ? <GenerativeFallback reason="unsupported" /> : null}
+              </>
+            )}
+          </GenerativeFrame>
+        )
+      },
+    },
+    render_spec: {
+      type: 'frontend',
+      description: 'Render a validated stateful spec and return validation feedback.',
+      parameters: {
+        type: 'object',
+        properties: {
+          spec: { type: 'object' },
+          patches: { type: 'array', items: { type: 'object' } },
+          title: { type: 'string' },
+          display: { enum: ['inline', 'standalone'] },
+        },
+        anyOf: [{ required: ['spec'] }, { required: ['patches'] }],
+        additionalProperties: false,
+      },
+      render: (props: any) => {
+        const availability = useContext(GenerativeUiAvailabilityContext)
+        const active =
+          (availability === null || availability.has(props.toolCallId)) &&
+          props.result === undefined
+        return (
+          <GenerativeFrame title={props.args.title} display={props.args.display}>
+            <Suspense
+              fallback={
+                <p className="generative-ui__pending" role="note">
+                  Rendering spec…
+                </p>
+              }
+            >
+              <LazySpecTool
+                toolCallId={props.toolCallId}
+                args={props.args}
+                active={active}
+                initialState={
+                  lastRecordedState(props.unstable_interactions) ??
+                  (isRecord(props.providerMetadata?.hermes?.uiState)
+                    ? (props.providerMetadata.hermes.uiState as Record<string, unknown>)
+                    : undefined)
+                }
+                respond={options.respond}
+                recordResult={options.recordResult}
+                recordInteraction={props.unstable_recordInteraction}
+              />
+            </Suspense>
+            {!active && props.result === undefined ? (
+              <p className="generative-ui__note" role="note">
+                This spec is no longer active.
+              </p>
+            ) : null}
+          </GenerativeFrame>
+        )
+      },
+    },
+    prompt_user: {
+      ...(promptUser as unknown as ToolDefinition),
+      render: (props) => {
+        const availability = useContext(GenerativeUiAvailabilityContext)
+        const interactive = availability === null || availability.has(props.toolCallId)
+        if (interactive) activeToolCallId = props.toolCallId
+        const prepared = prepareGenerativePayload(
+          props.args,
+          props.providerMetadata?.hermes?.truncated === true,
+        )
+        const content =
+          prepared.status === 'unavailable' ? (
+            <GenerativeFallback reason={prepared.reason} />
+          ) : (
+            <>
+              {createElement(renderPrompt as ComponentType<any>, {
+                ...props,
+                args: prepared.node,
+              })}
+              {prepared.unsupported ? <GenerativeFallback reason="unsupported" /> : null}
+            </>
+          )
+        return (
+          <GenerativeFrame
+            title={props.args.title}
+            display={props.args.display}
+            result={props.result}
+          >
+            {interactive || props.result !== undefined ? (
+              content
+            ) : (
+              <>
+                <fieldset className="generative-ui__controls" disabled>
+                  {content}
+                </fieldset>
+                <p className="generative-ui__note" role="note">
+                  This prompt is no longer available.
+                </p>
+              </>
+            )}
+          </GenerativeFrame>
+        )
+      },
+    },
+  }
+  return { toolkit, dispose: () => {} }
+}

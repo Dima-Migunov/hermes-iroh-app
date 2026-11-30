@@ -13,7 +13,7 @@ use serde_json::Value;
 use crate::metadata::normalize_response_metadata;
 use crate::protocol::{
     MessageRole, MessageStatus, SessionSummary, StoredAttachment, StoredError, StoredMessage,
-    ToolCall,
+    ToolCall, UiToolDisplay, UiToolMode,
 };
 use crate::storage::atomic_file::write_file_atomic;
 
@@ -514,6 +514,13 @@ fn normalize_stored_message(value: &Value) -> StoredMessage {
 }
 
 const TOOL_CALL_LIMIT: usize = 64;
+const MAX_UI_METADATA_BYTES: usize = 256 * 1024;
+
+fn bounded_ui_value(record: &serde_json::Map<String, Value>, key: &str) -> Option<Value> {
+    let value = record.get(key)?;
+    let encoded = serde_json::to_vec(value).ok()?;
+    (encoded.len() <= MAX_UI_METADATA_BYTES).then(|| value.clone())
+}
 
 fn normalize_tool_calls(value: &Value) -> Option<Vec<ToolCall>> {
     let entries = value.as_array()?;
@@ -537,8 +544,15 @@ fn normalize_tool_calls(value: &Value) -> Option<Vec<ToolCall>> {
         };
         let Some(line_index) = record
             .get("lineIndex")
-            .and_then(Value::as_u64)
-            .and_then(|value| usize::try_from(value).ok())
+            .and_then(Value::as_i64)
+            .filter(|value| {
+                *value >= 0
+                    || (*value == -1
+                        && (matches!(
+                            record.get("mode").and_then(Value::as_str),
+                            Some("present" | "prompt_user" | "render_spec")
+                        ) || matches!(name, "present" | "prompt_user" | "render_spec")))
+            })
         else {
             continue;
         };
@@ -552,6 +566,20 @@ fn normalize_tool_calls(value: &Value) -> Option<Vec<ToolCall>> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             line_index,
+            mode: record
+                .get("mode")
+                .and_then(|value| serde_json::from_value::<UiToolMode>(value.clone()).ok()),
+            title: record
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|value| value.chars().count() <= 200)
+                .map(str::to_owned),
+            display: record
+                .get("display")
+                .and_then(|value| serde_json::from_value::<UiToolDisplay>(value.clone()).ok()),
+            result: bounded_ui_value(record, "result"),
+            interactions: bounded_ui_value(record, "interactions"),
+            ui_state: bounded_ui_value(record, "uiState"),
         });
     }
 
@@ -1020,6 +1048,7 @@ mod tests {
                 arguments: json!({ "query": "docs", "nested": { "depth": 2 } }),
                 truncated: true,
                 line_index: 0,
+                ..Default::default()
             },
             ToolCall {
                 id: None,
@@ -1027,6 +1056,7 @@ mod tests {
                 arguments: json!({ "path": "README.md" }),
                 truncated: false,
                 line_index: 3,
+                ..Default::default()
             },
         ]);
 
@@ -1224,5 +1254,76 @@ mod tests {
 
         assert!(loaded.index.sessions.is_empty());
         assert!(loaded.index.active_session_id.is_none());
+    }
+    #[test]
+    fn round_trips_optional_ui_tool_call_metadata() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        let mut assistant = message("message-1");
+        assistant.tool_calls = Some(vec![ToolCall {
+            id: Some("call-ui".to_owned()),
+            name: "prompt_user".to_owned(),
+            arguments: json!({ "question": "Continue?" }),
+            truncated: false,
+            line_index: -1,
+            mode: Some(UiToolMode::PromptUser),
+            title: Some("Choose".to_owned()),
+            display: Some(UiToolDisplay::Standalone),
+            result: Some(json!({ "value": "Yes" })),
+            interactions: Some(
+                json!({ "entries": [{ "type": "action", "payload": { "$input": "Yes" } }] }),
+            ),
+            ui_state: Some(json!({ "city": "Paris" })),
+        }]);
+
+        store
+            .save_session("session-1", std::slice::from_ref(&assistant))
+            .expect("save");
+        let loaded = store.load_session("session-1");
+        assert_eq!(loaded.messages, vec![assistant]);
+        assert!(loaded.warning.is_none());
+    }
+
+    #[test]
+    fn ignores_malformed_or_oversized_optional_ui_metadata() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        fs::write(
+            store.session_path("session-1"),
+            json!({
+                "version": 1,
+                "sessionId": "session-1",
+                "messages": [{
+                    "id": "m1",
+                    "role": "assistant",
+                    "content": "answer",
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                    "status": "complete",
+                    "toolCalls": [{
+                        "name": "prompt_user",
+                        "arguments": {},
+                        "lineIndex": -1,
+                        "mode": "unknown",
+                        "title": 42,
+                        "display": "popup",
+                        "result": { "value": "x".repeat(300 * 1024) },
+                        "interactions": "not-an-object",
+                        "uiState": []
+                    }]
+                }]
+            })
+            .to_string(),
+        )
+        .expect("seed");
+
+        let loaded = store.load_session("session-1");
+        assert!(loaded.warning.is_none());
+        let call = &loaded.messages[0].tool_calls.as_ref().expect("call")[0];
+        assert_eq!(call.mode, None);
+        assert_eq!(call.title, None);
+        assert_eq!(call.display, None);
+        assert_eq!(call.result, None);
+        assert_eq!(call.interactions, Some(json!("not-an-object")));
+        assert_eq!(call.ui_state, Some(json!([])));
     }
 }

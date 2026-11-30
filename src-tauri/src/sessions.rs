@@ -786,6 +786,33 @@ impl SessionStore {
         schedule_save(&mut inner, &self.inner, session_id);
     }
 
+    pub async fn set_tool_result(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        tool_call_id: &str,
+        result: serde_json::Value,
+    ) {
+        let mut inner = self.inner.lock().await;
+        let Some(messages) = inner.messages.get_mut(session_id) else {
+            return;
+        };
+        let Some(message) = messages.iter_mut().find(|message| message.id == message_id) else {
+            return;
+        };
+        let Some(call) = message.tool_calls.as_mut().and_then(|calls| {
+            calls
+                .iter_mut()
+                .find(|call| call.id.as_deref() == Some(tool_call_id))
+        }) else {
+            return;
+        };
+        call.result = Some(result);
+        let updated_at = now_iso(&inner);
+        touch_session(&mut inner, session_id, &updated_at);
+        schedule_save(&mut inner, &self.inner, session_id);
+    }
+
     pub async fn complete_assistant(
         &self,
         session_id: &str,
@@ -1792,6 +1819,7 @@ mod tests {
                     arguments: serde_json::json!({ "query": "docs" }),
                     truncated: false,
                     line_index: 0,
+                    ..Default::default()
                 },
             )
             .await;
@@ -1806,6 +1834,7 @@ mod tests {
                     arguments: serde_json::json!({ "path": "README.md" }),
                     truncated: true,
                     line_index: 1,
+                    ..Default::default()
                 },
             )
             .await;
@@ -1864,6 +1893,7 @@ mod tests {
                     arguments: serde_json::json!({ "query": "docs" }),
                     truncated: false,
                     line_index: 0,
+                    ..Default::default()
                 },
             )
             .await;
@@ -1918,6 +1948,7 @@ mod tests {
                     arguments: serde_json::json!({ "query": "docs" }),
                     truncated: false,
                     line_index: 0,
+                    ..Default::default()
                 },
             )
             .await;

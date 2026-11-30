@@ -3,6 +3,7 @@ import type { StoredMessage } from '@shared/protocol'
 import type { IpcApi } from '@shared/ipc'
 import { useTranscriptScroll } from '../useTranscriptScroll'
 import { useUserMessageRail } from '../useUserMessageRail'
+import type { ToolDefinition } from '@assistant-ui/react'
 import { MessageItem } from './MessageItem'
 import { UserMessageRail } from './UserMessageRail'
 
@@ -11,9 +12,9 @@ interface TranscriptProps {
   generating: boolean
   sessionId: string | null
   attachmentRead?: IpcApi['attachmentRead']
-  answeredPresentIds?: ReadonlySet<string>
+  toolkit?: Record<string, ToolDefinition>
+  registerTools?: boolean
   onCopy: (text: string) => Promise<void>
-  onAnswer?: (toolCallId: string, value: unknown) => boolean
 }
 
 export function Transcript({
@@ -21,9 +22,9 @@ export function Transcript({
   generating,
   sessionId,
   attachmentRead,
-  answeredPresentIds,
+  toolkit,
+  registerTools,
   onCopy,
-  onAnswer,
 }: TranscriptProps) {
   const visibleMessages = useMemo(
     () =>
@@ -91,16 +92,17 @@ export function Transcript({
             </div>
           ) : (
             <ol className="message-list">
-              {visibleMessages.map((message) => (
+              {visibleMessages.map((message, index) => (
                 <MessageItem
                   key={message.id}
+                  index={index}
                   message={message}
                   sessionId={sessionId}
                   attachmentRead={attachmentRead}
                   generating={generating}
-                  answeredPresentIds={answeredPresentIds}
+                  toolkit={toolkit}
+                  registerTools={registerTools}
                   onCopy={onCopy}
-                  onAnswer={onAnswer}
                 />
               ))}
             </ol>

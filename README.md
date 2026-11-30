@@ -2,7 +2,7 @@
 
 A standalone desktop and Android client for the Hermes Agent
 [`Iroh-channel`](https://github.com/Dima-Migunov/hermes-iroh-channel) plugin. It connects
-directly to the server over Iroh using ALPN `iroh-channel/1`, keeps its own stable identity, and
+directly to the server over Iroh using ALPN `iroh-channel/2`, keeps its own stable identity, and
 streams agent responses into a local chat UI. Hermes Agent, Python, and the server runtime do
 not need to be installed on the client machine.
 
@@ -15,7 +15,7 @@ The composer accepts images and files from the picker, drag-and-drop, and clipbo
 pending tray with previews, and renders attachments in the transcript. A prompt submitted while
 a response is generating joins that session's in-memory queue and starts automatically after the
 current turn reaches a terminal outcome. Attachments require a server plugin that supports the
-protocol-2 hello; older servers keep working for text and show an actionable update notice when
+protocol-3 hello; older servers are rejected with an actionable update notice when
 an attachment is attempted.
 
 <img src="docs/screenshot.png" alt="Hermes Iroh App" width="900" style="width: 900px; max-width: 100%; height: auto;">
@@ -278,7 +278,7 @@ src-tauri/src/       Rust backend:
   sessions.rs        session and transcript store
   attachments.rs     shared attachment limits, payload validation, and clipboard PNG encoding
   storage/           atomic files, key, config, history, attachment sidecar and byte stores
-  commands.rs        the 20 registered commands and their validation
+  commands.rs        the 25 registered commands and their validation
   events.rs          prompt, connection, history, and notice events
   state.rs, lib.rs   application wiring, window, menu, and shutdown
 src-tauri/gen/android/
@@ -286,11 +286,12 @@ src-tauri/gen/android/
 src-tauri/tests/     Rust unit and integration tests, plus the legacy data fixture
 ```
 
-The 20 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
+The 25 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
 `connection_connect`, `connection_disconnect`, `sessions_list`, `sessions_create`,
 `sessions_activate`, `sessions_get`, `sessions_get_active`, `sessions_rename`, `sessions_delete`,
-`prompt_send`, `prompt_cancel`, `clipboard_write`, `attachment_supported`, `attachment_read`,
-`clipboard_read_image`, and `notices_get`. The attachment commands only probe capability, read a
+`prompt_send`, `prompt_cancel`, `prompt_respond`, `clipboard_write`, `attachment_supported`,
+`attachment_read`, `clipboard_read_image`, `notices_get`, `updater_check`, `updater_install`,
+`updater_restart`, and `updater_open_release_page`. The attachment commands only probe capability, read a
 stored image, or read a PNG clipboard image; none accepts a filesystem path.
 
 On desktop, the window is 1180×780 with a 360×600 minimum and the background `#101418`. It
@@ -471,7 +472,7 @@ previous in-memory state and leaves the transcript intact.
 - The only bridge is one frozen typed object (`src/renderer/src/bridge.ts`) over Tauri
   `invoke`/`listen`. It contains only the documented operations; there is no generic command
   surface, and `window.__TAURI__` is not exposed (`withGlobalTauri: false`).
-- The backend registers exactly 20 commands, checks that the caller is the `main` window, and
+- The backend registers exactly 25 commands, checks that the caller is the `main` window, and
   validates every payload and its length before touching keys, configuration, storage, or the
   network. Invalid requests fail without side effects.
 - Only locally packaged renderer content is loaded. The production CSP disallows remote scripts
@@ -487,19 +488,32 @@ previous in-memory state and leaves the transcript intact.
   in-flight prompt, joins their tasks, flushes history, and closes the Iroh endpoint; no foreground
   service runs in the background.
 
+## Release pairing and rollback
+
+This client speaks ALPN `iroh-channel/2` and hello protocol `3`. It requires the synchronized
+`hermes-iroh-channel` **2.0.0** plugin (or newer within the protocol-3 line); older plugin
+releases cannot exchange prompts with it. Install and restart the plugin on the Hermes host,
+then update the desktop app — not the other way round.
+
+Rolling back requires downgrading **both** sides together: ALPN `iroh-channel/2` is intentionally
+incompatible with `iroh-channel/1`, so a 0.16 app cannot talk to a 1.x plugin and vice versa.
+History records stay readable across the rollback because the new UI fields are additive and
+older clients ignore them. Every desktop installer must remain at or below 25,000,000 bytes;
+the release workflow checks that budget before publishing.
+
 ## Protocol summary
 
-One bidirectional QUIC stream per prompt over an Iroh connection using ALPN `iroh-channel/1`.
+One bidirectional QUIC stream per prompt over an Iroh connection using ALPN `iroh-channel/2`.
 
 ### Capability probe
 
-Attachment support is negotiated per configured target on a throwaway stream; the ALPN stays
-`iroh-channel/1`, and text-only prompts never probe. The client writes the first line and
-finishes its write side; a capable server replies with the second line and finishes.
+Attachment and generative-UI support are negotiated per configured target on a throwaway stream;
+the ALPN stays `iroh-channel/2`, and text-only prompts never probe. The client writes the first
+line and finishes its write side; a protocol-3 server replies with the second line and finishes.
 
 ```json
-{"type":"hello","protocol":2}
-{"type":"hello","protocol":2,"features":["attachments"]}
+{"type":"hello","protocol":3}
+{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"]}
 ```
 
 Only an `error` with `invalid_prompt` means “server too old”. `unauthorized`, `rate_limited`,
@@ -508,7 +522,7 @@ application run.
 
 ### Text prompts
 
-Client request (exactly one line, then the write side is finished):
+Client request (exactly one prompt line; the write side stays open for later UI responses):
 
 ```json
 {"type":"prompt","session_id":"<session id>","text":"<message>"}
@@ -520,6 +534,8 @@ Server response (JSON Lines):
 {"type":"start","session_id":"<session id>"}
 {"type":"delta","content":"token"}
 {"type":"tool","name":"search","arguments":{"query":"docs"},"id":"call-1","truncated":false}
+{"type":"tool_wait","request_id":"ui-1","tool_call_id":"call-1","mode":"prompt_user"}
+{"type":"tool_result","request_id":"ui-1","tool_call_id":"call-1","mode":"prompt_user"}
 {"type":"done","metadata":{"schema":1,"generated_at":"2026-11-21T12:00:00.000Z","latency_ms":812}}
 {"type":"error","message":"reason"}
 ```
@@ -527,6 +543,8 @@ Server response (JSON Lines):
 - `start` is required before deltas; the echoed session id must match the request.
 - `delta.content` is appended in arrival order.
 - `tool` is optional and described below. It never changes delta text or the terminal outcome.
+- `tool_wait` and `tool_result` are non-terminal and only describe a pending or confirmed UI
+  response inside the same turn.
 - `done` and `error` are terminal. Unknown frame types are ignored.
 - `done` may carry an optional `metadata` object. A bare `{"type":"done"}` remains valid and
   completes the response exactly as before. `error` never carries metadata.
@@ -562,9 +580,10 @@ same stream before the write side is finished:
   between chunks and 120 seconds total. Validation completes before session state, `start`, or
   the agent turn, and the upload holds the session's one-in-flight slot.
 
-Text-only prompt and response frames are unchanged. A server that predates protocol 2 answers the
-hello with `invalid_prompt`; the app then reports that attachments need a newer server while text
-and queueing continue to work.
+Protocol 3 is intentionally incompatible with protocol 2. A server that predates protocol 3
+answers the hello with `invalid_prompt`; the app then reports that a synchronized server upgrade
+is required, and no prompt bytes are sent for an attachment or UI-capable prompt. Text prompts
+also require the protocol-3 ALPN.
 
 ### Tool progress lines
 
@@ -583,47 +602,93 @@ describe a tool call that the assistant is about to explain in its answer:
   frames. The line index is zero-based over the full assistant content, including blank lines.
   Text that continues an already started line never consumes a call. When several calls arrive
   before one delta, they bind to successive new lines in frame order.
-- A tool frame before `start` or after the terminal frame is ignored. Calls that never match a
-  line are discarded when the response ends.
+- A tool frame before `start` or after the terminal frame is ignored. Ordinary calls that never
+  match a line are discarded when the response ends; a UI call may render without one.
 - Tool frames are presentation-only: the stored content is exactly the concatenated delta text,
   and the terminal outcome is unchanged. Ordinary calls render as focusable progress rows with
-  tooltips. The reserved `present` call renders an interactive block instead, as described below.
-  A server that sends no tool frames produces the same text-only transcript as before.
+  tooltips. `present`, `prompt_user`, and `render_spec` calls render as native generative-UI
+  blocks instead, as described below. A server that sends no tool frames produces the same
+  text-only transcript as before.
 
-### Interactive `present` blocks
+### Interactive generative UI
 
-A `present` tool frame uses the same line association and storage as other tools, but its
-`arguments` are untrusted display data. The client renders a restricted declarative UI instead
-of a progress row or tooltip:
+A UI tool frame carries `mode` (`present`, `prompt_user`, or `render_spec`), an optional `title`,
+an optional `display` (`inline` or `standalone`), and a server `request_id`. Its `arguments` are
+untrusted display data rendered through the offline-safe `@assistant-ui/generative-ui`
+vocabulary. UI calls do not need a progress line and render in arrival order.
 
 ```json
-{"type":"tool","name":"present","id":"present-1","arguments":{"_type":"Card","title":"Choose","children":[{"_type":"Text","value":"Continue?"},{"_type":"Button","label":"Yes","_action":{"type":"answer","value":"Yes"}}]}}
+{"type":"tool","name":"prompt_user","id":"call-1","arguments":{"question":"Continue?","components":[{"_type":"Button","label":"Yes","_action":{"type":"answer","value":"Yes"}}]},"mode":"prompt_user","request_id":"ui-1"}
+{"type":"tool_wait","request_id":"ui-1","tool_call_id":"call-1","mode":"prompt_user"}
 ```
 
-- The canonical payload is a flat component node using `_type`, optional props, and `children`.
-  `$type` and legacy `component` nodes are accepted too. The Iroh-channel plugin's
-  `{"content":"…","components":[…]}` wrapper is also accepted, including its lowercase `type`,
-  nested `props`, and text `content` dialect; the wrapper text becomes a `Text` child before the
-  components. A `present` call without a usable text-line association is rendered as a trailing
-  block (or fallback) rather than dropped.
-- Supported components are `Text`, `Card`, `Table`, `Chart`, `Form`, `Input`, `Select`,
-  `RadioGroup`, `CheckboxGroup`, `DatePicker`, `Slider`, and `Button`. Map, image, Markdown, HTML,
-  script, and network-resource components are not in the client vocabulary.
-- The encoded payload is limited to 256 KiB and nesting to 32 levels. Truncated, invalid,
-  oversized, or unrenderable payloads show a visible fallback. Unsupported component subtrees
-  are omitted while supported siblings remain visible.
-- Buttons dispatch their `_action`; a form submit adds the named control values under `$input`.
-  A successful action appends an ordinary user message in this exact wire form:
-  `⟨answer⟩{"tool":"present","id":"<toolCallId>","value":<answer>}`. The transcript and user-message
-  rail show a readable `Answered: …` summary instead of the marker.
-- Repeated actions are ignored, all controls are disabled while a response is running or after
-  their block is answered, and restored answer markers keep the matching block read-only after
-  restart. A missing tool-call id also disables the block and shows why it cannot submit an answer.
-- Rendering `present` is an app capability, not Hermes tool registration. The server plugin must
-  expose and register the tool with Hermes before the model can emit it. On Hermes hosts without
-  the required callable `ctx.register_tool` API, the plugin can still provide plain-text Iroh
-  behavior but leaves interactive blocks and the answer-marker hint disabled; the desktop app
-  cannot repair that server-side registration.
+- `present` is display-only and never writes a UI response. `prompt_user` waits for one
+  correlated `answer`; `render_spec` waits for one `spec_validation`. The wait keeps the turn in
+  progress. The client writes the control frame on the same open prompt stream:
+
+```json
+{"type":"ui_response","request_id":"ui-1","tool_call_id":"call-1","response_type":"answer","payload":{"value":"Yes"}}
+```
+
+- Each UI frame is limited to 256 KiB of encoded JSON; ordinary tool frames stay at 16 KiB.
+  Oversized, truncated, malformed, unknown, stale, or cross-request payloads are rejected
+  locally or shown as a fallback instead of breaking the turn.
+- The client supports the full offline-safe vocabulary, including text, media, facts, controls,
+  forms, layout, lists, tables, charts, citations, alerts, carousels, and icons. Images are
+  limited to `data:` URLs, maps render as static place lists, citations never fetch their target,
+  and diagrams show their source. No payload may load remote resources or execute HTML/script.
+- The legacy `⟨answer⟩` text marker is not a protocol-3 answer: if a user sends it, the server
+  treats it as an ordinary prompt. Answered blocks persist with their submitted summary; controls
+  are disabled after submission and duplicate activations are ignored.
+- Rendering UI is an app capability, not Hermes tool registration. The synchronized plugin must
+  generate and load its `ui_contract/` artifacts before the model can emit these tools.
+
+### Spec mode
+
+`render_spec` accepts a complete `{root, elements, state}` spec or an array of JSON Patch
+operations. The client applies the patches, validates the result against the same component
+catalog, renders it with `SpecRenderer`, and returns `{ok, issues, feedback}` as the tool result
+in the same turn. Validation covers unknown types, missing children or slots, invalid props,
+cycles, unknown events/actions, and invalid formulas; issue paths are JSON Pointers for repair.
+Spec state, `$bindState`, formulas, conditions, `repeat`, named slots, and allowlisted host
+actions (`setState` plus `answer`) run locally without model-written code. The renderer is a
+separate lazy chunk, so ordinary chats do not load generative-frame.
+
+### Generative UI vocabulary and contract
+
+The component allowlist lives in `src/renderer/src/generativeRegistry.ts` (schemas) and
+`src/renderer/src/generativeUi.tsx` (offline-safe renderers). It starts from
+`defaultGenerativeUILibrary` and overrides Markdown (sanitized), Image (`data:` only), Map
+(static list), and Table (local horizontal scroll); Diagram shows its source and Citation
+opens only on an explicit click. No vocabulary component fetches a remote resource.
+
+Custom components are added to `customGenerativeComponents` in the registry:
+
+```ts
+import { z } from 'zod'
+
+export const customGenerativeComponents = {
+  Rating: {
+    description: 'A five-point rating.',
+    properties: z.object({ score: z.number().min(1).max(5) }),
+    events: ['answer'],
+    slots: ['default'],
+    render: () => null,
+  },
+}
+```
+
+The schema-only entry supplies the model contract; add its real renderer as an
+override in `createGenerativeLibrary` (or keep the structural default) so the
+`.ts` registry stays importable by the generator without JSX.
+
+Run `npm run ui:contract` from `app/` after changing the registry to regenerate the sibling
+plugin's `ui_contract/` artifacts (set `HERMES_IROH_CHANNEL_DIR` when the plugin is not a
+sibling checkout) (`manifest.json`, the three schemas, and `guidance.txt`). The command
+is deterministic; `npm run ui:contract:check` exits non-zero when the committed artifacts are
+stale. Add a `render` override next to the schema when the default structural renderer is not
+enough; the vocabulary is the security boundary, so an unregistered type only renders a
+fallback notice.
 
 ### Response metadata
 
@@ -658,6 +723,10 @@ A successful `done` frame may include `metadata` describing the turn. The server
   as busy, while prompts in different sessions run concurrently with independent terminals.
 - `prompt_cancel` accepts an optional `{"sessionId":"<id>"}` payload to cancel only that session;
   without a payload it cancels every active request.
+- `prompt_respond` accepts `requestId`, `toolCallId`, `responseType` (`answer` or
+  `spec_validation`), and a JSON-object `payload`. It writes one bounded `ui_response` only when
+  that call is still pending on the active stream; stale, duplicate, cross-session, malformed,
+  or oversized responses return `false` or a validation error without writing a frame.
 - Connection reuse is attempted across prompts; if the server closes the connection, the next
   prompt reconnects before sending. While automatic reconnection is active, a closed connection
   is also re-established without waiting for the next prompt.
@@ -680,6 +749,18 @@ Matched tool calls are persisted with the assistant message as an additive optio
       "arguments": { "query": "docs" },
       "truncated": false,
       "lineIndex": 1
+    },
+    {
+      "id": "call-2",
+      "name": "prompt_user",
+      "arguments": { "question": "Continue?" },
+      "lineIndex": -1,
+      "mode": "prompt_user",
+      "title": "Choose",
+      "display": "inline",
+      "result": { "value": "Yes" },
+      "interactions": { "entries": [] },
+      "uiState": { "count": 2 }
     }
   ]
 }
@@ -693,7 +774,9 @@ Matched tool calls are persisted with the assistant message as an additive optio
   every stored call is invalid, and an otherwise invalid history file is still preserved as
   `*.corrupt-*`.
 - Calls survive session switches, restart, interruption, and failure with the same content and
-  line indexes.
+  line indexes. UI calls also restore optional `mode`, `title`, `display`, `result`,
+  `interactions`, and bounded `uiState`; `lineIndex` is `-1` for a call with no progress line.
+  Malformed or oversized optional fields are ignored without discarding the call or message.
 
 ## Troubleshooting
 
@@ -707,7 +790,7 @@ Matched tool calls are persisted with the assistant message as an additive optio
 | Window does not start on Linux | Install the WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`) and a GTK-compatible desktop session. |
 | Settings will not save | A target is required and the ticket/NodeId must parse. If both fields are filled the ticket wins and the NodeId is dropped. The last valid settings remain active. |
 | `session_busy` after stopping | The server has not released that session's slot yet. Wait a moment and send the prompt again; the client lock is already free. |
-| “Update the Hermes Iroh-channel server…” when attaching | The server answered the protocol-2 hello with `invalid_prompt`, so it predates attachment support. Upgrade the plugin; text prompts and queueing still work in the meantime. |
+| “Update the Hermes Iroh-channel server…” when attaching | The server answered the protocol-3 hello with `invalid_prompt`, so it predates protocol 3. Upgrade the plugin; no prompt bytes are sent until both sides match. |
 | Attachment is rejected before sending | Files must be non-empty, at most 10 MiB each, and at most 25 MiB total for one draft (10 files maximum). The composer shows which limit was exceeded and keeps the rest of the draft. |
 | Clipboard image is not attached | The webview exposed no clipboard file or text and the backend could not read an image. Copy the image again or use the attach control; the draft is preserved. |
 | A prompt submitted during a response does not start yet | It is queued for that session. It starts automatically after the active turn completes, fails, or is stopped; use the queue's remove control to discard it. Queues are in memory only and clear on restart. |

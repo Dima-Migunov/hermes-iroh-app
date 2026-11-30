@@ -15,7 +15,7 @@ use crate::errors::{AppError, ErrorCode};
 use crate::prompt::PromptSubmission;
 use crate::protocol::{
     AppNotice, AttachmentPayload, ClientConfig, ConnectionStatus, PromptSubmissionResult,
-    SessionDeletionResult, SessionSnapshot, SessionSummary,
+    SessionDeletionResult, SessionSnapshot, SessionSummary, UiResponseType,
 };
 use crate::state::AppState;
 use crate::storage::config::normalize_config;
@@ -46,6 +46,33 @@ pub struct PromptPayload {
 pub struct PromptCancelPayload {
     #[serde(default)]
     session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptRespondPayload {
+    request_id: String,
+    tool_call_id: String,
+    response_type: UiResponseType,
+    payload: Value,
+}
+
+fn parse_prompt_respond(payload: PromptRespondPayload) -> Result<PromptRespondPayload, AppError> {
+    require_length(&payload.request_id, "requestId", 1, 256)?;
+    require_length(&payload.tool_call_id, "toolCallId", 1, 256)?;
+    if !payload.payload.is_object() {
+        return Err(AppError::configuration(
+            "The UI response payload must be a JSON object.",
+        ));
+    }
+    let encoded = serde_json::to_vec(&payload.payload)
+        .map_err(|_| AppError::configuration("The UI response payload could not be encoded."))?;
+    if encoded.len() > crate::protocol::MAX_UI_FRAME_BYTES {
+        return Err(AppError::configuration(
+            "The UI response exceeds the 256 KiB limit.",
+        ));
+    }
+    Ok(payload)
 }
 
 /// A configuration field that must be present and is either a string or `null`.
@@ -536,6 +563,25 @@ pub async fn prompt_cancel(
 }
 
 #[tauri::command]
+pub async fn prompt_respond(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: PromptRespondPayload,
+) -> Result<bool, AppError> {
+    ensure_main_window(&window)?;
+    let payload = parse_prompt_respond(payload)?;
+    state
+        .coordinator
+        .respond_to_prompt(
+            &payload.request_id,
+            &payload.tool_call_id,
+            payload.response_type,
+            payload.payload,
+        )
+        .await
+}
+
+#[tauri::command]
 pub async fn clipboard_write(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -812,6 +858,7 @@ mod tests {
         let source = include_str!("commands.rs");
 
         assert!(handlers.contains("commands::prompt_cancel"));
+        assert!(handlers.contains("commands::prompt_respond"));
         assert!(handlers.contains("commands::sessions_delete"));
         assert!(handlers.contains("commands::attachment_supported"));
         assert!(handlers.contains("commands::attachment_read"));
@@ -820,7 +867,7 @@ mod tests {
         assert!(handlers.contains("commands::updater_install"));
         assert!(handlers.contains("commands::updater_restart"));
         assert!(handlers.contains("commands::updater_open_release_page"));
-        assert_eq!(handlers.matches("commands::").count(), 24);
+        assert_eq!(handlers.matches("commands::").count(), 25);
         assert!(source.contains("is_session_busy(&session_id)"));
         assert!(source.contains("cancel_prompt(session_id.as_deref())"));
     }
@@ -1301,5 +1348,45 @@ mod tests {
         let unique: std::collections::HashSet<_> = commands.iter().collect();
         assert_eq!(commands.len(), 20);
         assert_eq!(unique.len(), 20);
+    }
+    #[test]
+    fn validates_ui_response_payloads_before_writing() {
+        let ok = serde_json::from_value::<PromptRespondPayload>(json!({
+            "requestId": "ui-1",
+            "toolCallId": "call-1",
+            "responseType": "answer",
+            "payload": { "value": "yes" }
+        }))
+        .expect("payload");
+        assert!(parse_prompt_respond(ok).is_ok());
+
+        for payload in [
+            json!({ "requestId": "", "toolCallId": "call-1", "responseType": "answer", "payload": {} }),
+            json!({ "requestId": "ui-1", "toolCallId": "", "responseType": "answer", "payload": {} }),
+            json!({ "requestId": "ui-1", "toolCallId": "call-1", "responseType": "answer", "payload": "yes" }),
+            json!({ "requestId": "ui-1", "toolCallId": "call-1", "responseType": "answer", "payload": [] }),
+            json!({ "requestId": "ui-1", "toolCallId": "call-1", "responseType": "unknown", "payload": {} }),
+            json!({ "requestId": "ui-1", "toolCallId": "call-1", "responseType": "answer", "payload": {}, "extra": true }),
+        ] {
+            let parsed = serde_json::from_value::<PromptRespondPayload>(payload);
+            assert!(parsed
+                .map_err(|_| ())
+                .and_then(|payload| parse_prompt_respond(payload).map_err(|_| ()))
+                .is_err());
+        }
+
+        let oversized = serde_json::from_value::<PromptRespondPayload>(json!({
+            "requestId": "ui-1",
+            "toolCallId": "call-1",
+            "responseType": "spec_validation",
+            "payload": { "feedback": "x".repeat(256 * 1024) }
+        }))
+        .expect("payload");
+        assert_eq!(
+            parse_prompt_respond(oversized)
+                .expect_err("oversized response")
+                .code,
+            ErrorCode::Configuration
+        );
     }
 }

@@ -190,7 +190,7 @@ function attachmentsForMessage(message: ThreadMessageLike): StoredAttachment[] {
   return attachments
 }
 
-function assistantStatus(message: StoredMessage): MessageStatus {
+export function toAssistantStatus(message: StoredMessage): MessageStatus {
   switch (message.status) {
     case 'complete':
       return { type: 'complete', reason: 'unknown' }
@@ -225,7 +225,7 @@ export function toThreadMessages(
               message.toolCalls ?? [],
               message.id,
             ),
-            status: assistantStatus(message),
+            status: toAssistantStatus(message),
           }
         : { content: message.content }),
       ...(metadata ? { metadata } : {}),
@@ -281,6 +281,14 @@ function toolCall(part: Extract<ThreadMessageLike['content'], readonly unknown[]
     arguments: { ...part.args },
     truncated: hermes?.truncated === true,
     lineIndex: typeof hermes?.lineIndex === 'number' ? hermes.lineIndex : -1,
+    ...(typeof hermes?.mode === 'string' ? { mode: hermes.mode as ToolCall['mode'] } : {}),
+    ...(typeof hermes?.title === 'string' ? { title: hermes.title } : {}),
+    ...(typeof hermes?.display === 'string' ? { display: hermes.display as ToolCall['display'] } : {}),
+    ...(part.result === undefined ? {} : { result: part.result }),
+    ...(part.unstable_interactions === undefined
+      ? {}
+      : { interactions: part.unstable_interactions }),
+    ...(hermes?.uiState === undefined ? {} : { uiState: hermes.uiState }),
   }
 }
 

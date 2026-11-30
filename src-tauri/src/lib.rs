@@ -71,6 +71,7 @@ pub fn run() {
             commands::sessions_delete,
             commands::prompt_send,
             commands::prompt_cancel,
+            commands::prompt_respond,
             commands::clipboard_write,
             commands::attachment_supported,
             commands::attachment_read,

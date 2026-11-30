@@ -595,9 +595,15 @@ export function applyPromptEventToState(
           arguments: event.arguments,
           truncated: event.truncated,
           lineIndex: event.lineIndex,
+          ...(event.mode ? { mode: event.mode } : {}),
+          ...(event.title ? { title: event.title } : {}),
+          ...(event.display ? { display: event.display } : {}),
         },
         createdAt,
       })
+    case 'tool_wait':
+    case 'tool_result':
+      return state
     case 'done':
       return chatReducer(state, {
         type: 'prompt/done',

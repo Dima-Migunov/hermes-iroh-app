@@ -599,6 +599,7 @@ mod tests {
                             emitted.lock().expect("event lock").push(event);
                         }),
                         cancel: CancellationToken::new(),
+                        control: tokio::sync::mpsc::unbounded_channel().1,
                     })
                     .await;
             }

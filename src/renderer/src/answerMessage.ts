@@ -16,15 +16,6 @@ function displayValue(value: unknown): string {
   return value === null ? 'none' : ''
 }
 
-export function buildAnswerPrompt(toolCallId: string, value: unknown): string {
-  const payload = {
-    tool: 'present',
-    id: toolCallId,
-    value: value === undefined ? null : value,
-  }
-  return `${ANSWER_MARKER}${JSON.stringify(payload)}`
-}
-
 function parseAnswerMessage(content: string): { id: string; value: unknown } | undefined {
   if (!content.startsWith(ANSWER_MARKER)) return undefined
   try {
@@ -41,10 +32,6 @@ function parseAnswerMessage(content: string): { id: string; value: unknown } | u
   } catch {
     return undefined
   }
-}
-
-export function answerMessageToolId(content: string): string | undefined {
-  return parseAnswerMessage(content)?.id
 }
 
 export function answerMessageSummary(content: string): string | undefined {

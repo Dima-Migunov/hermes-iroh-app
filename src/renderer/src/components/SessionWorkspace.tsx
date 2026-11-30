@@ -8,12 +8,12 @@ import {
   useSyncExternalStore,
   type RefObject,
 } from 'react'
-import { AssistantRuntimeProvider, useLocalRuntime } from '@assistant-ui/react'
+import { AssistantRuntimeProvider, AuiConfig, Tools, useLocalRuntime } from '@assistant-ui/react'
 import type { StoredMessage } from '@shared/protocol'
 import type { PendingAttachment } from '../attachments'
-import { answerMessageToolId, buildAnswerPrompt } from '../answerMessage'
 import { bridge } from '../bridge'
 import { createChatModelAdapter } from '../chatModelAdapter'
+import { createGenerativeToolkit } from '../generativeUi'
 import { isCancelKey } from '../composer'
 import { fromThreadMessages, toThreadMessages } from '../threadMessages'
 import { Composer } from './Composer'
@@ -57,26 +57,45 @@ export function SessionWorkspace({
   onWorkingChange,
   onCopy,
 }: SessionWorkspaceProps) {
-  const chatModel = useMemo(() => createChatModelAdapter(bridge, sessionId), [sessionId])
+  const pendingUiRef = useRef(new Map<string, { requestId: string }>())
+  const chatModel = useMemo(
+    () =>
+      createChatModelAdapter(bridge, sessionId, {
+        onToolWait(event) {
+          pendingUiRef.current.set(event.toolCallId, { requestId: event.uiRequestId })
+        },
+        onToolResult(event) {
+          pendingUiRef.current.delete(event.toolCallId)
+        },
+      }),
+    [sessionId],
+  )
+  const { toolkit } = useMemo(
+    () =>
+      createGenerativeToolkit({
+        respond: async (toolCallId, responseType, payload) => {
+          const pending = pendingUiRef.current.get(toolCallId)
+          if (!pending) return false
+          const ok = await bridge.respondToPrompt({
+            requestId: pending.requestId,
+            toolCallId,
+            responseType,
+            payload,
+          })
+          if (!ok) return false
+          pendingUiRef.current.delete(toolCallId)
+          return true
+        },
+        recordResult: (toolCallId, result) => chatModel.recordToolResult(toolCallId, result),
+      }),
+    [chatModel],
+  )
+  const runtimeConfig = useMemo(() => AuiConfig({ tools: Tools({ toolkit }) }), [toolkit])
   const runtime = useLocalRuntime(chatModel)
   const threadState = useSyncExternalStore(runtime.thread.subscribe, runtime.thread.getState)
   const messages = useMemo(() => fromThreadMessages(threadState.messages), [threadState.messages])
   const generating = threadState.isRunning
   const [queued, setQueued] = useState<QueuedDraft[]>([])
-
-  const answeredPresentIdsRef = useRef<ReadonlySet<string>>(new Set())
-  const answeredPresentIds = useMemo(() => {
-    const ids = new Set<string>()
-    for (const message of messages) {
-      if (message.role !== 'user') continue
-      const toolCallId = answerMessageToolId(message.content)
-      if (toolCallId) ids.add(toolCallId)
-    }
-    const previous = answeredPresentIdsRef.current
-    if (previous.size === ids.size && [...ids].every((id) => previous.has(id))) return previous
-    answeredPresentIdsRef.current = ids
-    return ids
-  }, [messages])
 
   const latestMetadata = useMemo(() => {
     for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -178,17 +197,12 @@ export function SessionWorkspace({
   const removeQueued = useCallback((id: string) => {
     setQueued((current) => current.filter((draft) => draft.id !== id))
   }, [])
-  const answerPresent = useCallback(
-    (toolCallId: string, value: unknown) =>
-      !answeredPresentIds.has(toolCallId) && sendMessage(buildAnswerPrompt(toolCallId, value)),
-    [answeredPresentIds, sendMessage],
-  )
   const dismissError = useCallback(() => {
     if (failedMessage) setDismissedErrorId(failedMessage.id)
   }, [failedMessage])
 
   return (
-    <AssistantRuntimeProvider runtime={runtime}>
+    <AssistantRuntimeProvider runtime={runtime} config={runtimeConfig}>
       <div className="chat-view" hidden={!active} data-session-id={sessionId}>
         {errorMessage ? (
           <div className="error-banner" role="alert">
@@ -202,11 +216,11 @@ export function SessionWorkspace({
         <Transcript
           messages={messages}
           generating={generating}
-          answeredPresentIds={answeredPresentIds}
           sessionId={sessionId}
           attachmentRead={bridge.attachmentRead}
+          toolkit={toolkit}
+          registerTools={false}
           onCopy={onCopy}
-          onAnswer={answerPresent}
         />
 
         <PromptQueue queued={queued} onRemove={removeQueued} />

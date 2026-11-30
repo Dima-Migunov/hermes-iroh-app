@@ -27,6 +27,40 @@ export interface ConnectionStatus {
 
 export type MessageStatus = 'complete' | 'streaming' | 'failed' | 'interrupted'
 
+/** ALPN bytes negotiated with the server (UTF-8 `iroh-channel/2`). */
+export const ALPN_PROTOCOL = 'iroh-channel/2'
+
+/** Hello probe protocol version (`{"type":"hello","protocol":3}`). */
+export const HELLO_PROTOCOL_VERSION = 3
+
+export interface HelloFrame {
+  type: 'hello'
+  protocol: typeof HELLO_PROTOCOL_VERSION
+}
+
+/** Generative-UI tool modes a `tool` frame may advertise. */
+export type UiToolMode = 'present' | 'prompt_user' | 'render_spec'
+
+/** Whether a UI tool renders inline or standalone. */
+export type UiToolDisplay = 'inline' | 'standalone'
+
+export interface UiToolMetadata {
+  mode: UiToolMode
+  title?: string
+  display?: UiToolDisplay
+}
+
+/** Correlated UI response types sent in a `ui_response` frame. */
+export type UiResponseType = 'answer' | 'spec_validation'
+
+export interface UiResponseFrame {
+  type: 'ui_response'
+  request_id: string
+  tool_call_id: string
+  response_type: UiResponseType
+  payload: Record<string, unknown>
+}
+
 export interface TokenUsage {
   input_tokens?: number
   output_tokens?: number
@@ -87,6 +121,12 @@ export interface ToolCall {
   arguments: Record<string, unknown>
   truncated?: boolean
   lineIndex: number
+  mode?: UiToolMode
+  title?: string
+  display?: UiToolDisplay
+  result?: unknown
+  interactions?: unknown
+  uiState?: unknown
 }
 
 export type AttachmentKind = 'image' | 'file'
@@ -151,7 +191,13 @@ export type ServerFrame =
       name: string
       arguments: Record<string, unknown>
       truncated?: boolean
+      mode?: UiToolMode
+      title?: string
+      display?: UiToolDisplay
+      request_id?: string
     }
+  | { type: 'tool_wait'; request_id: string; tool_call_id: string; mode?: UiToolMode; response_type?: UiResponseType }
+  | { type: 'tool_result'; request_id: string; tool_call_id: string; mode?: UiToolMode; result?: unknown }
   | { type: 'done'; metadata?: ResponseMetadata }
   | { type: 'error'; message: string }
 
@@ -167,6 +213,26 @@ export type PromptEvent =
       arguments: Record<string, unknown>
       truncated: boolean
       lineIndex: number
+      mode?: UiToolMode
+      title?: string
+      display?: UiToolDisplay
+      uiRequestId?: string
+    }
+  | {
+      requestId: string
+      type: 'tool_wait'
+      sessionId: string
+      uiRequestId: string
+      toolCallId: string
+      responseType: UiResponseType
+    }
+  | {
+      requestId: string
+      type: 'tool_result'
+      sessionId: string
+      uiRequestId: string
+      toolCallId: string
+      result?: unknown
     }
   | { requestId: string; type: 'done'; sessionId: string; metadata?: ResponseMetadata }
   | { requestId: string; type: 'cancelled'; sessionId: string }

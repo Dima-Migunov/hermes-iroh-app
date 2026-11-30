@@ -1,5 +1,7 @@
 import {
+  createContext,
   memo,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -15,6 +17,19 @@ import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
 import type { StoredAttachment, StoredMessage, ToolCall } from '@shared/protocol'
 import type { IpcApi } from '@shared/ipc'
+import {
+  AuiConfig,
+  AuiProvider,
+  MessagePrimitive,
+  MessageProvider,
+  Tools,
+  fromThreadMessageLike,
+  useAui,
+  type MessageStatus,
+  type ThreadMessageLike,
+  type ToolCallMessagePartProps,
+  type ToolDefinition,
+} from '@assistant-ui/react'
 import { answerMessageSummary } from '../answerMessage'
 import { formatAttachmentSize } from '../attachments'
 import {
@@ -25,21 +40,23 @@ import {
 } from '../transcriptGeometry'
 import {
   TRUNCATED_ARGUMENTS_NOTE,
-  buildMessageSegments,
   describeToolCall,
   formatToolArguments,
 } from '../toolCalls'
+import { GenerativeUiAvailabilityContext } from '../generativeUi'
+import { buildAssistantContent } from '../threadMessageContent'
+import { toAssistantStatus } from '../threadMessages'
 import { CopyButton } from './CopyButton'
-import { PresentBlock } from './PresentBlock'
 
 interface MessageItemProps {
   message: StoredMessage
+  index?: number
   sessionId?: string | null
   attachmentRead?: IpcApi['attachmentRead']
   generating?: boolean
-  answeredPresentIds?: ReadonlySet<string>
+  toolkit?: Record<string, ToolDefinition>
+  registerTools?: boolean
   onCopy: (text: string) => Promise<void>
-  onAnswer?: (toolCallId: string, value: unknown) => boolean
 }
 
 const REMARK_PLUGINS: MarkdownOptions['remarkPlugins'] = [remarkGfm, remarkBreaks]
@@ -291,26 +308,145 @@ function MessageAttachments({
   )
 }
 
+function MarkdownView({ text }: { text: string }) {
+  return (
+    <div className="markdown">
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
+        components={MARKDOWN_COMPONENTS}
+      >
+        {text}
+      </ReactMarkdown>
+    </div>
+  )
+}
+
+interface ToolLineContextValue {
+  content: string
+  activeLine: number | null
+  setActiveLine(lineIndex: number | null): void
+}
+
+const ToolLineContext = createContext<ToolLineContextValue | null>(null)
+
+function NativeToolLine({ props }: { props: ToolCallMessagePartProps }) {
+  const context = useContext(ToolLineContext)
+  if (!context) return null
+  const { content, activeLine, setActiveLine } = context
+  const hermes = props.providerMetadata?.hermes as
+    | { lineIndex?: unknown; truncated?: unknown }
+    | undefined
+  const lineIndex =
+    typeof hermes?.lineIndex === 'number' && hermes.lineIndex >= 0 ? hermes.lineIndex : -1
+  if (lineIndex < 0) return null
+  const text = content.split('\n')[lineIndex] ?? ''
+  if (text.trim().length === 0) return null
+  const call: ToolCall = {
+    id: props.toolCallId,
+    name: props.toolName,
+    arguments: props.args,
+    truncated: hermes?.truncated === true,
+    lineIndex,
+  }
+  return (
+    <ToolProgressLine
+      call={call}
+      text={text}
+      open={activeLine === lineIndex}
+      onOpen={() => setActiveLine(lineIndex)}
+      onClose={() => setActiveLine(null)}
+    />
+  )
+}
+
+const OrdinaryToolFallback = memo(function OrdinaryToolFallback(
+  props: ToolCallMessagePartProps,
+) {
+  return <NativeToolLine props={props} />
+})
+
+function MarkdownPart({ text }: { text: string }) {
+  return <MarkdownView text={text} />
+}
+
 export const MessageItem = memo(function MessageItem({
   message,
+  index = 0,
   sessionId = null,
   attachmentRead,
   generating = false,
-  answeredPresentIds,
+  toolkit,
+  registerTools = true,
   onCopy,
-  onAnswer,
 }: MessageItemProps) {
   const isUser = message.role === 'user'
+  const [activeLine, setActiveLine] = useState<number | null>(null)
   const displayContent = isUser
     ? (answerMessageSummary(message.content) ?? message.content)
     : message.content
-  const segments = useMemo(
-    () => (isUser ? [] : buildMessageSegments(message.content, message.toolCalls)),
-    [isUser, message.content, message.toolCalls],
-  )
-  const [activeLine, setActiveLine] = useState<number | null>(null)
-  const hasTools = segments.length > 0
   const attachments = isUser ? (message.attachments ?? []) : []
+  const pendingUi =
+    !isUser &&
+    generating &&
+    (message.toolCalls ?? []).some(
+      (call) =>
+        (call.mode === 'prompt_user' || call.mode === 'render_spec') && call.result === undefined,
+    )
+  const interactiveUiIds = useMemo(
+    () =>
+      new Set(
+        (message.toolCalls ?? []).flatMap((call) =>
+          pendingUi && call.id && call.result === undefined ? [call.id] : [],
+        ),
+      ),
+    [message.toolCalls, pendingUi],
+  )
+  const status: MessageStatus = pendingUi
+    ? { type: 'requires-action', reason: 'interrupt' }
+    : isUser
+      ? { type: 'complete', reason: 'unknown' }
+      : toAssistantStatus(message)
+  const toolComponents = useMemo(
+    () =>
+      toolkit
+        ? Object.fromEntries(
+            Object.entries(toolkit).map(([name, tool]) => [name, tool.render]),
+          )
+        : undefined,
+    [toolkit],
+  )
+  const partComponents = useMemo(
+    () => ({
+      Text: MarkdownPart,
+      tools: {
+        ...(toolComponents ? { by_name: toolComponents } : {}),
+        Fallback: OrdinaryToolFallback,
+      },
+    }),
+    [toolComponents],
+  )
+  const parentAui = useAui()
+  const messageAuiConfig = useMemo(
+    () => AuiConfig({ tools: Tools({ toolkit: toolkit ?? {} }) }),
+    [toolkit],
+  )
+  const threadMessage = useMemo(() => {
+    const content: ThreadMessageLike['content'] = isUser
+      ? message.content
+      : buildAssistantContent(message.content, message.toolCalls ?? [], message.id)
+    return fromThreadMessageLike(
+      {
+        id: message.id,
+        role: message.role,
+        createdAt: new Date(message.createdAt),
+        content,
+        ...(isUser ? {} : { status }),
+      },
+      message.id,
+      { type: 'complete', reason: 'unknown' },
+    )
+  }, [isUser, message, status])
 
   return (
     <li className={`message message--${message.role}`} data-message-id={message.id}>
@@ -332,53 +468,32 @@ export const MessageItem = memo(function MessageItem({
         />
       ) : null}
 
-      {!isUser && message.content.length === 0 && message.status === 'streaming' ? (
+      {!isUser && message.content.length === 0 && message.status === 'streaming' && !pendingUi ? (
         <p className="thinking">Assistant is responding…</p>
-      ) : hasTools ? (
-        <div className="message-body message-body--tools">
-          {segments.map((segment, index) =>
-            segment.kind === 'markdown' ? (
-              <div className="markdown" key={`markdown-${index}`}>
-                <ReactMarkdown
-                  remarkPlugins={REMARK_PLUGINS}
-                  rehypePlugins={REHYPE_PLUGINS}
-                  components={MARKDOWN_COMPONENTS}
+      ) : isUser ? (
+        displayContent.trim().length === 0 ? null : <MarkdownView text={displayContent} />
+      ) : (
+        <div className="message-body">
+          {(() => {
+            const body = (
+              <MessageProvider message={threadMessage} index={index}>
+                <ToolLineContext.Provider
+                  value={{ content: message.content, activeLine, setActiveLine }}
                 >
-                  {segment.content}
-                </ReactMarkdown>
-              </div>
-            ) : segment.call.name === 'present' ? (
-              <PresentBlock
-                key={`tool-${segment.lineIndex}-${segment.call.id ?? index}`}
-                call={segment.call}
-                generating={generating}
-                answered={segment.call.id ? answeredPresentIds?.has(segment.call.id) : false}
-                status={message.status === 'streaming' ? 'streaming' : 'done'}
-                onAnswer={onAnswer}
-              />
+                  <GenerativeUiAvailabilityContext.Provider value={interactiveUiIds}>
+                    <MessagePrimitive.Parts components={partComponents} />
+                  </GenerativeUiAvailabilityContext.Provider>
+                </ToolLineContext.Provider>
+              </MessageProvider>
+            )
+            return registerTools ? (
+              <AuiProvider extends={parentAui} config={messageAuiConfig}>
+                {body}
+              </AuiProvider>
             ) : (
-              <ToolProgressLine
-                key={`tool-${segment.lineIndex}-${segment.call.id ?? index}`}
-                call={segment.call}
-                text={segment.text}
-                open={activeLine === segment.lineIndex}
-                onOpen={() => setActiveLine(segment.lineIndex)}
-                onClose={() =>
-                  setActiveLine((current) => (current === segment.lineIndex ? null : current))
-                }
-              />
-            ),
-          )}
-        </div>
-      ) : isUser && displayContent.trim().length === 0 ? null : (
-        <div className="markdown">
-          <ReactMarkdown
-            remarkPlugins={REMARK_PLUGINS}
-            rehypePlugins={REHYPE_PLUGINS}
-            components={MARKDOWN_COMPONENTS}
-          >
-            {displayContent}
-          </ReactMarkdown>
+              body
+            )
+          })()}
         </div>
       )}
 

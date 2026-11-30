@@ -3,10 +3,15 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StoredMessage, ToolCall } from '@shared/protocol'
 import { MessageItem } from '@renderer/components/MessageItem'
+import { createGenerativeToolkit } from '@renderer/generativeUi'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
 const noop = async (): Promise<void> => undefined
+const { toolkit } = createGenerativeToolkit({
+  respond: async () => true,
+  recordResult: () => undefined,
+})
 
 let root: Root | null = null
 let container: HTMLDivElement | null = null
@@ -44,7 +49,7 @@ function render(value: StoredMessage): void {
     root?.render(
       <div className="transcript-shell">
         <ol className="message-list">
-          <MessageItem key={value.id} message={value} onCopy={noop} />
+          <MessageItem key={value.id} message={value} toolkit={toolkit} onCopy={noop} />
         </ol>
       </div>,
     )

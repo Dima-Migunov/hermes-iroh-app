@@ -10,6 +10,21 @@ type StreamingChatModelAdapter = {
   run(options: ChatModelRunOptions): AsyncGenerator<ChatModelRunResult, void>
 }
 
+type ToolWaitEvent = Extract<PromptEvent, { type: 'tool_wait' }>
+type ToolResultEvent = Extract<PromptEvent, { type: 'tool_result' }>
+
+export interface ChatModelAdapterHooks {
+  onToolWait?(event: ToolWaitEvent): void
+  onToolResult?(event: ToolResultEvent): void
+}
+
+export interface HermesChatModelAdapter extends StreamingChatModelAdapter {
+  recordToolResult(toolCallId: string, result: unknown): void
+  clearToolResult(toolCallId: string): void
+}
+
+const WAITING_ON_UI = { type: 'requires-action', reason: 'interrupt' } as const
+
 const RUNNING = { type: 'running' } as const
 const ABORT = Symbol('abort')
 type AdapterEvent = PromptEvent | typeof ABORT
@@ -54,8 +69,17 @@ function waitForRetry(signal: AbortSignal): Promise<boolean> {
 export function createChatModelAdapter(
   api: PromptBridge,
   sessionId: string,
-): StreamingChatModelAdapter {
-  return {
+  hooks: ChatModelAdapterHooks = {},
+): HermesChatModelAdapter {
+  const adapter: HermesChatModelAdapter = {
+    recordToolResult(toolCallId, result) {
+      const call = adapterCalls?.find((entry) => entry.id === toolCallId)
+      if (call) call.result = result
+    },
+    clearToolResult(toolCallId) {
+      const call = adapterCalls?.find((entry) => entry.id === toolCallId)
+      if (call) delete call.result
+    },
     async *run(options: ChatModelRunOptions): AsyncGenerator<ChatModelRunResult, void> {
       const { text, attachments } = promptContent(options)
       if (!sessionId) throw new Error('No active session is available.')
@@ -185,6 +209,8 @@ export function createChatModelAdapter(
 
         let content = ''
         const toolCalls: ToolCall[] = []
+        adapterCalls = toolCalls
+        let waitingOnUi = false
         while (true) {
           const event = await nextEvent()
           if (event === ABORT) {
@@ -202,7 +228,10 @@ export function createChatModelAdapter(
               break
             case 'delta':
               content += event.content
-              yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING }
+              yield {
+                content: buildAssistantContent(content, toolCalls, runId),
+                status: waitingOnUi ? WAITING_ON_UI : RUNNING,
+              }
               break
             case 'tool':
               if (event.id === undefined || !toolCalls.some((call) => call.id === event.id)) {
@@ -212,10 +241,29 @@ export function createChatModelAdapter(
                   arguments: event.arguments,
                   truncated: event.truncated,
                   lineIndex: event.lineIndex,
+                  ...(event.mode ? { mode: event.mode } : {}),
+                  ...(event.title ? { title: event.title } : {}),
+                  ...(event.display ? { display: event.display } : {}),
                 })
               }
               yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING }
               break
+            case 'tool_wait':
+              hooks.onToolWait?.(event)
+              waitingOnUi = true
+              yield {
+                content: buildAssistantContent(content, toolCalls, runId),
+                status: WAITING_ON_UI,
+              }
+              break
+            case 'tool_result': {
+              hooks.onToolResult?.(event)
+              const call = toolCalls.find((entry) => entry.id === event.toolCallId)
+              if (call && event.result !== undefined) call.result = event.result
+              waitingOnUi = false
+              yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING }
+              break
+            }
             case 'done':
               yield {
                 content: buildAssistantContent(content, toolCalls, runId),
@@ -244,7 +292,10 @@ export function createChatModelAdapter(
       } finally {
         options.abortSignal.removeEventListener('abort', abort)
         unsubscribe()
+        adapterCalls = null
       }
     },
   }
+  let adapterCalls: ToolCall[] | null = null
+  return adapter
 }

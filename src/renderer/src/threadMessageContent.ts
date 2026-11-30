@@ -11,13 +11,21 @@ function toolPart(call: IdentifiedToolCall): ToolPart {
     toolName: call.name,
     args: call.arguments as ToolPart['args'],
     argsText: JSON.stringify(call.arguments),
+    ...(call.result === undefined ? {} : { result: call.result }),
+    ...(call.interactions === undefined
+      ? {}
+      : { unstable_interactions: call.interactions as ToolPart['unstable_interactions'] }),
     providerMetadata: {
       hermes: {
         lineIndex: call.lineIndex,
         truncated: call.truncated ?? false,
         ...(call.idMissing ? { idMissing: true } : {}),
+        ...(call.mode ? { mode: call.mode } : {}),
+        ...(call.title ? { title: call.title } : {}),
+        ...(call.display ? { display: call.display } : {}),
+        ...(call.uiState === undefined ? {} : { uiState: call.uiState }),
       },
-    },
+    } as unknown as ToolPart['providerMetadata'],
   }
 }
 

@@ -13,12 +13,13 @@ use crate::errors::{map_iroh_error_with, AppError, ErrorCode};
 use crate::iroh::bindings::endpoint_builder;
 use crate::line_decoder::LineDecoder;
 use crate::protocol::{
-    parse_server_frame, serialize_attachment_frames, serialize_prompt, AttachmentPayload,
-    ClientConfig, ConnectionState, ConnectionStatus, PromptEvent, PromptStateMachine,
+    parse_server_frame, serialize_attachment_frames, serialize_prompt, serialize_ui_response,
+    AttachmentPayload, ClientConfig, ConnectionState, ConnectionStatus, HelloFrame, PromptEvent,
+    PromptStateMachine, UiResponseFrame, HELLO_PROTOCOL_VERSION,
 };
 use crate::targets::resolve_address;
 
-pub const ALPN_PROTOCOL: &[u8] = b"iroh-channel/1";
+pub use crate::protocol::ALPN_PROTOCOL;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 pub const ATTACHMENT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -55,6 +56,7 @@ pub struct PromptStreamRequest {
     pub attachments: Vec<AttachmentPayload>,
     pub emit: EventEmitter,
     pub cancel: CancellationToken,
+    pub control: tokio::sync::mpsc::UnboundedReceiver<UiResponseFrame>,
 }
 
 enum OpenError {
@@ -69,7 +71,9 @@ fn parse_attachment_support_response(line: &str) -> Result<bool, AppError> {
 
     match response.get("type").and_then(serde_json::Value::as_str) {
         Some("hello") => {
-            if response.get("protocol").and_then(serde_json::Value::as_u64) != Some(2) {
+            if response.get("protocol").and_then(serde_json::Value::as_u64)
+                != Some(u64::from(HELLO_PROTOCOL_VERSION))
+            {
                 return Err(AppError::protocol(
                     "The server returned an unsupported attachment capability protocol.",
                 ));
@@ -293,10 +297,12 @@ impl IrohClient {
             Err(OpenError::Failed(error)) => return Err(error),
         };
 
-        if let Err(error) = send
-            .write_all(b"{\"type\":\"hello\",\"protocol\":2}\n")
-            .await
-        {
+        let hello = serde_json::to_vec(&HelloFrame {
+            kind: HelloFrame::KIND,
+            protocol: HELLO_PROTOCOL_VERSION,
+        })
+        .expect("static hello frame");
+        if let Err(error) = send.write_all(&[hello.as_slice(), b"\n"].concat()).await {
             let _ = recv.stop(0u32.into());
             return Err(map_iroh_error_with(&error, true));
         }
@@ -502,7 +508,10 @@ impl IrohClient {
                 }
             }
         }
-        let _ = send.finish();
+        // The send side stays open for correlated UI responses until the terminal
+        // frame arrives. One loop owns the writer, so control frames are serialized.
+        let mut control = request.control;
+        let mut control_open = true;
 
         let mut decoder = LineDecoder::new();
         let mut buffer = vec![0u8; READ_CHUNK_BYTES];
@@ -514,8 +523,43 @@ impl IrohClient {
 
             let read = tokio::select! {
                 _ = cancel.cancelled() => {
+                    let _ = send.finish();
                     let _ = recv.stop(0u32.into());
                     return;
+                }
+                frame = control.recv(), if control_open => {
+                    match frame {
+                        Some(frame) => {
+                            if let Ok(line) = serialize_ui_response(&frame) {
+                                let written = tokio::select! {
+                                    _ = cancel.cancelled() => None,
+                                    result = tokio::time::timeout(
+                                        self.idle_timeout,
+                                        send.write_all(line.as_bytes()),
+                                    ) => Some(result),
+                                };
+                                match written {
+                                    None => {
+                                        let _ = send.finish();
+                                        let _ = recv.stop(0u32.into());
+                                        return;
+                                    }
+                                    Some(Ok(Err(error))) => {
+                                        if !cancel.is_cancelled() {
+                                            machine.handle_transport_error(&error);
+                                        }
+                                        break;
+                                    }
+                                    Some(Err(_)) => {
+                                        break;
+                                    }
+                                    Some(Ok(Ok(()))) => {}
+                                }
+                            }
+                        }
+                        None => control_open = false,
+                    }
+                    continue;
                 }
                 result = tokio::time::timeout(self.idle_timeout, recv.read(&mut buffer)) => result,
             };
@@ -571,6 +615,7 @@ impl IrohClient {
             machine.handle_eof();
         }
 
+        let _ = send.finish();
         let _ = recv.stop(0u32.into());
     }
 
@@ -801,7 +846,7 @@ fn forward_lines(machine: &mut PromptStateMachine<'_>, lines: Vec<String>) -> Re
 mod tests {
     use super::*;
     use crate::errors::ErrorCode;
-    use crate::protocol::{ConnectionState, PromptEvent};
+    use crate::protocol::{ConnectionState, PromptEvent, UiResponseFrame, UiResponseType};
     use base64::Engine as _;
     use iroh::endpoint::{presets, RecvStream, SendStream};
     use iroh_tickets::endpoint::EndpointTicket;
@@ -851,6 +896,18 @@ mod tests {
         };
         let line = String::from_utf8_lossy(&buffer[..=newline]).into_owned();
         (line, buffer[newline + 1..].to_vec())
+    }
+
+    async fn read_prompt_lines(recv: &mut RecvStream, count: usize) -> Vec<u8> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while buffer.iter().filter(|byte| **byte == b'\n').count() < count {
+            match recv.read(&mut chunk).await {
+                Ok(Some(size)) => buffer.extend_from_slice(&chunk[..size]),
+                Ok(None) | Err(_) => break,
+            }
+        }
+        buffer
     }
 
     async fn read_prompt_bytes(recv: &mut RecvStream) -> Vec<u8> {
@@ -1015,6 +1072,8 @@ mod tests {
                 PromptEvent::Start { .. } => "start",
                 PromptEvent::Delta { .. } => "delta",
                 PromptEvent::Tool { .. } => "tool",
+                PromptEvent::ToolWait { .. } => "tool_wait",
+                PromptEvent::ToolResult { .. } => "tool_result",
                 PromptEvent::Done { .. } => "done",
                 PromptEvent::Cancelled { .. } => "cancelled",
                 PromptEvent::Error { .. } => "error",
@@ -1053,6 +1112,7 @@ mod tests {
                     emitted.lock().expect("event lock").push(event);
                 }),
                 cancel,
+                control: tokio::sync::mpsc::unbounded_channel().1,
             })
             .await;
         let collected = events.lock().expect("event lock").clone();
@@ -1080,14 +1140,14 @@ mod tests {
             start_mock_server(move |_connection, mut send, mut recv| async move {
                 assert_eq!(
                     read_prompt_line(&mut recv).await,
-                    "{\"type\":\"hello\",\"protocol\":2}\n"
+                    "{\"type\":\"hello\",\"protocol\":3}\n"
                 );
                 server_probes.fetch_add(1, Ordering::SeqCst);
                 write_line(
                     &mut send,
                     serde_json::json!({
                         "type": "hello",
-                        "protocol": 2,
+                        "protocol": 3,
                         "features": ["attachments"]
                     }),
                 )
@@ -1113,7 +1173,7 @@ mod tests {
             start_mock_server(move |_connection, mut send, mut recv| async move {
                 assert_eq!(
                     read_prompt_line(&mut recv).await,
-                    "{\"type\":\"hello\",\"protocol\":2}\n"
+                    "{\"type\":\"hello\",\"protocol\":3}\n"
                 );
                 server_probes.fetch_add(1, Ordering::SeqCst);
                 write_line(
@@ -1200,7 +1260,7 @@ mod tests {
                     &mut send,
                     serde_json::json!({
                         "type": "hello",
-                        "protocol": 2,
+                        "protocol": 3,
                         "features": ["attachments"]
                     }),
                 )
@@ -1256,7 +1316,7 @@ mod tests {
             start_mock_server_with_rounds(2, |round, _connection, mut send, mut recv| async move {
                 assert_eq!(
                     read_prompt_line(&mut recv).await,
-                    "{\"type\":\"hello\",\"protocol\":2}\n"
+                    "{\"type\":\"hello\",\"protocol\":3}\n"
                 );
                 if round == 0 {
                     write_line(
@@ -1273,7 +1333,7 @@ mod tests {
                         &mut send,
                         serde_json::json!({
                             "type": "hello",
-                            "protocol": 2,
+                            "protocol": 3,
                             "features": ["attachments"]
                         }),
                     )
@@ -1306,7 +1366,7 @@ mod tests {
                         &mut send,
                         serde_json::json!({
                             "type": "hello",
-                            "protocol": 2,
+                            "protocol": 3,
                             "features": ["attachments"]
                         }),
                     )
@@ -1591,7 +1651,7 @@ mod tests {
     async fn sends_attachment_frames_after_the_prompt_line_and_finishes() {
         let (received_tx, received_rx) = tokio::sync::oneshot::channel();
         let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
-            let bytes = read_prompt_bytes(&mut recv).await;
+            let bytes = read_prompt_lines(&mut recv, 2).await;
             let _ = received_tx.send(bytes);
             write_line(
                 &mut send,
@@ -1624,6 +1684,7 @@ mod tests {
                     emitted.lock().expect("event lock").push(event);
                 }),
                 cancel: CancellationToken::new(),
+                control: tokio::sync::mpsc::unbounded_channel().1,
             })
             .await;
 
@@ -1672,6 +1733,7 @@ mod tests {
                         emitted.lock().expect("event lock").push(event);
                     }),
                     cancel: CancellationToken::new(),
+                    control: tokio::sync::mpsc::unbounded_channel().1,
                 })
                 .await;
         });
@@ -1737,6 +1799,7 @@ mod tests {
                         emitted.lock().expect("event lock").push(event);
                     }),
                     cancel: task_cancel,
+                    control: tokio::sync::mpsc::unbounded_channel().1,
                 })
                 .await;
         });
@@ -2033,6 +2096,7 @@ mod tests {
                     emitted.lock().expect("event lock").push(event);
                 }),
                 cancel,
+                control: tokio::sync::mpsc::unbounded_channel().1,
             }),
         )
         .await
@@ -2338,5 +2402,133 @@ mod tests {
 
         client.close().await;
         endpoint.close().await;
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn keeps_the_send_side_open_for_a_ui_response() {
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({ "type": "start", "session_id": "session-1" }),
+            )
+            .await;
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "tool",
+                    "id": "call-1",
+                    "name": "prompt_user",
+                    "arguments": { "question": "Continue?" },
+                    "mode": "prompt_user",
+                    "request_id": "ui-1"
+                }),
+            )
+            .await;
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "tool_wait",
+                    "request_id": "ui-1",
+                    "tool_call_id": "call-1",
+                    "mode": "prompt_user"
+                }),
+            )
+            .await;
+            let response = read_prompt_line(&mut recv).await;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&response).expect("control json"),
+                serde_json::json!({
+                    "type": "ui_response",
+                    "request_id": "ui-1",
+                    "tool_call_id": "call-1",
+                    "response_type": "answer",
+                    "payload": { "value": "yes" }
+                })
+            );
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "tool_result",
+                    "request_id": "ui-1",
+                    "tool_call_id": "call-1",
+                    "mode": "prompt_user"
+                }),
+            )
+            .await;
+            write_line(
+                &mut send,
+                serde_json::json!({ "type": "delta", "content": "Done" }),
+            )
+            .await;
+            write_line(&mut send, serde_json::json!({ "type": "done" })).await;
+            let _ = send.finish();
+        })
+        .await;
+
+        let client = Arc::new(create_client(ticket, None));
+        let events = Arc::new(StdMutex::new(Vec::new()));
+        let emitted = Arc::clone(&events);
+        let (control, control_rx) = tokio::sync::mpsc::unbounded_channel();
+        let streaming = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move {
+                client
+                    .stream_prompt(PromptStreamRequest {
+                        request_id: "request-1".to_owned(),
+                        session_id: "session-1".to_owned(),
+                        text: "hello".to_owned(),
+                        attachments: Vec::new(),
+                        emit: Arc::new(move |event| {
+                            emitted.lock().expect("event lock").push(event);
+                        }),
+                        cancel: CancellationToken::new(),
+                        control: control_rx,
+                    })
+                    .await;
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiting = events
+                    .lock()
+                    .expect("event lock")
+                    .iter()
+                    .any(|event| matches!(event, PromptEvent::ToolWait { .. }));
+                if waiting {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("tool_wait event");
+
+        control
+            .send(UiResponseFrame {
+                kind: UiResponseFrame::KIND,
+                request_id: "ui-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                response_type: UiResponseType::Answer,
+                payload: serde_json::json!({ "value": "yes" }),
+            })
+            .expect("control frame queued");
+        drop(control);
+        tokio::time::timeout(Duration::from_secs(5), streaming)
+            .await
+            .expect("stream completes")
+            .expect("stream task");
+
+        let events = events.lock().expect("event lock").clone();
+        assert_eq!(
+            event_types(&events),
+            vec!["start", "tool", "tool_wait", "tool_result", "delta", "done"]
+        );
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, PromptEvent::Delta { content, .. } if content == "Done")));
+
+        client.close().await;
+        server.close().await;
     }
 }

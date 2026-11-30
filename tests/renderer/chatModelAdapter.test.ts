@@ -510,4 +510,66 @@ describe('createChatModelAdapter', () => {
     expect(bridge.cancelPrompt).not.toHaveBeenCalled()
     expect(bridge.unsubscribe).toHaveBeenCalledOnce()
   })
+  it('pauses on tool_wait, keeps the generator open, and resumes the same prompt', async () => {
+    const bridge = fakeBridge()
+    const submission = deferred<{ requestId: string }>()
+    bridge.sendPrompt.mockReturnValue(submission.promise)
+    const onToolWait = vi.fn()
+    const onToolResult = vi.fn()
+    const adapter = createChatModelAdapter(bridge.api, 'session-a', {
+      onToolWait,
+      onToolResult,
+    })
+    const updatesPromise = collect(adapter.run(runOptions()))
+
+    bridge.emit({ requestId: 'request-1', type: 'start', sessionId: 'session-a' })
+    bridge.emit({
+      requestId: 'request-1',
+      type: 'tool',
+      sessionId: 'session-a',
+      id: 'call-1',
+      name: 'prompt_user',
+      arguments: { question: 'Continue?' },
+      truncated: false,
+      lineIndex: -1,
+      mode: 'prompt_user',
+      title: 'Choose',
+      display: 'inline',
+      uiRequestId: 'ui-1',
+    })
+    bridge.emit({
+      requestId: 'request-1',
+      type: 'tool_wait',
+      sessionId: 'session-a',
+      uiRequestId: 'ui-1',
+      toolCallId: 'call-1',
+      responseType: 'answer',
+    })
+    submission.resolve({ requestId: 'request-1' })
+
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    adapter.recordToolResult('call-1', { value: 'Yes' })
+    bridge.emit({
+      requestId: 'request-1',
+      type: 'tool_result',
+      sessionId: 'session-a',
+      uiRequestId: 'ui-1',
+      toolCallId: 'call-1',
+    })
+    bridge.emit({ requestId: 'request-1', type: 'delta', content: 'Done' })
+    bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
+
+    const updates = await updatesPromise
+    expect(updates.some((update) => update.status?.type === 'requires-action')).toBe(true)
+    expect(updates.some((update) => JSON.stringify(update.content).includes('prompt_user'))).toBe(
+      true,
+    )
+    const final = updates.at(-1)!
+    expect(final.status).toEqual({ type: 'complete', reason: 'stop' })
+    expect(JSON.stringify(final.content)).toContain('"result":{"value":"Yes"}')
+    expect(onToolWait).toHaveBeenCalledOnce()
+    expect(onToolResult).toHaveBeenCalledOnce()
+    expect(bridge.sendPrompt).toHaveBeenCalledOnce()
+    expect(bridge.sendPrompt).toHaveBeenCalledWith({ sessionId: 'session-a', text: 'hello' })
+  })
 })

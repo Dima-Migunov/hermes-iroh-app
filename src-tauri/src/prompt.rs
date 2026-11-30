@@ -10,7 +10,10 @@ use uuid::Uuid;
 use crate::errors::{AppError, ErrorCode};
 use crate::events::EventSink;
 use crate::iroh::client::{IrohClient, PromptStreamRequest};
-use crate::protocol::{AttachmentPayload, PromptEvent, PromptSubmissionResult, ToolCall};
+use crate::protocol::{
+    serialize_ui_response, AttachmentPayload, PromptEvent, PromptSubmissionResult, ToolCall,
+    UiResponseFrame, UiResponseType,
+};
 use crate::sessions::{IdFactory, SessionStore};
 
 pub type PromptTransportRef = Arc<dyn PromptTransport>;
@@ -52,6 +55,13 @@ struct RequestState {
     assistant_message_id: Option<String>,
     cancelled: bool,
     terminal_sent: bool,
+    pending_ui: HashMap<String, PendingUiCall>,
+}
+
+#[derive(Clone, PartialEq)]
+struct PendingUiCall {
+    tool_call_id: String,
+    response_type: UiResponseType,
 }
 
 struct TrackedRequest {
@@ -60,6 +70,7 @@ struct TrackedRequest {
     state: std::sync::Mutex<RequestState>,
     cancellation: CancellationToken,
     deltas: Arc<DeltaAccumulator>,
+    control: tokio::sync::mpsc::UnboundedSender<UiResponseFrame>,
 }
 
 impl TrackedRequest {
@@ -105,7 +116,33 @@ impl TrackedRequest {
             return false;
         }
         state.terminal_sent = true;
+        state.pending_ui.clear();
         true
+    }
+
+    fn add_pending_ui(&self, request_id: String, call: PendingUiCall) {
+        self.lock_state().pending_ui.insert(request_id, call);
+    }
+
+    fn remove_pending_ui(&self, request_id: &str) {
+        self.lock_state().pending_ui.remove(request_id);
+    }
+
+    fn take_pending_ui(
+        &self,
+        request_id: &str,
+        tool_call_id: &str,
+        response_type: UiResponseType,
+    ) -> Option<PendingUiCall> {
+        let mut state = self.lock_state();
+        let matches = state.pending_ui.get(request_id).is_some_and(|call| {
+            call.tool_call_id == tool_call_id && call.response_type == response_type
+        });
+        if matches {
+            state.pending_ui.remove(request_id)
+        } else {
+            None
+        }
     }
 }
 
@@ -157,6 +194,7 @@ impl PromptCoordinator {
             return Err(AppError::configuration("The prompt is empty."));
         }
 
+        let (control, control_rx) = tokio::sync::mpsc::unbounded_channel();
         let request = {
             let mut active = self.active.lock().await;
             if active.contains_key(&input.session_id) {
@@ -172,6 +210,7 @@ impl PromptCoordinator {
                 state: std::sync::Mutex::new(RequestState::default()),
                 cancellation: CancellationToken::new(),
                 deltas: Arc::new(DeltaAccumulator::default()),
+                control,
             });
             active.insert(input.session_id.clone(), Arc::clone(&request));
             request
@@ -223,6 +262,7 @@ impl PromptCoordinator {
                 request,
                 input.text,
                 input.attachments,
+                control_rx,
             )
             .await;
             run_tasks.lock().await.remove(&task_id);
@@ -252,11 +292,64 @@ impl PromptCoordinator {
         cancelled
     }
 
+    /// Writes one correlated UI response to the stream that owns the pending call.
+    /// Returns `false` for a stale, duplicate, or cross-session response.
+    pub async fn respond_to_prompt(
+        &self,
+        request_id: &str,
+        tool_call_id: &str,
+        response_type: UiResponseType,
+        payload: serde_json::Value,
+    ) -> Result<bool, AppError> {
+        if request_id.is_empty() || tool_call_id.is_empty() {
+            return Err(AppError::configuration(
+                "The UI response is missing its request or tool call id.",
+            ));
+        }
+        if !payload.is_object() {
+            return Err(AppError::configuration(
+                "The UI response payload must be a JSON object.",
+            ));
+        }
+        let frame = UiResponseFrame {
+            kind: UiResponseFrame::KIND,
+            request_id: request_id.to_owned(),
+            tool_call_id: tool_call_id.to_owned(),
+            response_type,
+            payload,
+        };
+        // Validate the protocol bound before touching request state.
+        let _ = serialize_ui_response(&frame)?;
+
+        let request = {
+            let active = self.active.lock().await;
+            active.values().find_map(|request| {
+                request
+                    .take_pending_ui(request_id, tool_call_id, response_type)
+                    .map(|_| Arc::clone(request))
+            })
+        };
+        let Some(request) = request else {
+            return Ok(false);
+        };
+        let payload = frame.payload.clone();
+        if request.is_cancelled() || request.control.send(frame).is_err() {
+            return Ok(false);
+        }
+        if let Some(message_id) = request.assistant_id() {
+            self.sessions
+                .set_tool_result(&request.session_id, &message_id, tool_call_id, payload)
+                .await;
+        }
+        Ok(true)
+    }
+
     async fn cancel_request(&self, request: Arc<TrackedRequest>) -> bool {
         let won = request.cancel();
         if !won {
             return false;
         }
+        request.lock_state().pending_ui.clear();
         request.cancellation().cancel();
         self.events.prompt_event(PromptEvent::Cancelled {
             request_id: request.request_id.clone(),
@@ -340,6 +433,7 @@ impl DeltaAccumulator {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_prompt(
     client: PromptTransportRef,
     sessions: SessionStore,
@@ -348,6 +442,7 @@ async fn run_prompt(
     request: Arc<TrackedRequest>,
     text: String,
     attachments: Vec<AttachmentPayload>,
+    control: tokio::sync::mpsc::UnboundedReceiver<UiResponseFrame>,
 ) {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<PromptEvent>();
     let deltas = Arc::clone(&request.deltas);
@@ -382,6 +477,7 @@ async fn run_prompt(
                     }
                 }),
                 cancel,
+                control,
             })
             .await;
     });
@@ -584,6 +680,8 @@ async fn run_prompt(
                 arguments,
                 truncated,
                 line_index,
+                ui,
+                ui_request_id,
                 ..
             } => {
                 let Some(message_id) = assistant_message_id.as_deref() else {
@@ -599,6 +697,10 @@ async fn run_prompt(
                             arguments: arguments.clone(),
                             truncated,
                             line_index,
+                            mode: ui.as_ref().map(|metadata| metadata.mode),
+                            title: ui.as_ref().and_then(|metadata| metadata.title.clone()),
+                            display: ui.as_ref().and_then(|metadata| metadata.display),
+                            ..Default::default()
                         },
                     )
                     .await;
@@ -610,6 +712,56 @@ async fn run_prompt(
                     arguments,
                     truncated,
                     line_index,
+                    ui,
+                    ui_request_id,
+                });
+            }
+            PromptEvent::ToolWait {
+                ui_request_id,
+                tool_call_id,
+                response_type,
+                ..
+            } => {
+                request.add_pending_ui(
+                    ui_request_id.clone(),
+                    PendingUiCall {
+                        tool_call_id: tool_call_id.clone(),
+                        response_type,
+                    },
+                );
+                events.prompt_event(PromptEvent::ToolWait {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    ui_request_id,
+                    tool_call_id,
+                    response_type,
+                });
+            }
+            PromptEvent::ToolResult {
+                ui_request_id,
+                tool_call_id,
+                result,
+                ..
+            } => {
+                request.remove_pending_ui(&ui_request_id);
+                if let (Some(message_id), Some(result)) =
+                    (assistant_message_id.as_deref(), result.as_ref())
+                {
+                    sessions
+                        .set_tool_result(
+                            &request.session_id,
+                            message_id,
+                            &tool_call_id,
+                            result.clone(),
+                        )
+                        .await;
+                }
+                events.prompt_event(PromptEvent::ToolResult {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    ui_request_id,
+                    tool_call_id,
+                    result,
                 });
             }
             PromptEvent::Delta { content, .. } => {
@@ -744,6 +896,7 @@ pub mod tests {
     use crate::events::EventSink;
     use crate::protocol::{
         AppNotice, ConnectionStatus, MessageRole, PromptEvent, ResponseMetadata, ToolCall,
+        UiResponseType, UiToolMetadata, UiToolMode,
     };
     use crate::sessions::{SessionStore, SessionStoreOptions};
     use crate::storage::history::HistoryStore;
@@ -886,6 +1039,8 @@ pub mod tests {
                 PromptEvent::Start { .. } => "start",
                 PromptEvent::Delta { .. } => "delta",
                 PromptEvent::Tool { .. } => "tool",
+                PromptEvent::ToolWait { .. } => "tool_wait",
+                PromptEvent::ToolResult { .. } => "tool_result",
                 PromptEvent::Done { .. } => "done",
                 PromptEvent::Cancelled { .. } => "cancelled",
                 PromptEvent::Error { .. } => "error",
@@ -2310,6 +2465,8 @@ pub mod tests {
                 PromptEvent::Start { .. } => "start",
                 PromptEvent::Delta { .. } => "delta",
                 PromptEvent::Tool { .. } => "tool",
+                PromptEvent::ToolWait { .. } => "tool_wait",
+                PromptEvent::ToolResult { .. } => "tool_result",
                 PromptEvent::Done { .. } => "done",
                 PromptEvent::Cancelled { .. } => "cancelled",
                 PromptEvent::Error { .. } => "error",
@@ -2504,6 +2661,8 @@ pub mod tests {
                     arguments: serde_json::json!({ "query": "docs" }),
                     truncated: false,
                     line_index: 0,
+                    ui: None,
+                    ui_request_id: None,
                 });
                 (request.emit)(PromptEvent::Done {
                     request_id: request.request_id.clone(),
@@ -2575,6 +2734,8 @@ pub mod tests {
                     arguments: serde_json::json!({ "query": "docs" }),
                     truncated: true,
                     line_index: 1,
+                    ui: None,
+                    ui_request_id: None,
                 });
                 (request.emit)(PromptEvent::Delta {
                     request_id: request.request_id.clone(),
@@ -2671,6 +2832,8 @@ pub mod tests {
                     arguments: serde_json::json!({ "query": "docs" }),
                     truncated: false,
                     line_index: 0,
+                    ui: None,
+                    ui_request_id: None,
                 });
                 (request.emit)(PromptEvent::Delta {
                     request_id: request.request_id.clone(),
@@ -2735,6 +2898,8 @@ pub mod tests {
                     arguments: serde_json::json!({ "query": "docs" }),
                     truncated: false,
                     line_index: 0,
+                    ui: None,
+                    ui_request_id: None,
                 });
                 (request.emit)(PromptEvent::Start {
                     request_id: request.request_id.clone(),
@@ -2781,5 +2946,122 @@ pub mod tests {
         assert!(assistant.tool_calls.is_none());
 
         let _ = std::fs::remove_dir_all(&harness.directory);
+    }
+    #[tokio::test]
+    async fn writes_one_correlated_ui_response_and_ignores_duplicates() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let seen_by_transport = Arc::clone(&seen);
+        let handler: TransportFn = Arc::new(move |request| {
+            let seen = Arc::clone(&seen_by_transport);
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: "request-1".to_owned(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::Tool {
+                    request_id: "request-1".to_owned(),
+                    session_id: request.session_id.clone(),
+                    id: Some("call-1".to_owned()),
+                    name: "prompt_user".to_owned(),
+                    arguments: serde_json::json!({ "question": "Continue?" }),
+                    truncated: false,
+                    line_index: -1,
+                    ui: Some(UiToolMetadata {
+                        mode: UiToolMode::PromptUser,
+                        title: None,
+                        display: None,
+                    }),
+                    ui_request_id: Some("ui-1".to_owned()),
+                });
+                (request.emit)(PromptEvent::ToolWait {
+                    request_id: "request-1".to_owned(),
+                    session_id: request.session_id.clone(),
+                    ui_request_id: "ui-1".to_owned(),
+                    tool_call_id: "call-1".to_owned(),
+                    response_type: UiResponseType::Answer,
+                });
+                let mut control = request.control;
+                let frame = control.recv().await.expect("control frame");
+                seen.lock().expect("seen lock").push(frame);
+                (request.emit)(PromptEvent::ToolResult {
+                    request_id: "request-1".to_owned(),
+                    session_id: request.session_id.clone(),
+                    ui_request_id: "ui-1".to_owned(),
+                    tool_call_id: "call-1".to_owned(),
+                    result: None,
+                });
+                (request.emit)(PromptEvent::Done {
+                    request_id: "request-1".to_owned(),
+                    session_id: request.session_id.clone(),
+                    metadata: None,
+                });
+            })
+        });
+        let harness = Harness::new(handler).await;
+        let request = harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: "Ask me".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("prompt accepted");
+        assert_eq!(request.request_id, "request-1");
+
+        for _ in 0..200 {
+            if harness
+                .sink
+                .events()
+                .iter()
+                .any(|event| matches!(event, PromptEvent::ToolWait { .. }))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert!(harness
+            .coordinator
+            .respond_to_prompt(
+                "ui-1",
+                "call-1",
+                UiResponseType::Answer,
+                serde_json::json!({ "value": "yes" }),
+            )
+            .await
+            .expect("response accepted"));
+        assert!(!harness
+            .coordinator
+            .respond_to_prompt(
+                "ui-1",
+                "call-1",
+                UiResponseType::Answer,
+                serde_json::json!({ "value": "again" }),
+            )
+            .await
+            .expect("duplicate ignored"));
+        assert!(!harness
+            .coordinator
+            .respond_to_prompt(
+                "other",
+                "call-1",
+                UiResponseType::Answer,
+                serde_json::json!({ "value": "stale" }),
+            )
+            .await
+            .expect("stale ignored"));
+
+        harness.wait_until_idle().await;
+        let frames = seen.lock().expect("seen lock");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].request_id, "ui-1");
+        assert_eq!(frames[0].tool_call_id, "call-1");
+        assert_eq!(frames[0].response_type, UiResponseType::Answer);
+        assert_eq!(frames[0].payload, serde_json::json!({ "value": "yes" }));
+        assert_eq!(
+            event_types(&harness.sink.events()),
+            vec!["start", "tool", "tool_wait", "tool_result", "done"]
+        );
     }
 }

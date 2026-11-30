@@ -38,6 +38,7 @@ const DOCUMENTED_MEMBERS = [
   'onUpdaterState',
   'openReleasePage',
   'renameSession',
+  'respondToPrompt',
   'restartForUpdate',
   'saveConfig',
   'sendPrompt',
@@ -378,5 +379,79 @@ describe('renderer bridge', () => {
 
   it('rejects a non-function subscription handler', () => {
     expect(() => bridge.onPromptEvent(null as unknown as () => void)).toThrowError(TypeError)
+  })
+
+  it('validates and dispatches a UI response', async () => {
+    vi.mocked(invoke).mockResolvedValue(true)
+
+    await expect(
+      bridge.respondToPrompt({
+        requestId: 'ui-1',
+        toolCallId: 'call-1',
+        responseType: 'answer',
+        payload: { value: 'yes' },
+      }),
+    ).resolves.toBe(true)
+    expect(vi.mocked(invoke)).toHaveBeenCalledWith('prompt_respond', {
+      payload: {
+        requestId: 'ui-1',
+        toolCallId: 'call-1',
+        responseType: 'answer',
+        payload: { value: 'yes' },
+      },
+    })
+
+    await expect(
+      bridge.respondToPrompt({
+        requestId: '',
+        toolCallId: 'call-1',
+        responseType: 'answer',
+        payload: {},
+      }),
+    ).rejects.toThrow(TypeError)
+    await expect(
+      bridge.respondToPrompt({
+        requestId: 'ui-1',
+        toolCallId: 'call-1',
+        responseType: 'spec_validation',
+        payload: 'nope' as unknown as Record<string, unknown>,
+      }),
+    ).rejects.toThrow(TypeError)
+  })
+
+  it('forwards protocol-3 tool_wait and tool_result events unchanged', async () => {
+    const handlers = new Map<string, (event: { payload: unknown }) => void>()
+    vi.mocked(listen).mockImplementation(async (event: string, handler: any) => {
+      handlers.set(event, handler)
+      return () => undefined
+    })
+
+    const promptHandler = vi.fn()
+    bridge.onPromptEvent(promptHandler)
+    await Promise.resolve()
+
+    const events = [
+      {
+        type: 'tool_wait',
+        requestId: 'r1',
+        sessionId: 's1',
+        uiRequestId: 'ui-1',
+        toolCallId: 'call-1',
+        responseType: 'answer',
+      },
+      {
+        type: 'tool_result',
+        requestId: 'r1',
+        sessionId: 's1',
+        uiRequestId: 'ui-1',
+        toolCallId: 'call-1',
+        result: { value: 'yes' },
+      },
+    ]
+    for (const payload of events) {
+      handlers.get('prompt:event')?.({ payload })
+    }
+
+    expect(promptHandler.mock.calls.map((call) => call[0])).toEqual(events)
   })
 })

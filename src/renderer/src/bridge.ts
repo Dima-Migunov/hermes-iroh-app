@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
-import type { IpcApi, PromptSubmission } from '@shared/ipc'
+import type { IpcApi, PromptResponse, PromptSubmission } from '@shared/ipc'
 import type {
   AttachmentPayload,
   AppNotice,
@@ -144,6 +144,29 @@ function requirePromptSubmission(value: unknown): PromptSubmission {
   }
 }
 
+const MAX_UI_FRAME_BYTES = 256 * 1024
+
+function requirePromptResponse(value: unknown): PromptResponse {
+  if (!isRecord(value)) throw new TypeError('ui response must be an object.')
+  const responseType = value.responseType
+  if (responseType !== 'answer' && responseType !== 'spec_validation') {
+    throw new TypeError('ui response.responseType is invalid.')
+  }
+  if (!isRecord(value.payload)) {
+    throw new TypeError('ui response.payload must be an object.')
+  }
+  const response: PromptResponse = {
+    requestId: requireNonEmptyString(value.requestId, 'ui response.requestId'),
+    toolCallId: requireNonEmptyString(value.toolCallId, 'ui response.toolCallId'),
+    responseType,
+    payload: value.payload,
+  }
+  if (new TextEncoder().encode(JSON.stringify(response.payload)).byteLength > MAX_UI_FRAME_BYTES) {
+    throw new TypeError('ui response.payload exceeds the 256 KiB limit.')
+  }
+  return response
+}
+
 function toError(error: unknown): Error {
   if (error instanceof Error) return new Error(error.message)
   if (typeof error === 'string') return new Error(error)
@@ -252,6 +275,9 @@ const api: IpcApi = {
       payload: { sessionId: requireNonEmptyString(target.sessionId, 'cancel.sessionId') },
     })
   },
+
+  respondToPrompt: async (input: PromptResponse) =>
+    call<boolean>('prompt_respond', { payload: requirePromptResponse(input) }),
 
   copyText: async (text: string) => {
     await call('clipboard_write', { text: requireString(text, 'text') })
