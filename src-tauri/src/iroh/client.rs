@@ -21,7 +21,8 @@ use crate::targets::resolve_address;
 
 pub use crate::protocol::ALPN_PROTOCOL;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-pub const PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+// Must outlast the plugin's 600 s turn timeout and still receive its terminal frame.
+pub const PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(660);
 pub const ATTACHMENT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 pub const ATTACHMENT_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const READ_CHUNK_BYTES: usize = 64 * 1024;

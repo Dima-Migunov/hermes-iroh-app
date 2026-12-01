@@ -2,7 +2,7 @@ import { act, createElement, type ComponentType } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ToolCallMessagePartProps } from '@assistant-ui/react'
-import { createGenerativeToolkit } from '@renderer/generativeUi'
+import { createGenerativeToolkit, GenerativeUiAvailabilityContext } from '@renderer/generativeUi'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -47,6 +47,32 @@ function renderPrompt(
     root?.render(createElement(Render, partProps(args, { addResult: options.addResult })))
   })
   return { respond, recordResult }
+}
+
+function renderInactivePrompt(args: Record<string, unknown>, result?: unknown): void {
+  const { toolkit } = createGenerativeToolkit({
+    respond: async () => true,
+    recordResult: () => undefined,
+  })
+  const Render = toolkit.prompt_user.render as ComponentType<any>
+  if (!root) {
+    container = document.createElement('div')
+    document.body.append(container)
+    root = createRoot(container)
+  }
+  act(() => {
+    root?.render(
+      createElement(
+        GenerativeUiAvailabilityContext.Provider,
+        { value: new Set<string>() },
+        createElement(Render, {
+          ...partProps(args),
+          status: { type: 'complete' },
+          ...(result === undefined ? {} : { result }),
+        }),
+      ),
+    )
+  })
 }
 
 beforeEach(() => {
@@ -133,6 +159,96 @@ describe('generative prompt_user toolkit', () => {
     })
   })
 
+  it('adds a submit action to a simple prompt with choices', async () => {
+    const { respond } = renderPrompt({
+      question: 'Which country?',
+      components: [
+        {
+          _type: 'RadioGroup',
+          name: 'q0',
+          defaultValue: 'США',
+          options: [
+            { label: 'США', value: 'США' },
+            { label: 'Россия', value: 'Россия' },
+          ],
+        },
+      ],
+    })
+
+    const submit = container!.querySelector<HTMLButtonElement>('button[data-aui="button"]')
+    expect(submit).not.toBeNull()
+
+    await act(async () => {
+      submit!.click()
+      await Promise.resolve()
+    })
+
+    expect(respond).toHaveBeenCalledExactlyOnceWith('call-1', 'answer', {
+      value: { q0: 'США' },
+    })
+  })
+
+  it('turns a question with top-level choices into one-click buttons', async () => {
+    const { respond } = renderPrompt({
+      question: 'Топ-10 стран — по какому критерию?',
+      choices: ['Население', 'ВВП', 'Площадь'],
+    })
+    const buttons = container!.querySelectorAll<HTMLButtonElement>('button[data-aui="button"]')
+    expect(buttons).toHaveLength(3)
+    expect(container!.querySelector('input[type="radio"]')).toBeNull()
+
+    await act(async () => {
+      buttons[1]!.click()
+      await Promise.resolve()
+    })
+
+    expect(respond).toHaveBeenCalledExactlyOnceWith('call-1', 'answer', {
+      value: 'ВВП',
+    })
+  })
+
+  it('turns numbered options embedded in the question into one-click buttons', async () => {
+    const { respond } = renderPrompt({
+      question: 'Что обновляем? 1 — только ОС (apt upgrade), 2 — ОС + Hermes',
+    })
+    const buttons = container!.querySelectorAll<HTMLButtonElement>('button[data-aui="button"]')
+    expect(buttons).toHaveLength(2)
+    expect(buttons[0]!.textContent).toContain('только ОС (apt upgrade)')
+
+    await act(async () => {
+      buttons[1]!.click()
+      await Promise.resolve()
+    })
+
+    expect(respond).toHaveBeenCalledExactlyOnceWith('call-1', 'answer', {
+      value: 'ОС + Hermes',
+    })
+  })
+
+  it('keeps a free-text question as an input with Send', () => {
+    renderPrompt({ question: 'Как тебя зовут?' })
+    expect(container!.querySelector('input[name="answer"]')).not.toBeNull()
+    expect(container!.querySelector('button[data-aui="button"]')).not.toBeNull()
+  })
+
+  it('renders an expired simple prompt as static text', () => {
+    renderInactivePrompt({ question: 'Which country?', choices: ['USA', 'Russia'] })
+    expect(container!.querySelector('input[type="radio"]')).toBeNull()
+    expect(container!.querySelector('button[data-aui="button"]')).toBeNull()
+    expect(container!.textContent).toContain('Which country?')
+    expect(container!.textContent).toContain('USA')
+    expect(container!.textContent).toContain('Russia')
+  })
+
+  it('renders an answered simple prompt as static text', () => {
+    renderInactivePrompt(
+      { question: 'Which country?', choices: ['USA', 'Russia'] },
+      { value: { choice: 'Russia' } },
+    )
+    expect(container!.querySelector('input[type="radio"]')).toBeNull()
+    expect(container!.textContent).toContain('Answered: Russia')
+  })
+
   it('does not record a result when the server rejects the response', async () => {
     const addResult = vi.fn()
     const { respond, recordResult } = renderPrompt(
@@ -155,36 +271,21 @@ describe('generative prompt_user toolkit', () => {
     expect(addResult).not.toHaveBeenCalled()
   })
 
-  it('disables the answered block after a stored result', () => {
-    const { toolkit } = createGenerativeToolkit({
-      respond: async () => true,
-      recordResult: () => undefined,
-    })
-    const Render = toolkit.prompt_user.render as ComponentType<any>
-    if (!root) {
-      container = document.createElement('div')
-      document.body.append(container)
-      root = createRoot(container)
-    }
-    act(() => {
-      root?.render(
-        createElement(Render, {
-          ...partProps({
-            question: 'Continue?',
-            components: [
-              { _type: 'Button', label: 'Yes', _action: { type: 'answer', value: 'Yes' } },
-            ],
-          }),
-          status: { type: 'complete' },
-          result: { value: 'Yes' },
-        }),
-      )
-    })
+  it('renders an answered component prompt as static text', () => {
+    renderInactivePrompt(
+      {
+        question: 'Continue?',
+        components: [
+          { _type: 'Button', label: 'Yes', _action: { type: 'answer', value: 'Yes' } },
+        ],
+      },
+      { value: 'Yes' },
+    )
 
-    expect(container!.querySelector('[data-aui="answered"]')).not.toBeNull()
+    expect(container!.querySelector('[data-aui="static-prompt"]')).not.toBeNull()
+    expect(container!.querySelector('button[data-aui="button"]')).toBeNull()
+    expect(container!.textContent).toContain('Continue?')
     expect(container!.textContent).toContain('Answered: Yes')
-    const button = container!.querySelector<HTMLButtonElement>('button[data-aui="button"]')!
-    expect(button.closest('fieldset')?.disabled).toBe(true)
   })
   it('keeps present display-only even when an answer action is clicked', async () => {
     const respond = vi.fn(async () => true)

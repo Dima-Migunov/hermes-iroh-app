@@ -29,6 +29,18 @@ interface SessionWorkspaceProps {
   onCopy: (text: string) => Promise<void>
 }
 
+function addPendingUiId(ids: ReadonlySet<string>, id: string): ReadonlySet<string> {
+  if (ids.has(id)) return ids
+  return new Set(ids).add(id)
+}
+
+function removePendingUiId(ids: ReadonlySet<string>, id: string): ReadonlySet<string> {
+  if (!ids.has(id)) return ids
+  const next = new Set(ids)
+  next.delete(id)
+  return next
+}
+
 function draftContent(text: string, attachments: PendingAttachment[]) {
   return [
     ...(text.trim().length > 0 ? [{ type: 'text' as const, text }] : []),
@@ -57,15 +69,30 @@ export function SessionWorkspace({
   onWorkingChange,
   onCopy,
 }: SessionWorkspaceProps) {
-  const pendingUiRef = useRef(new Map<string, { requestId: string }>())
+  const pendingUiRef = useRef(new Map<string, { requestId: string; runId: string }>())
+  const [pendingUiIds, setPendingUiIds] = useState<ReadonlySet<string>>(() => new Set())
   const chatModel = useMemo(
     () =>
       createChatModelAdapter(bridge, sessionId, {
         onToolWait(event) {
-          pendingUiRef.current.set(event.toolCallId, { requestId: event.uiRequestId })
+          pendingUiRef.current.set(event.toolCallId, {
+            requestId: event.uiRequestId,
+            runId: event.requestId,
+          })
+          setPendingUiIds((ids) => addPendingUiId(ids, event.toolCallId))
         },
         onToolResult(event) {
           pendingUiRef.current.delete(event.toolCallId)
+          setPendingUiIds((ids) => removePendingUiId(ids, event.toolCallId))
+        },
+        onRunEnd(runId) {
+          if (runId === null) return
+          const finished = [...pendingUiRef.current].flatMap(([toolCallId, pending]) =>
+            pending.runId === runId ? [toolCallId] : [],
+          )
+          for (const toolCallId of finished) pendingUiRef.current.delete(toolCallId)
+          if (finished.length === 0) return
+          setPendingUiIds((ids) => finished.reduce(removePendingUiId, ids))
         },
       }),
     [sessionId],
@@ -86,6 +113,7 @@ export function SessionWorkspace({
             return ok
           } finally {
             pendingUiRef.current.delete(toolCallId)
+            setPendingUiIds((ids) => removePendingUiId(ids, toolCallId))
           }
         },
         recordResult: (toolCallId, result) => chatModel.recordToolResult(toolCallId, result),
@@ -219,6 +247,7 @@ export function SessionWorkspace({
         <Transcript
           messages={messages}
           generating={generating}
+          pendingUiIds={pendingUiIds}
           sessionId={sessionId}
           attachmentRead={bridge.attachmentRead}
           toolkit={toolkit}

@@ -271,6 +271,8 @@ pub struct ToolCall {
     pub truncated: bool,
     pub line_index: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_offset: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<UiToolMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
@@ -382,11 +384,14 @@ pub enum PromptEvent {
         arguments: Value,
         truncated: bool,
         line_index: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        content_offset: Option<usize>,
         #[serde(flatten)]
         ui: Option<UiToolMetadata>,
         #[serde(skip_serializing_if = "Option::is_none")]
         ui_request_id: Option<String>,
     },
+    #[serde(rename = "tool_wait")]
     ToolWait {
         request_id: String,
         session_id: String,
@@ -394,6 +399,7 @@ pub enum PromptEvent {
         tool_call_id: String,
         response_type: UiResponseType,
     },
+    #[serde(rename = "tool_result")]
     ToolResult {
         request_id: String,
         session_id: String,
@@ -891,6 +897,7 @@ impl<'a> PromptStateMachine<'a> {
                         arguments,
                         truncated,
                         line_index: -1,
+                        content_offset: None,
                         ui,
                         ui_request_id,
                     });
@@ -990,6 +997,7 @@ impl<'a> PromptStateMachine<'a> {
                 arguments: tool.arguments,
                 truncated: tool.truncated,
                 line_index: line_index as i64,
+                content_offset: None,
                 ui: None,
                 ui_request_id: None,
             });

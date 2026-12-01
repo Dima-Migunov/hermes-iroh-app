@@ -2017,6 +2017,25 @@ textarea:disabled {
   font-size: 12px;
 }
 
+.generative-ui__static {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.generative-ui__static-question {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.generative-ui__static-choices {
+  margin: 0;
+  padding-left: 20px;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
 .generative-ui__note,
 .generative-ui__pending {
   margin: 0;

@@ -121,6 +121,7 @@ export interface ToolCall {
   arguments: Record<string, unknown>
   truncated?: boolean
   lineIndex: number
+  contentOffset?: number
   mode?: UiToolMode
   title?: string
   display?: UiToolDisplay
@@ -213,6 +214,7 @@ export type PromptEvent =
       arguments: Record<string, unknown>
       truncated: boolean
       lineIndex: number
+      contentOffset?: number
       mode?: UiToolMode
       title?: string
       display?: UiToolDisplay

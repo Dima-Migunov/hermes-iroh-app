@@ -771,19 +771,28 @@ impl SessionStore {
         schedule_save(&mut inner, &self.inner, session_id);
     }
 
-    pub async fn append_tool_call(&self, session_id: &str, message_id: &str, call: ToolCall) {
+    pub async fn append_tool_call(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        mut call: ToolCall,
+    ) -> Option<usize> {
         let mut inner = self.inner.lock().await;
-        let Some(messages) = inner.messages.get_mut(session_id) else {
-            return;
-        };
-        let Some(message) = messages.iter_mut().find(|message| message.id == message_id) else {
-            return;
-        };
+        let messages = inner.messages.get_mut(session_id)?;
+        let message = messages
+            .iter_mut()
+            .find(|message| message.id == message_id)?;
 
+        if call.line_index < 0 {
+            // Unbound UI calls render at the text position where they arrived.
+            call.content_offset = Some(message.content.encode_utf16().count());
+        }
+        let content_offset = call.content_offset;
         message.tool_calls.get_or_insert_with(Vec::new).push(call);
         let updated_at = now_iso(&inner);
         touch_session(&mut inner, session_id, &updated_at);
         schedule_save(&mut inner, &self.inner, session_id);
+        content_offset
     }
 
     pub async fn set_tool_result(
@@ -1787,6 +1796,54 @@ mod tests {
         assert_eq!(restored.status, MessageStatus::Complete);
         assert_eq!(restored.content, "Hello");
         assert_eq!(restored.metadata, Some(metadata));
+    }
+
+    #[tokio::test]
+    async fn records_the_content_offset_of_unbound_ui_calls() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+        harness
+            .store
+            .append_user_message(&session_id, "ask", &[])
+            .await
+            .expect("append");
+        let assistant = harness
+            .store
+            .begin_assistant_message(&session_id)
+            .await
+            .expect("assistant");
+        harness
+            .store
+            .append_delta(&session_id, &assistant.id, "Привет\n")
+            .await;
+
+        let offset = harness
+            .store
+            .append_tool_call(
+                &session_id,
+                &assistant.id,
+                ToolCall {
+                    id: Some("call-ui".to_owned()),
+                    name: "prompt_user".to_owned(),
+                    arguments: serde_json::json!({ "question": "Continue?" }),
+                    truncated: false,
+                    line_index: -1,
+                    mode: Some(crate::protocol::UiToolMode::PromptUser),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        assert_eq!(offset, Some("Привет\n".encode_utf16().count()));
+        let snapshot = harness.store.get_active_snapshot().await.expect("snapshot");
+        let call = snapshot
+            .messages
+            .iter()
+            .find(|message| message.role == MessageRole::Assistant)
+            .and_then(|message| message.tool_calls.as_ref()?.first())
+            .expect("tool call");
+        assert_eq!(call.content_offset, Some("Привет\n".encode_utf16().count()));
     }
 
     #[tokio::test]

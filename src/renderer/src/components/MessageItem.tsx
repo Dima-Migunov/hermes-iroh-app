@@ -53,11 +53,13 @@ interface MessageItemProps {
   index?: number
   sessionId?: string | null
   attachmentRead?: IpcApi['attachmentRead']
-  generating?: boolean
+  pendingUiIds?: ReadonlySet<string>
   toolkit?: Record<string, ToolDefinition>
   registerTools?: boolean
   onCopy: (text: string) => Promise<void>
 }
+
+const EMPTY_PENDING_UI_IDS: ReadonlySet<string> = new Set()
 
 const REMARK_PLUGINS: MarkdownOptions['remarkPlugins'] = [remarkGfm, remarkBreaks]
 const REHYPE_PLUGINS: MarkdownOptions['rehypePlugins'] = [rehypeSanitize, rehypeHighlight]
@@ -375,7 +377,7 @@ export const MessageItem = memo(function MessageItem({
   index = 0,
   sessionId = null,
   attachmentRead,
-  generating = false,
+  pendingUiIds = EMPTY_PENDING_UI_IDS,
   toolkit,
   registerTools = true,
   onCopy,
@@ -388,20 +390,9 @@ export const MessageItem = memo(function MessageItem({
   const attachments = isUser ? (message.attachments ?? []) : []
   const pendingUi =
     !isUser &&
-    generating &&
     (message.toolCalls ?? []).some(
-      (call) =>
-        (call.mode === 'prompt_user' || call.mode === 'render_spec') && call.result === undefined,
+      (call) => call.id !== undefined && pendingUiIds.has(call.id),
     )
-  const interactiveUiIds = useMemo(
-    () =>
-      new Set(
-        (message.toolCalls ?? []).flatMap((call) =>
-          pendingUi && call.id && call.result === undefined ? [call.id] : [],
-        ),
-      ),
-    [message.toolCalls, pendingUi],
-  )
   const status: MessageStatus = pendingUi
     ? { type: 'requires-action', reason: 'interrupt' }
     : isUser
@@ -468,7 +459,11 @@ export const MessageItem = memo(function MessageItem({
         />
       ) : null}
 
-      {!isUser && message.content.length === 0 && message.status === 'streaming' && !pendingUi ? (
+      {!isUser &&
+      message.content.length === 0 &&
+      (message.toolCalls?.length ?? 0) === 0 &&
+      message.status === 'streaming' &&
+      !pendingUi ? (
         <p className="thinking">Assistant is responding…</p>
       ) : isUser ? (
         displayContent.trim().length === 0 ? null : <MarkdownView text={displayContent} />
@@ -480,7 +475,7 @@ export const MessageItem = memo(function MessageItem({
                 <ToolLineContext.Provider
                   value={{ content: message.content, activeLine, setActiveLine }}
                 >
-                  <GenerativeUiAvailabilityContext.Provider value={interactiveUiIds}>
+                  <GenerativeUiAvailabilityContext.Provider value={pendingUiIds}>
                     <MessagePrimitive.Parts components={partComponents} />
                   </GenerativeUiAvailabilityContext.Provider>
                 </ToolLineContext.Provider>

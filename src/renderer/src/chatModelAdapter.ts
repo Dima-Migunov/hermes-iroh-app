@@ -16,6 +16,7 @@ type ToolResultEvent = Extract<PromptEvent, { type: 'tool_result' }>
 export interface ChatModelAdapterHooks {
   onToolWait?(event: ToolWaitEvent): void
   onToolResult?(event: ToolResultEvent): void
+  onRunEnd?(requestId: string | null): void
 }
 
 export interface HermesChatModelAdapter extends StreamingChatModelAdapter {
@@ -27,7 +28,8 @@ const WAITING_ON_UI = { type: 'requires-action', reason: 'interrupt' } as const
 
 const RUNNING = { type: 'running' } as const
 const ABORT = Symbol('abort')
-type AdapterEvent = PromptEvent | typeof ABORT
+const REFRESH = Symbol('refresh')
+type AdapterEvent = PromptEvent | typeof ABORT | typeof REFRESH
 
 function promptContent(options: ChatModelRunOptions): {
   text: string
@@ -74,7 +76,9 @@ export function createChatModelAdapter(
   const adapter: HermesChatModelAdapter = {
     recordToolResult(toolCallId, result) {
       const call = adapterCalls?.find((entry) => entry.id === toolCallId)
-      if (call) call.result = result
+      if (!call) return
+      call.result = result
+      refreshRun?.()
     },
     clearToolResult(toolCallId) {
       const call = adapterCalls?.find((entry) => entry.id === toolCallId)
@@ -210,6 +214,7 @@ export function createChatModelAdapter(
         let content = ''
         const toolCalls: ToolCall[] = []
         adapterCalls = toolCalls
+        refreshRun = () => enqueue(REFRESH)
         let waitingOnUi = false
         while (true) {
           const event = await nextEvent()
@@ -221,6 +226,12 @@ export function createChatModelAdapter(
               status: { type: 'incomplete', reason: 'cancelled' },
             }
             return
+          }
+          if (event === REFRESH) {
+            // The user answered a prompt; show it now, not after the server's next frame.
+            waitingOnUi = false
+            yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING }
+            continue
           }
           switch (event.type) {
             case 'start':
@@ -241,6 +252,9 @@ export function createChatModelAdapter(
                   arguments: event.arguments,
                   truncated: event.truncated,
                   lineIndex: event.lineIndex,
+                  ...(event.contentOffset === undefined
+                    ? {}
+                    : { contentOffset: event.contentOffset }),
                   ...(event.mode ? { mode: event.mode } : {}),
                   ...(event.title ? { title: event.title } : {}),
                   ...(event.display ? { display: event.display } : {}),
@@ -293,9 +307,12 @@ export function createChatModelAdapter(
         options.abortSignal.removeEventListener('abort', abort)
         unsubscribe()
         adapterCalls = null
+        refreshRun = null
+        hooks.onRunEnd?.(requestId)
       }
     },
   }
   let adapterCalls: ToolCall[] | null = null
+  let refreshRun: (() => void) | null = null
   return adapter
 }

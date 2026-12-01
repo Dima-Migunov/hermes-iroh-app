@@ -270,7 +270,7 @@ describe('present generative UI', () => {
     expect(container!.querySelector('[data-aui="text"]')).toBeNull()
   })
 
-  it('renders a prompt_user card and disables it after an answer', () => {
+  it('renders a prompt_user card as static text after an answer', () => {
     const call: ToolCall = {
       id: 'prompt-1',
       name: 'prompt_user',
@@ -302,10 +302,9 @@ describe('present generative UI', () => {
     })
 
     expect(container!.querySelector('.generative-ui')?.textContent).toContain('Continue?')
-    expect(container!.querySelector('[data-aui="answered"]')).not.toBeNull()
+    expect(container!.querySelector('[data-aui="static-prompt"]')).not.toBeNull()
     expect(container!.textContent).toContain('Answered: Yes')
-    const button = container!.querySelector<HTMLButtonElement>('button[data-aui="button"]')!
-    expect(button.closest('fieldset')?.disabled).toBe(true)
+    expect(container!.querySelector('button[data-aui="button"]')).toBeNull()
   })
 
   it('answers a live prompt form that uses the resume action', async () => {
@@ -368,7 +367,7 @@ describe('present generative UI', () => {
     }
     act(() => {
       root?.render(
-        <MessageItem message={message} generating toolkit={liveToolkit} onCopy={noop} />,
+        <MessageItem message={message} pendingUiIds={new Set(['prompt-1'])} toolkit={liveToolkit} onCopy={noop} />,
       )
     })
 
@@ -465,8 +464,10 @@ describe('present generative UI', () => {
       root?.render(<MessageItem message={message} toolkit={toolkit} onCopy={noop} />)
     })
 
-    const button = container!.querySelector<HTMLButtonElement>('button[data-aui="button"]')!
-    expect(button.closest('fieldset')?.disabled).toBe(true)
-    expect(container!.textContent).toContain('no longer available')
+    const button = container!.querySelector<HTMLButtonElement>('button[data-aui="button"]')
+    expect(button).toBeNull()
+    expect(container!.querySelector('[data-aui="static-prompt"]')).not.toBeNull()
+    expect(container!.textContent).toContain('Continue?')
+    expect(container!.textContent).toContain('Not answered')
   })
 })

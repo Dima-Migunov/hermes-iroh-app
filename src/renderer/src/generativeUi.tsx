@@ -89,6 +89,120 @@ function fieldRenderer(name: 'Input' | 'Select' | 'DatePicker'): (props: any) =>
   return (props) => <LabeledField label={props.label}>{render(props)}</LabeledField>
 }
 
+function hasSubmitControl(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasSubmitControl)
+  if (!isRecord(value)) return false
+  if (value._type === 'Button' && (value.submit === true || isRecord(value._action))) return true
+  if (value._type === 'Card' && value.asForm === true && isRecord(value.confirm)) return true
+  return 'children' in value && hasSubmitControl(value.children)
+}
+
+function promptChildren(node: unknown): unknown[] {
+  if (Array.isArray(node)) return node
+  if (isRecord(node) && node._type === undefined && Array.isArray(node.children)) {
+    return node.children
+  }
+  return [node]
+}
+
+/** A simple options prompt has no Form/Button, so add the missing submit action. */
+function withPromptSubmit(node: unknown): unknown {
+  if (hasSubmitControl(node)) return node
+  const submit = { _type: 'Button', label: 'Send', submit: true }
+  if (isRecord(node) && node._type === 'Form') {
+    return { ...node, children: [...promptChildren(node.children), submit] }
+  }
+  return {
+    _type: 'Form',
+    _action: { type: 'answer' },
+    children: [...promptChildren(node), submit],
+  }
+}
+
+/** Models sometimes embed numbered options in the question text. */
+function numberedChoices(
+  question: string,
+): { question: string; choices: string[] } | undefined {
+  const pattern = /(?:^|[\s,;(])\s*(\d{1,2})\s*[.):—–-]\s*/g
+  const matches = [...question.matchAll(pattern)]
+  if (matches.length < 2) return undefined
+  if (matches.some((match, index) => Number(match[1]) !== index + 1)) return undefined
+  const prompt = question
+    .slice(0, matches[0]!.index)
+    .trim()
+    .replace(/[\s,;:—–-]+$/, '')
+  if (prompt.length === 0) return undefined
+  const choices = matches.map((match, index) => {
+    const start = match.index! + match[0].length
+    const end = index + 1 < matches.length ? matches[index + 1]!.index! : question.length
+    return question
+      .slice(start, end)
+      .trim()
+      .replace(/[\s,;.]+$/, '')
+  })
+  return choices.every((choice) => choice.length > 0) ? { question: prompt, choices } : undefined
+}
+
+/** Models sometimes send `{question, choices}`; each choice becomes a one-click answer. */
+function normalizePromptPayload(value: unknown): unknown {
+  if (!isRecord(value) || value.components !== undefined || value.content !== undefined) {
+    return value
+  }
+  if (componentType(value) !== undefined || 'children' in value) return value
+  if (typeof value.question !== 'string' || value.question.trim().length === 0) return value
+  const choices = Array.isArray(value.choices)
+    ? value.choices.filter(
+        (choice): choice is string => typeof choice === 'string' && choice.trim().length > 0,
+      )
+    : []
+  const embedded = choices.length === 0 ? numberedChoices(value.question) : undefined
+  const options = choices.length > 0 ? choices : (embedded?.choices ?? [])
+  const control =
+    options.length > 0
+      ? {
+          _type: 'Col',
+          children: options.map((choice) => ({
+            _type: 'Button',
+            label: choice,
+            _action: { type: 'answer', value: choice },
+          })),
+        }
+      : { _type: 'Input', name: 'answer', required: true }
+  return { question: embedded?.question ?? value.question, components: [control] }
+}
+
+type PromptSummary = { question?: string; choices: string[] }
+
+/** Question text and radio choices from a normalized prompt payload. */
+function promptSummary(node: unknown): PromptSummary {
+  const record = isRecord(node) ? node : {}
+  const question =
+    typeof record.question === 'string' && record.question.trim().length > 0
+      ? record.question
+      : undefined
+  const components = Array.isArray(record.components) ? record.components : []
+  const control = components.length === 1 ? components[0] : undefined
+  const buttonChoices = (node: unknown): string[] =>
+    isRecord(node) && Array.isArray(node.children)
+      ? node.children.flatMap((child) =>
+          isRecord(child) && child._type === 'Button' && typeof child.label === 'string'
+            ? [child.label]
+            : [],
+        )
+      : []
+  const choices =
+    isRecord(control) && control._type === 'RadioGroup' && Array.isArray(control.options)
+      ? control.options.flatMap((option) =>
+          isRecord(option) && typeof option.label === 'string' ? [option.label] : [],
+        )
+      : isRecord(control) && (control._type === 'Col' || control._type === 'Row')
+        ? buttonChoices(control)
+        : Array.isArray(record.choices)
+          ? record.choices.filter((choice): choice is string => typeof choice === 'string')
+          : []
+  return { question, choices }
+}
+
 /**
  * Builds the component allowlist. Entries may override a default or add a
  * custom component; any type outside the result is never rendered.
@@ -320,11 +434,40 @@ function answerSummary(result: unknown): string | undefined {
   if (value === null) return 'none'
   if (Array.isArray(value)) return value.map(String).join(', ')
   if (isRecord(value)) {
-    return Object.entries(value)
-      .map(([key, entry]) => `${key}: ${String(entry)}`)
-      .join(' · ')
+    const entries = Object.entries(value)
+    return entries.length === 1
+      ? String(entries[0]![1])
+      : entries.map(([key, entry]) => `${key}: ${String(entry)}`).join(' · ')
   }
   return undefined
+}
+
+function StaticPrompt({ prompt, answer }: { prompt: PromptSummary; answer?: string }) {
+  return (
+    <div className="generative-ui__static" data-aui="static-prompt">
+      {prompt.question !== undefined ? (
+        <p className="generative-ui__static-question">{prompt.question}</p>
+      ) : null}
+      {answer !== undefined ? (
+        <p className="generative-ui__answer" role="note">
+          Answered: {answer}
+        </p>
+      ) : (
+        <>
+          {prompt.choices.length > 0 ? (
+            <ul className="generative-ui__static-choices">
+              {prompt.choices.map((choice) => (
+                <li key={choice}>{choice}</li>
+              ))}
+            </ul>
+          ) : null}
+          <p className="generative-ui__note" role="note">
+            Not answered.
+          </p>
+        </>
+      )}
+    </div>
+  )
 }
 
 function GenerativeFrame({
@@ -487,18 +630,24 @@ export function createGenerativeToolkit(options: GenerativeToolkitOptions): {
         const availability = useContext(GenerativeUiAvailabilityContext)
         const interactive = availability === null || availability.has(props.toolCallId)
         if (interactive) activeToolCallId = props.toolCallId
+        const payload = normalizePromptPayload(props.args)
+        const summary = promptSummary(payload)
         const prepared = prepareGenerativePayload(
-          props.args,
+          payload,
           props.providerMetadata?.hermes?.truncated === true,
         )
+        const staticView =
+          prepared.status === 'ready' && (!interactive || props.result !== undefined)
         const content =
           prepared.status === 'unavailable' ? (
             <GenerativeFallback reason={prepared.reason} />
+          ) : staticView ? (
+            <StaticPrompt prompt={summary} answer={answerSummary(props.result)} />
           ) : (
             <>
               {createElement(renderPrompt as ComponentType<any>, {
                 ...props,
-                args: prepared.node,
+                args: withPromptSubmit(prepared.node),
               })}
               {prepared.unsupported ? <GenerativeFallback reason="unsupported" /> : null}
             </>
@@ -507,9 +656,9 @@ export function createGenerativeToolkit(options: GenerativeToolkitOptions): {
           <GenerativeFrame
             title={props.args.title}
             display={props.args.display}
-            result={props.result}
+            result={staticView ? undefined : props.result}
           >
-            {interactive || props.result !== undefined ? (
+            {staticView || interactive || props.result !== undefined ? (
               content
             ) : (
               <>

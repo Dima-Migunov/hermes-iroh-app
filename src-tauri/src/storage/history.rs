@@ -566,6 +566,10 @@ fn normalize_tool_calls(value: &Value) -> Option<Vec<ToolCall>> {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             line_index,
+            content_offset: record
+                .get("contentOffset")
+                .and_then(Value::as_u64)
+                .and_then(|value| usize::try_from(value).ok()),
             mode: record
                 .get("mode")
                 .and_then(|value| serde_json::from_value::<UiToolMode>(value.clone()).ok()),
@@ -1266,6 +1270,7 @@ mod tests {
             arguments: json!({ "question": "Continue?" }),
             truncated: false,
             line_index: -1,
+            content_offset: Some(3),
             mode: Some(UiToolMode::PromptUser),
             title: Some("Choose".to_owned()),
             display: Some(UiToolDisplay::Standalone),

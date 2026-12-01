@@ -1,6 +1,7 @@
 import { fromThreadMessageLike, type ThreadMessageLike } from '@assistant-ui/react'
 import type { StoredAttachment, StoredMessage } from '@shared/protocol'
 import { describe, expect, it } from 'vitest'
+import { buildAssistantContent } from '@renderer/threadMessageContent'
 import { fromThreadMessages, toThreadMessages } from '@renderer/threadMessages'
 
 function message(overrides: Partial<StoredMessage> = {}): StoredMessage {
@@ -388,4 +389,51 @@ describe('toThreadMessages', () => {
     expect(back[0]?.content).toBe('Choose\n')
   })
 
+  it('round-trips an unbound UI call content offset', () => {
+    const stored = [
+      message({
+        id: 'assistant-offset',
+        content: 'Before\nAfter\n',
+        toolCalls: [
+          {
+            id: 'call-ui',
+            name: 'prompt_user',
+            arguments: { question: 'Continue?' },
+            lineIndex: -1,
+            contentOffset: 'Before\n'.length,
+            mode: 'prompt_user',
+          },
+        ],
+      }),
+    ]
+
+    const back = fromThreadMessages(toThreadMessages(stored))
+    expect(back[0]?.toolCalls?.[0]?.contentOffset).toBe('Before\n'.length)
+  })
+})
+
+describe('buildAssistantContent', () => {
+  it('inserts an unbound UI call at its recorded content offset', () => {
+    const content = 'Before\nAfter\n'
+    const parts = buildAssistantContent(
+      content,
+      [
+        {
+          id: 'call-ui',
+          name: 'prompt_user',
+          arguments: { question: 'Continue?' },
+          lineIndex: -1,
+          contentOffset: 'Before\n'.length,
+          mode: 'prompt_user',
+        },
+      ],
+      'request-1',
+    )
+
+    expect(parts).toEqual([
+      { type: 'text', text: 'Before\n' },
+      expect.objectContaining({ type: 'tool-call', toolCallId: 'call-ui' }),
+      { type: 'text', text: 'After\n' },
+    ])
+  })
 })

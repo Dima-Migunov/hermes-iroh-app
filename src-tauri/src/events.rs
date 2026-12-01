@@ -53,7 +53,7 @@ impl EventSink for TauriEventSink {
 mod tests {
     use super::*;
     use crate::errors::ErrorCode;
-    use crate::protocol::{UiToolMetadata, UiToolMode};
+    use crate::protocol::{UiResponseType, UiToolMetadata, UiToolMode};
     use serde_json::json;
 
     #[test]
@@ -137,6 +137,7 @@ mod tests {
                 arguments: json!({}),
                 truncated: false,
                 line_index: -1,
+                content_offset: None,
                 ui: Some(UiToolMetadata {
                     mode: UiToolMode::PromptUser,
                     title: Some("Choose".to_owned()),
@@ -156,6 +157,44 @@ mod tests {
                 "lineIndex": -1,
                 "mode": "prompt_user",
                 "title": "Choose"
+            })
+        );
+
+        assert_eq!(
+            serde_json::to_value(PromptEvent::ToolWait {
+                request_id: "request-1".to_owned(),
+                session_id: "session-1".to_owned(),
+                ui_request_id: "ui-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                response_type: UiResponseType::Answer,
+            })
+            .expect("tool_wait"),
+            json!({
+                "type": "tool_wait",
+                "requestId": "request-1",
+                "sessionId": "session-1",
+                "uiRequestId": "ui-1",
+                "toolCallId": "call-1",
+                "responseType": "answer"
+            })
+        );
+
+        assert_eq!(
+            serde_json::to_value(PromptEvent::ToolResult {
+                request_id: "request-1".to_owned(),
+                session_id: "session-1".to_owned(),
+                ui_request_id: "ui-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                result: Some(json!({ "value": "Yes" })),
+            })
+            .expect("tool_result"),
+            json!({
+                "type": "tool_result",
+                "requestId": "request-1",
+                "sessionId": "session-1",
+                "uiRequestId": "ui-1",
+                "toolCallId": "call-1",
+                "result": { "value": "Yes" }
             })
         );
     }

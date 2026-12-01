@@ -794,6 +794,8 @@ Matched tool calls are persisted with the assistant message as an additive optio
 | Attachment is rejected before sending | Files must be non-empty, at most 10 MiB each, and at most 25 MiB total for one draft (10 files maximum). The composer shows which limit was exceeded and keeps the rest of the draft. |
 | Clipboard image is not attached | The webview exposed no clipboard file or text and the backend could not read an image. Copy the image again or use the attach control; the draft is preserved. |
 | A prompt submitted during a response does not start yet | It is queued for that session. It starts automatically after the active turn completes, fails, or is stopped; use the queue's remove control to discard it. Queues are in memory only and clear on restart. |
+| A question appears as plain text instead of an interactive block | Hermes used its built-in `clarify` tool. Enable plugin tool override on the host (`plugins.entries.iroh-channel.allow_tool_override: true`), restart the gateway, and retry; the plugin then routes `clarify` through `prompt_user`. |
+| An answered form shows no reply for minutes | The answer was sent and Hermes is still working on the turn; the client reports a timeout only after about 11 minutes without a frame. Use **Stop** to cancel earlier. |
 | History notice after launch | A history file was invalid; it was preserved as `*.corrupt-*` and that session starts empty. |
 | Installer rejected for size | Every installer must be at most 25 MB. The release workflow fails instead of publishing an oversized asset. |
 | Update notice does not appear | Desktop checks run shortly after launch and then every 12 hours; Android checks the same manifest. Only the newest non-prerelease GitHub release is offered, so a prerelease tag is ignored. Failed checks stay silent and retry later. |
@@ -998,8 +1000,8 @@ git tag --delete v0.2.1
     nothing. Restart and reopen the session: the block remains read-only.
 23. Submit a form with several named controls while its session is idle and then while another
     session's response is running. Expected: the readable summary contains the submitted field
-    values, controls are disabled only while their own session is generating, and no raw answer
-    marker or tool id appears in the transcript or rail.
+    values, the block no longer offers active controls, and no raw answer marker or tool id
+    appears in the transcript or rail.
 24. Exercise truncated, invalid, unknown-only, and oversized `present` payloads with a protocol
     test server. Expected: each shows a visible interactive-block fallback; surrounding Markdown,
     the composer, and ordinary tool rows remain usable.

@@ -687,7 +687,19 @@ async fn run_prompt(
                 let Some(message_id) = assistant_message_id.as_deref() else {
                     continue;
                 };
-                sessions
+                let buffered = deltas.take();
+                if !buffered.is_empty() {
+                    emit_buffered(
+                        buffered,
+                        &request.session_id,
+                        assistant_message_id.as_deref(),
+                        &sessions,
+                        &events,
+                        &request.request_id,
+                    )
+                    .await;
+                }
+                let content_offset = sessions
                     .append_tool_call(
                         &request.session_id,
                         message_id,
@@ -712,6 +724,7 @@ async fn run_prompt(
                     arguments,
                     truncated,
                     line_index,
+                    content_offset,
                     ui,
                     ui_request_id,
                 });
@@ -2661,6 +2674,7 @@ pub mod tests {
                     arguments: serde_json::json!({ "query": "docs" }),
                     truncated: false,
                     line_index: 0,
+                    content_offset: None,
                     ui: None,
                     ui_request_id: None,
                 });
@@ -2734,6 +2748,7 @@ pub mod tests {
                     arguments: serde_json::json!({ "query": "docs" }),
                     truncated: true,
                     line_index: 1,
+                    content_offset: None,
                     ui: None,
                     ui_request_id: None,
                 });
@@ -2832,6 +2847,7 @@ pub mod tests {
                     arguments: serde_json::json!({ "query": "docs" }),
                     truncated: false,
                     line_index: 0,
+                    content_offset: None,
                     ui: None,
                     ui_request_id: None,
                 });
@@ -2898,6 +2914,7 @@ pub mod tests {
                     arguments: serde_json::json!({ "query": "docs" }),
                     truncated: false,
                     line_index: 0,
+                    content_offset: None,
                     ui: None,
                     ui_request_id: None,
                 });
@@ -2966,6 +2983,7 @@ pub mod tests {
                     arguments: serde_json::json!({ "question": "Continue?" }),
                     truncated: false,
                     line_index: -1,
+                    content_offset: None,
                     ui: Some(UiToolMetadata {
                         mode: UiToolMode::PromptUser,
                         title: None,

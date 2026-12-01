@@ -281,6 +281,9 @@ function toolCall(part: Extract<ThreadMessageLike['content'], readonly unknown[]
     arguments: { ...part.args },
     truncated: hermes?.truncated === true,
     lineIndex: typeof hermes?.lineIndex === 'number' ? hermes.lineIndex : -1,
+    ...(typeof hermes?.contentOffset === 'number'
+      ? { contentOffset: hermes.contentOffset }
+      : {}),
     ...(typeof hermes?.mode === 'string' ? { mode: hermes.mode as ToolCall['mode'] } : {}),
     ...(typeof hermes?.title === 'string' ? { title: hermes.title } : {}),
     ...(typeof hermes?.display === 'string' ? { display: hermes.display as ToolCall['display'] } : {}),

@@ -91,6 +91,7 @@ const api = vi.hoisted(() => ({
   getNotices: vi.fn(),
   sendPrompt: vi.fn(),
   cancelPrompt: vi.fn(),
+  respondToPrompt: vi.fn(),
   attachmentSupported: vi.fn(),
   copyText: vi.fn(),
   onPromptEvent: vi.fn(),
@@ -239,6 +240,7 @@ beforeEach(() => {
   api.getActiveSession.mockResolvedValue(snapshot())
   api.getNotices.mockResolvedValue([])
   api.sendPrompt.mockResolvedValue({ requestId: 'request-a' })
+  api.respondToPrompt.mockResolvedValue(true)
   api.attachmentSupported.mockResolvedValue(true)
   api.cancelPrompt.mockResolvedValue(true)
   api.createSession.mockResolvedValue(secondSession)
@@ -339,6 +341,110 @@ describe('responsive app state', () => {
 
     expect(element.querySelector('button.copy-button')?.textContent).toBe('Copy answer')
     expect(element.querySelector('.composer-metadata')?.textContent).toContain('hermes-test')
+  })
+
+  it('answers a live prompt_user with top-level choices', async () => {
+    const element = await mount()
+    type(element, 'choose a criterion')
+    await pressEnter(element)
+    await flushRuntime()
+
+    await act(async () => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+      promptListener?.({
+        type: 'tool',
+        requestId: 'request-a',
+        sessionId: session.id,
+        id: 'call-1',
+        name: 'prompt_user',
+        arguments: {
+          question: 'Which criterion?',
+          choices: ['Population', 'GDP'],
+        },
+        truncated: false,
+        lineIndex: -1,
+        mode: 'prompt_user',
+      })
+      promptListener?.({
+        type: 'tool_wait',
+        requestId: 'request-a',
+        sessionId: session.id,
+        uiRequestId: 'ui-1',
+        toolCallId: 'call-1',
+        responseType: 'answer',
+      })
+      promptListener?.({
+        type: 'delta',
+        requestId: 'request-a',
+        content: 'Redirected current run.\n',
+      })
+    })
+    await flushRuntime()
+
+    const choices = element.querySelectorAll<HTMLButtonElement>('button[data-aui="button"]')
+    expect(choices).toHaveLength(2)
+    await act(async () => {
+      choices[1]!.click()
+    })
+    await flushRuntime()
+
+    expect(api.respondToPrompt).toHaveBeenCalledWith({
+      requestId: 'ui-1',
+      toolCallId: 'call-1',
+      responseType: 'answer',
+      payload: { value: 'GDP' },
+    })
+    expect(element.querySelectorAll('input[type="radio"]')).toHaveLength(0)
+    expect(element.querySelectorAll('button[data-aui="button"]')).toHaveLength(0)
+    expect(element.textContent).toContain('Answered: GDP')
+
+    await act(async () => {
+      promptListener?.({
+        type: 'error',
+        requestId: 'request-a',
+        sessionId: session.id,
+        code: 'timeout',
+        message: 'The server stopped responding for 660 seconds. Reconnect and try again.',
+      })
+    })
+    await flushRuntime()
+
+    expect(element.textContent).toContain('Answered: GDP')
+  })
+
+  it('keeps an old unanswered prompt read-only while a new turn runs', async () => {
+    api.getActiveSession.mockResolvedValue(
+      snapshot([
+        {
+          id: 'assistant-old',
+          role: 'assistant',
+          content: '',
+          createdAt: '2026-01-01T00:00:00.000Z',
+          status: 'interrupted',
+          toolCalls: [
+            {
+              id: 'old-call',
+              name: 'prompt_user',
+              mode: 'prompt_user',
+              arguments: { question: 'Old question?', choices: ['A', 'B'] },
+              lineIndex: -1,
+            },
+          ],
+        },
+      ]),
+    )
+
+    const element = await mount()
+    expect(element.querySelectorAll('input[type="radio"]')).toHaveLength(0)
+    expect(element.textContent).toContain('Old question?')
+
+    type(element, 'new prompt')
+    await pressEnter(element)
+    await flushRuntime()
+
+    expect(element.querySelectorAll('input[type="radio"]')).toHaveLength(0)
+    expect(element.querySelectorAll('button[data-aui="button"]')).toHaveLength(0)
+    expect(element.textContent).toContain('Not answered')
   })
 
   it('submits an attachment-only prompt with the file part and payload', async () => {

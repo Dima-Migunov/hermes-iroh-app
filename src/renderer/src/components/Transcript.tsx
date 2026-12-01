@@ -7,9 +7,12 @@ import type { ToolDefinition } from '@assistant-ui/react'
 import { MessageItem } from './MessageItem'
 import { UserMessageRail } from './UserMessageRail'
 
+const EMPTY_PENDING_UI_IDS: ReadonlySet<string> = new Set()
+
 interface TranscriptProps {
   messages: StoredMessage[]
   generating: boolean
+  pendingUiIds?: ReadonlySet<string>
   sessionId: string | null
   attachmentRead?: IpcApi['attachmentRead']
   toolkit?: Record<string, ToolDefinition>
@@ -20,6 +23,7 @@ interface TranscriptProps {
 export function Transcript({
   messages,
   generating,
+  pendingUiIds = EMPTY_PENDING_UI_IDS,
   sessionId,
   attachmentRead,
   toolkit,
@@ -99,7 +103,7 @@ export function Transcript({
                   message={message}
                   sessionId={sessionId}
                   attachmentRead={attachmentRead}
-                  generating={generating}
+                  pendingUiIds={pendingUiIds}
                   toolkit={toolkit}
                   registerTools={registerTools}
                   onCopy={onCopy}

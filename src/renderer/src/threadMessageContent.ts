@@ -18,6 +18,7 @@ function toolPart(call: IdentifiedToolCall): ToolPart {
     providerMetadata: {
       hermes: {
         lineIndex: call.lineIndex,
+        ...(call.contentOffset === undefined ? {} : { contentOffset: call.contentOffset }),
         truncated: call.truncated ?? false,
         ...(call.idMissing ? { idMissing: true } : {}),
         ...(call.mode ? { mode: call.mode } : {}),
@@ -47,40 +48,40 @@ export function buildAssistantContent(
   })
 
   const lines = content.split('\n')
-  const byLine = new Map<number, IdentifiedToolCall[]>()
-  const trailing: IdentifiedToolCall[] = []
-  for (const call of identified) {
-    if (
+  const lineEnds: number[] = []
+  let lineEnd = 0
+  for (const line of lines) {
+    lineEnd += line.length + 1
+    lineEnds.push(Math.min(lineEnd, content.length))
+  }
+
+  const positioned = identified.map((call, order) => {
+    let position: number | undefined
+    if (typeof call.contentOffset === 'number' && Number.isFinite(call.contentOffset)) {
+      position = Math.min(Math.max(call.contentOffset, 0), content.length)
+    } else if (
       Number.isInteger(call.lineIndex) &&
       call.lineIndex >= 0 &&
       call.lineIndex < lines.length &&
       lines[call.lineIndex]?.trim()
     ) {
-      const atLine = byLine.get(call.lineIndex) ?? []
-      atLine.push(call)
-      byLine.set(call.lineIndex, atLine)
-    } else {
-      trailing.push(call)
+      position = lineEnds[call.lineIndex]
     }
-  }
+    return { call, position: position ?? content.length, order }
+  })
+  positioned.sort((a, b) => a.position - b.position || a.order - b.order)
 
   const parts: ThreadAssistantMessagePart[] = []
-  let offset = 0
-  let partStart = 0
-  lines.forEach((line, index) => {
-    offset += line.length + (index < lines.length - 1 ? 1 : 0)
-    const atLine = byLine.get(index)
-    if (!atLine) return
-    if (offset > partStart) {
-      parts.push({ type: 'text', text: content.slice(partStart, offset) })
+  let cursor = 0
+  for (const { call, position } of positioned) {
+    if (position > cursor) {
+      parts.push({ type: 'text', text: content.slice(cursor, position) })
     }
-    for (const call of atLine) parts.push(toolPart(call))
-    partStart = offset
-  })
-
-  if (partStart < content.length) {
-    parts.push({ type: 'text', text: content.slice(partStart) })
+    parts.push(toolPart(call))
+    cursor = Math.max(cursor, position)
   }
-  for (const call of trailing) parts.push(toolPart(call))
+  if (cursor < content.length) {
+    parts.push({ type: 'text', text: content.slice(cursor) })
+  }
   return parts
 }
