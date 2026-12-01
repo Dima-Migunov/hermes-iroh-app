@@ -382,7 +382,7 @@ pub enum PromptEvent {
         arguments: Value,
         truncated: bool,
         line_index: i64,
-        #[serde(skip_serializing_if = "Option::is_none")]
+        #[serde(flatten)]
         ui: Option<UiToolMetadata>,
         #[serde(skip_serializing_if = "Option::is_none")]
         ui_request_id: Option<String>,

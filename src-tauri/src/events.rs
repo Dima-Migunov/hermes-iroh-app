@@ -53,6 +53,7 @@ impl EventSink for TauriEventSink {
 mod tests {
     use super::*;
     use crate::errors::ErrorCode;
+    use crate::protocol::{UiToolMetadata, UiToolMode};
     use serde_json::json;
 
     #[test]
@@ -124,6 +125,37 @@ mod tests {
                 "sessionId": "session-1",
                 "code": "connection-closed",
                 "message": "closed"
+            })
+        );
+
+        assert_eq!(
+            serde_json::to_value(PromptEvent::Tool {
+                request_id: "request-1".to_owned(),
+                session_id: "session-1".to_owned(),
+                id: Some("call-1".to_owned()),
+                name: "prompt_user".to_owned(),
+                arguments: json!({}),
+                truncated: false,
+                line_index: -1,
+                ui: Some(UiToolMetadata {
+                    mode: UiToolMode::PromptUser,
+                    title: Some("Choose".to_owned()),
+                    display: None,
+                }),
+                ui_request_id: None,
+            })
+            .expect("tool"),
+            json!({
+                "type": "tool",
+                "requestId": "request-1",
+                "sessionId": "session-1",
+                "id": "call-1",
+                "name": "prompt_user",
+                "arguments": {},
+                "truncated": false,
+                "lineIndex": -1,
+                "mode": "prompt_user",
+                "title": "Choose"
             })
         );
     }

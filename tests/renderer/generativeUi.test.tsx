@@ -202,6 +202,7 @@ describe('present generative UI', () => {
     const form = container!.querySelector('form[data-aui="form"]')
     expect(form?.querySelector('input[name="city"]')).not.toBeNull()
     expect(form?.querySelector('button')?.textContent).toBe('Send')
+    expect(container!.querySelector('.generative-ui__field-label')?.textContent).toBe('City')
   })
 
   it('shows a fallback instead of partial controls for a truncated payload', () => {
@@ -305,6 +306,81 @@ describe('present generative UI', () => {
     expect(container!.textContent).toContain('Answered: Yes')
     const button = container!.querySelector<HTMLButtonElement>('button[data-aui="button"]')!
     expect(button.closest('fieldset')?.disabled).toBe(true)
+  })
+
+  it('answers a live prompt form that uses the resume action', async () => {
+    const respond = vi.fn(async () => true)
+    const { toolkit: liveToolkit } = createGenerativeToolkit({
+      respond,
+      recordResult: () => undefined,
+    })
+    const message: StoredMessage = {
+      id: 'assistant-1',
+      role: 'assistant',
+      content: '',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      status: 'streaming',
+      toolCalls: [
+        {
+          id: 'prompt-1',
+          name: 'prompt_user',
+          mode: 'prompt_user',
+          arguments: {
+            question: 'Which update?',
+            components: [
+              {
+                _type: 'Form',
+                _action: { type: 'resume' },
+                children: [
+                  {
+                    _type: 'RadioGroup',
+                    label: 'Scope',
+                    name: 'scope',
+                    defaultValue: 'os',
+                    options: [
+                      { label: 'OS', value: 'os' },
+                      { label: 'Hermes', value: 'hermes' },
+                    ],
+                  },
+                  {
+                    _type: 'RadioGroup',
+                    label: 'Reboot',
+                    name: 'reboot',
+                    defaultValue: 'report',
+                    options: [
+                      { label: 'Report only', value: 'report' },
+                      { label: 'Reboot now', value: 'now' },
+                    ],
+                  },
+                  { _type: 'Button', label: 'Go', submit: true },
+                ],
+              },
+            ],
+          },
+          lineIndex: -1,
+        },
+      ],
+    }
+    if (!root) {
+      container = document.createElement('div')
+      document.body.append(container)
+      root = createRoot(container)
+    }
+    act(() => {
+      root?.render(
+        <MessageItem message={message} generating toolkit={liveToolkit} onCopy={noop} />,
+      )
+    })
+
+    expect(container!.textContent).not.toContain('no longer available')
+    const form = container!.querySelector('form[data-aui="form"]')!
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+
+    expect(respond).toHaveBeenCalledWith('prompt-1', 'answer', {
+      value: { scope: 'os', reboot: 'report' },
+    })
   })
 
   it('renders a registered custom component and contains an unregistered one', () => {

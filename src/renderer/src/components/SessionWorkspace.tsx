@@ -70,26 +70,29 @@ export function SessionWorkspace({
       }),
     [sessionId],
   )
-  const { toolkit } = useMemo(
+  const { toolkit, dispose } = useMemo(
     () =>
       createGenerativeToolkit({
         respond: async (toolCallId, responseType, payload) => {
           const pending = pendingUiRef.current.get(toolCallId)
           if (!pending) return false
-          const ok = await bridge.respondToPrompt({
-            requestId: pending.requestId,
-            toolCallId,
-            responseType,
-            payload,
-          })
-          if (!ok) return false
-          pendingUiRef.current.delete(toolCallId)
-          return true
+          try {
+            const ok = await bridge.respondToPrompt({
+              requestId: pending.requestId,
+              toolCallId,
+              responseType,
+              payload,
+            })
+            return ok
+          } finally {
+            pendingUiRef.current.delete(toolCallId)
+          }
         },
         recordResult: (toolCallId, result) => chatModel.recordToolResult(toolCallId, result),
       }),
     [chatModel],
   )
+  useEffect(() => dispose, [dispose])
   const runtimeConfig = useMemo(() => AuiConfig({ tools: Tools({ toolkit }) }), [toolkit])
   const runtime = useLocalRuntime(chatModel)
   const threadState = useSyncExternalStore(runtime.thread.subscribe, runtime.thread.getState)

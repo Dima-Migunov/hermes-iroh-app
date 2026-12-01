@@ -258,6 +258,38 @@ describe('prompt queue styling', () => {
   })
 })
 
+describe('generative form styling', () => {
+  it('keeps choice indicators out of the text-control sizing', () => {
+    expect(css).toMatch(
+      /\.generative-ui input:not\(\[type='radio'\]\):not\(\[type='checkbox'\]\):not\(\[type='range'\]\),/,
+    )
+    expect(compactBlock()).toMatch(
+      /\.generative-ui input:not\(\[type='radio'\]\):not\(\[type='checkbox'\]\):not\(\[type='range'\]\),/,
+    )
+  })
+
+  it('shows radio group labels and the selected option', () => {
+    expect(css).toMatch(
+      /\[data-aui='radiogroup'\]\[aria-label\]:not\(\[aria-label=''\]\)::before[\s\S]*?content:\s*attr\(aria-label\)/,
+    )
+    expect(css).toMatch(
+      /\[data-aui='radiogroup-option'\]:has\(> input:checked\)[\s\S]*?\{[^}]*border-color:\s*var\(--accent\)/,
+    )
+    expect(css).toMatch(
+      /\[data-aui='radiogroup-option'\] > input[\s\S]*?\{[^}]*width:\s*16px;[^}]*appearance:\s*none;/,
+    )
+  })
+
+  it('makes the submit action the accent button', () => {
+    expect(css).toMatch(
+      /\[data-aui='button'\]\[data-aui-submit\][\s\S]*?background:\s*var\(--accent-strong\)/,
+    )
+    expect(css).toMatch(
+      /form > \[data-aui='button'\]\[data-aui-submit\]\s*\{[^}]*align-self:\s*flex-end/,
+    )
+  })
+})
+
 describe('reduced motion styles', () => {
   it('disables the streaming caret animation', () => {
     const block = reducedMotionBlock()

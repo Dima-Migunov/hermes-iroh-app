@@ -220,4 +220,43 @@ describe('generative prompt_user toolkit', () => {
     expect(respond).not.toHaveBeenCalled()
   })
 
+  it('dispose clears submitted tool calls', async () => {
+    const respond = vi.fn(async () => true)
+    const { toolkit, dispose } = createGenerativeToolkit({ respond, recordResult: vi.fn() })
+    const Render = toolkit.prompt_user.render as ComponentType<any>
+    const args = {
+      question: 'Continue?',
+      components: [
+        { _type: 'Button', label: 'Yes', _action: { type: 'answer', value: 'Yes' } },
+      ],
+    }
+    if (!root) {
+      container = document.createElement('div')
+      document.body.append(container)
+      root = createRoot(container)
+    }
+    const renderPrompt = (): void => {
+      act(() => {
+        root?.render(createElement(Render, partProps(args)))
+      })
+    }
+    const clickAnswer = async (): Promise<void> => {
+      await act(async () => {
+        container!.querySelector<HTMLButtonElement>('button[data-aui="button"]')!.click()
+        await Promise.resolve()
+      })
+    }
+
+    renderPrompt()
+    await clickAnswer()
+    expect(respond).toHaveBeenCalledTimes(1)
+
+    await clickAnswer()
+    expect(respond).toHaveBeenCalledTimes(1)
+
+    dispose()
+    renderPrompt()
+    await clickAnswer()
+    expect(respond).toHaveBeenCalledTimes(2)
+  })
 })

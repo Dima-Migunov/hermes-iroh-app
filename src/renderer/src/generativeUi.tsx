@@ -74,6 +74,21 @@ function OfflineMap({ places }: { places?: unknown }) {
   )
 }
 
+function LabeledField({ label, children }: { label?: unknown; children: ReactNode }) {
+  if (typeof label !== 'string' || label.trim().length === 0) return <>{children}</>
+  return (
+    <label className="generative-ui__field">
+      <span className="generative-ui__field-label">{label}</span>
+      {children}
+    </label>
+  )
+}
+
+function fieldRenderer(name: 'Input' | 'Select' | 'DatePicker'): (props: any) => ReactNode {
+  const render = generativeSchemaLibrary[name]!.render
+  return (props) => <LabeledField label={props.label}>{render(props)}</LabeledField>
+}
+
 /**
  * Builds the component allowlist. Entries may override a default or add a
  * custom component; any type outside the result is never rendered.
@@ -83,6 +98,12 @@ export function createGenerativeLibrary(
 ): GenerativeUILibrary {
   return {
     ...generativeSchemaLibrary,
+    Input: { ...generativeSchemaLibrary.Input!, render: fieldRenderer('Input') },
+    Select: { ...generativeSchemaLibrary.Select!, render: fieldRenderer('Select') },
+    DatePicker: {
+      ...generativeSchemaLibrary.DatePicker!,
+      render: fieldRenderer('DatePicker'),
+    },
     Markdown: {
       ...generativeSchemaLibrary.Markdown!,
       render: ({ value }) => <SanitizedMarkdown value={value} />,
@@ -355,28 +376,28 @@ export function createGenerativeToolkit(options: GenerativeToolkitOptions): {
   const submitted = new Set<string>()
   const library = options.library ?? generativeLibrary
   const presentGenerative = new JSONGenerativeUI({ library })
+  const answer = async ({ payload }: { payload: Record<string, unknown> }) => {
+    const toolCallId = activeToolCallId
+    if (!toolCallId || submitted.has(toolCallId)) return undefined
+    submitted.add(toolCallId)
+    const value = Object.hasOwn(payload, '$input') ? payload.$input : payload.value
+    const body = { value: value === undefined ? null : value }
+    try {
+      if (!(await options.respond(toolCallId, 'answer', body))) {
+        submitted.delete(toolCallId)
+        return undefined
+      }
+      options.recordResult(toolCallId, body)
+      return body
+    } catch (error) {
+      submitted.delete(toolCallId)
+      throw error
+    }
+  }
   const promptGenerative = new JSONGenerativeUI({
     library,
-    actions: createActionRegistry({
-      answer: async ({ payload }) => {
-        const toolCallId = activeToolCallId
-        if (!toolCallId || submitted.has(toolCallId)) return undefined
-        submitted.add(toolCallId)
-        const value = Object.hasOwn(payload, '$input') ? payload.$input : payload.value
-        const body = { value: value === undefined ? null : value }
-        try {
-          if (!(await options.respond(toolCallId, 'answer', body))) {
-            submitted.delete(toolCallId)
-            return undefined
-          }
-          options.recordResult(toolCallId, body)
-          return body
-        } catch (error) {
-          submitted.delete(toolCallId)
-          throw error
-        }
-      },
-    }),
+    // Models may use assistant-ui's `resume` action name for prompt forms.
+    actions: createActionRegistry({ answer, resume: answer }),
   })
 
   const present = presentGenerative.present()
@@ -505,5 +526,11 @@ export function createGenerativeToolkit(options: GenerativeToolkitOptions): {
       },
     },
   }
-  return { toolkit, dispose: () => {} }
+  return {
+    toolkit,
+    dispose: () => {
+      submitted.clear()
+      activeToolCallId = null
+    },
+  }
 }
