@@ -2,6 +2,9 @@ import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { ClientConfig } from '@shared/protocol'
 import { CopyButton } from './CopyButton'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 
 interface SettingsPanelProps {
   identityNodeId: string | null
@@ -66,8 +69,8 @@ export function SettingsPanel({
       </div>
 
       <form className="settings-form" onSubmit={(event) => void handleSubmit(event)}>
-        <label htmlFor="server-ticket">Server ticket</label>
-        <input
+        <Label htmlFor="server-ticket">Server ticket</Label>
+        <Input
           id="server-ticket"
           value={serverTicket}
           onChange={(event) => setServerTicket(event.target.value)}
@@ -76,8 +79,8 @@ export function SettingsPanel({
           spellCheck={false}
         />
 
-        <label htmlFor="server-node-id">Server NodeId (alternative)</label>
-        <input
+        <Label htmlFor="server-node-id">Server NodeId (alternative)</Label>
+        <Input
           id="server-node-id"
           value={serverNodeId}
           onChange={(event) => setServerNodeId(event.target.value)}
@@ -90,8 +93,8 @@ export function SettingsPanel({
           Paste a ticket or a NodeId. A ticket is preferred and wins if both fields are filled.
         </p>
 
-        <label htmlFor="relay-url">Relay URL (optional)</label>
-        <input
+        <Label htmlFor="relay-url">Relay URL (optional)</Label>
+        <Input
           id="relay-url"
           value={relayUrl}
           onChange={(event) => setRelayUrl(event.target.value)}
@@ -100,9 +103,9 @@ export function SettingsPanel({
           spellCheck={false}
         />
 
-        <button type="submit" className="primary-button" disabled={saving}>
+        <Button type="submit" className="primary-button" disabled={saving}>
           {saving ? 'Saving…' : 'Save & connect'}
-        </button>
+        </Button>
 
         {error ? (
           <p className="form-error" role="alert">

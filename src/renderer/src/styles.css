@@ -1,3 +1,49 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+@custom-variant dark {
+  &:where(:root[data-theme='dark'], :root[data-theme='dark'] *) { @slot; }
+  @media (prefers-color-scheme: dark) {
+    &:where(:root[data-theme='system'], :root[data-theme='system'] *, :root:not([data-theme]), :root:not([data-theme]) *) { @slot; }
+  }
+}
+
+@theme inline {
+  --color-background: var(--bg);
+  --color-foreground: var(--text);
+  --color-card: var(--panel);
+  --color-card-foreground: var(--text);
+  --color-popover: var(--panel-raised);
+  --color-popover-foreground: var(--text);
+  --color-primary: var(--accent-button);
+  --color-primary-foreground: var(--accent-contrast);
+  --color-secondary: var(--panel-raised);
+  --color-secondary-foreground: var(--text);
+  --color-muted: var(--panel-raised);
+  --color-muted-foreground: var(--text-muted);
+  /* shadcn accent-background; app brand --accent is NOT remapped */
+  --color-accent: var(--panel-raised);
+  --color-accent-foreground: var(--text);
+  --color-destructive: var(--danger);
+  --color-destructive-foreground: var(--accent-contrast);
+  --color-border: var(--border);
+  --color-input: var(--border);
+  --color-ring: var(--accent);
+  --color-sidebar: var(--sidebar-bg);
+  --color-sidebar-foreground: var(--text);
+  --color-sidebar-primary: var(--accent-button);
+  --color-sidebar-primary-foreground: var(--accent-contrast);
+  --color-sidebar-accent: var(--panel-raised);
+  --color-sidebar-accent-foreground: var(--text);
+  --color-sidebar-border: var(--border);
+  --color-sidebar-ring: var(--accent);
+}
+
+@layer base {
+  * { border-color: var(--color-border); }
+}
+
 :root {
   color-scheme: dark;
   --bg: #0e1216;

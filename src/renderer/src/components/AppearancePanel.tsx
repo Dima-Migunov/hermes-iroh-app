@@ -1,4 +1,5 @@
 import { THEME_LABELS, useTheme, type ThemePreference } from '../theme'
+import { Label } from '@/components/ui/label'
 
 const OPTIONS: readonly ThemePreference[] = ['system', 'light', 'dark']
 
@@ -50,7 +51,7 @@ export function AppearancePanel() {
       <p className="field-help">Choose how Hermes looks on this device.</p>
       <div className="appearance-options" role="radiogroup" aria-labelledby="appearance-heading">
         {OPTIONS.map((option) => (
-          <label
+          <Label
             key={option}
             className={`appearance-option${
               preference === option ? ' appearance-option--selected' : ''
@@ -85,7 +86,7 @@ export function AppearancePanel() {
                 />
               </svg>
             </span>
-          </label>
+          </Label>
         ))}
       </div>
     </section>

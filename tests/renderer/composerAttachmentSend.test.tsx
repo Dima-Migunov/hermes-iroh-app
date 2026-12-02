@@ -140,6 +140,8 @@ describe('Composer attachment submission', () => {
       />,
     )
     await selectFiles([note()])
+    // Wait for the async attachment read to land instead of racing Enter against it.
+    await vi.waitFor(() => expect(rows()).toHaveLength(1))
 
     await pressEnter()
 
@@ -208,6 +210,8 @@ describe('Composer attachment submission', () => {
     )
     type('keep me')
     await selectFiles([note()])
+    // Wait for the async attachment read to land instead of racing Enter against it.
+    await vi.waitFor(() => expect(rows()).toHaveLength(1))
 
     await pressEnter()
 

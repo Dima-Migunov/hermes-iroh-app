@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Button } from '@/components/ui/button'
 import type {
   FocusEvent as ReactFocusEvent,
   PointerEvent as ReactPointerEvent,
@@ -161,7 +162,7 @@ export function UserMessageRail({
       onPointerDown={handlePointerModality}
     >
       {markers.map((marker) => (
-        <button
+        <Button
           key={marker.id}
           type="button"
           className={
@@ -180,7 +181,7 @@ export function UserMessageRail({
           onClick={() => onJump(marker.id)}
         >
           <span className="user-message-rail__line" aria-hidden="true" />
-        </button>
+        </Button>
       ))}
 
       {active ? (

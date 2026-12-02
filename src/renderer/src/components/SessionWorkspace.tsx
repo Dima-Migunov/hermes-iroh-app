@@ -19,6 +19,7 @@ import { fromThreadMessages, toThreadMessages } from '../threadMessages'
 import { Composer } from './Composer'
 import { PromptQueue, type QueuedDraft } from './PromptQueue'
 import { Transcript } from './Transcript'
+import { Button } from '@/components/ui/button'
 
 interface SessionWorkspaceProps {
   sessionId: string
@@ -238,9 +239,9 @@ export function SessionWorkspace({
         {errorMessage ? (
           <div className="error-banner" role="alert">
             <span>{errorMessage}</span>
-            <button type="button" className="secondary-button" onClick={dismissError}>
+            <Button type="button" className="secondary-button" onClick={dismissError}>
               Dismiss
-            </button>
+            </Button>
           </div>
         ) : null}
 

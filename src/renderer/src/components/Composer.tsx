@@ -17,6 +17,8 @@ import {
   type PendingAttachment,
 } from '../attachments'
 import { ComposerMetadata } from './ComposerMetadata'
+import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
 
 function carriesFiles(event: DragEvent<HTMLFormElement>): boolean {
   return event.dataTransfer.types.includes('Files')
@@ -191,9 +193,9 @@ export function Composer({
       }}
     >
       {dragging ? <p className="composer-drop-hint">Drop files to attach</p> : null}
-      <label className="visually-hidden" htmlFor={inputId}>
+      <Label className="visually-hidden" htmlFor={inputId}>
         Message
-      </label>
+      </Label>
       <input
         ref={fileInputRef}
         type="file"
@@ -229,7 +231,7 @@ export function Composer({
                   <span className="pending-attachment-size">
                     {formatAttachmentSize(attachment.size)}
                   </span>
-                  <button
+                  <Button
                     type="button"
                     className="secondary-button pending-attachment-remove"
                     aria-label={`Remove ${attachment.name}`}
@@ -237,7 +239,7 @@ export function Composer({
                     onClick={() => removeAttachment(attachment.id)}
                   >
                     ×
-                  </button>
+                  </Button>
                 </li>
               ))}
             </ul>
@@ -300,7 +302,7 @@ export function Composer({
         </button>
       </div>
       <div className="composer-actions">
-        <button
+        <Button
           type="button"
           className="secondary-button composer-attach-button"
           aria-label="Attach files"
@@ -309,7 +311,7 @@ export function Composer({
           disabled={disabled}
         >
           Attach
-        </button>
+        </Button>
         <span className="composer-hint">
           {generating
             ? 'Escape to stop the response'

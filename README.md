@@ -316,6 +316,62 @@ the 720/721 px boundary does not remount the chat or lose the active session, dr
 or connection state. Each visited session keeps its own runtime, transcript, and composer draft,
 so switching away during a response does not interrupt it or discard unsent text.
 
+### Styling: Tailwind CSS v4 and shadcn/ui
+
+The renderer uses **Tailwind CSS v4** (CSS-first) with **shadcn/ui (React)** vendored
+primitives; there is no visual redesign and no behavior change. No formatter is configured —
+**no ESLint, no Prettier**, no PostCSS; project conventions still apply.
+
+- **Tailwind v4 + Vite.** `@tailwindcss/vite` adds `tailwindcss()` alongside `@vitejs/plugin-react`
+  in `vite.config.ts`. `src/renderer/src/styles.css` is the single Tailwind entry:
+  `@import "tailwindcss";` plus `tw-animate-css` and `shadcn/tailwind.css`. Tokens are CSS-first
+  via `@theme inline`, output is layered (`@layer base/components/utilities`), and app
+  `@media` breakpoints, safe-area insets, focus-visible, `100dvh`, reduced-motion, `@assistant-ui`,
+  generated-UI `[data-aui=...]`, and markdown/highlight rules are preserved. Existing app CSS is
+  retained; only raw rules proven replaced are removed.
+- **One palette.** shadcn semantic tokens are mapped onto existing app tokens, not a second
+  palette: `background→--bg`, `foreground→--text`, `card→--panel`, `card-foreground→--text`,
+  `popover→--panel-raised`, `popover-foreground→--text`, `primary→--accent-button`,
+  `primary-foreground→--accent-contrast`, `secondary→--panel-raised`, `secondary-foreground→--text`,
+  `muted→--panel-raised`, `muted-foreground→--text-muted`, `destructive→--danger`,
+  `border→--border`, `input→--border`, `ring→--accent`. App `--accent`, `--accent-strong`,
+  `--accent-button`, `--accent-button-hover`, `--accent-soft`, `--accent-contrast`, `--bg`,
+  `--panel`, `--panel-raised`, `--border`, `--text`, `--text-muted`, `--danger`, `--warning`,
+  `--success` are unchanged. Note shadcn `accent`/`bg-accent` means accent-background
+  (`→--panel-raised`); app brand `--accent` is **not** remapped. Light/dark parity and
+  `color-scheme` are preserved.
+- **Dark mode.** `@custom-variant dark` (and shadcn) match the app's effective palette, not a
+  blind `.dark` class: `data-theme='dark'`, or `data-theme='system'`/unset **and**
+  `@media (prefers-color-scheme: dark)`, with forced `data-theme='light'`. `dark:` utilities
+  follow the same rule. Persisted `hermes.theme` and `theme.ts` `highlight.js` `<link>` switching
+  are untouched. See **Appearance**.
+- **shadcn/ui vendored.** `components.json` at `app/`; vendored components under
+  `src/renderer/src/components/ui` (`@/components/ui`); `@/lib/utils` (`cn`, re-exported);
+  `@/components`, `@/hooks`, `@/lib`. Currently vendored: `Button`, `Input`, `Textarea`, `Label`
+  (+ generated `button` baseline). **No runtime shadcn package; no shadcn-vue** (this project is
+  React); no unused component dump. App-owned controls use shadcn primitives where compatible;
+  custom app chrome, session-row no-shift/inline-delete geometry, `UserMessageRail`,
+  transcript scrolling/auto-follow, `StatusIndicator`, generated-UI forms, and exact
+  test/accessibility hooks are kept. shadcn `Button` `disabled:*` baseline classes are removed so
+  existing `disabled`/class assertions hold.
+- **Alias.** `@/*` → `src/renderer/src/*` (TypeScript `paths` + Vite `@`, mirrored in
+  `vitest.config.mts`); existing `@shared/*`, `@renderer/*`, `@renderer`, Vite `root` preserved.
+- **CLI inside the container.** Run shadcn CLI only inside `hermes-iroh-builder`, from `app/`
+  (no host installs, no `openspec init`), e.g.
+  `npx shadcn@latest add <name> -y`; review the generated diff and move output into
+  `src/renderer/src/components/ui` (a literal `@/` output directory must be relocated). Normalize
+  generated `cn` imports to `@/lib/utils`. No new runtime dependency; no formatter.
+- **Third-party boundary.** `@assistant-ui/*`, `@assistant-ui/generative-ui` output, `highlight.js`,
+  generated/sanitized Markdown, and generated components are **not** converted to shadcn; only
+  app-owned wrappers/overrides are restyled. `[data-aui=...]`/`.generative-ui` CSS stays.
+  **No generated-UI contract change**: `npm run ui:contract` / `ui:contract:check` still derive
+  from `src/renderer/src/generativeRegistry.ts` (`npm test` contract-determinism passes;
+  `ui:contract:check` needs a sibling `hermes-iroh-channel` `ui_contract` output in this workspace).
+- **Verification.** `npm run typecheck`, `npm test` (`tests/release/styles.test.mjs`, renderer
+  accessibility/keyboard/focus/theme/generative-UI tests), `npm run ui:contract:check`, full CI
+  order inside the container (see `container/`). No CSP, `withGlobalTauri`, `src-tauri`, Android,
+  IPC, protocol, persistence, or release changes.
+
 ## Connect to a server
 
 1. Start Hermes Agent with the `Iroh-channel` plugin enabled (see [Server plugin](#server-plugin))

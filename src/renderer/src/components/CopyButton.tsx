@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { Button } from '@/components/ui/button'
 
 interface CopyButtonProps {
   text: string
@@ -28,8 +29,8 @@ export function CopyButton({ text, label = 'Copy', onCopy }: CopyButtonProps) {
   }
 
   return (
-    <button type="button" className="copy-button" onClick={() => void handleClick()}>
+    <Button type="button" className="copy-button" onClick={() => void handleClick()}>
       {copied ? 'Copied' : label}
-    </button>
+    </Button>
   )
 }

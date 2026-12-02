@@ -3,6 +3,7 @@ import type { ClientConfig, ConnectionStatus } from '@shared/protocol'
 import { AppearancePanel } from './AppearancePanel'
 import { SettingsPanel } from './SettingsPanel'
 import { StatusIndicator } from './StatusIndicator'
+import { Button } from '@/components/ui/button'
 
 interface SettingsPageProps {
   identityNodeId: string | null
@@ -33,9 +34,9 @@ export function SettingsPage({
     <section className="settings-page" aria-labelledby="settings-page-heading">
       <div className="settings-page-content">
         <div className="settings-page-header">
-          <button type="button" className="secondary-button" onClick={onBack}>
+          <Button type="button" className="secondary-button" onClick={onBack}>
             Back
-          </button>
+          </Button>
           <h2 id="settings-page-heading" ref={headingRef ?? localHeadingRef} tabIndex={-1}>
             Settings
           </h2>

@@ -47,6 +47,7 @@ import { GenerativeUiAvailabilityContext } from '../generativeUi'
 import { buildAssistantContent } from '../threadMessageContent'
 import { toAssistantStatus } from '../threadMessages'
 import { CopyButton } from './CopyButton'
+import { Button } from '@/components/ui/button'
 
 interface MessageItemProps {
   message: StoredMessage
@@ -185,7 +186,7 @@ function ToolProgressLine({ call, text, open, onOpen, onClose }: ToolProgressLin
       onPointerEnter={handlePointerEnter}
       onPointerLeave={handlePointerLeave}
     >
-      <button
+      <Button
         ref={rowRef}
         type="button"
         className={open ? 'tool-progress__row tool-progress__row--active' : 'tool-progress__row'}
@@ -195,7 +196,7 @@ function ToolProgressLine({ call, text, open, onOpen, onClose }: ToolProgressLin
         onClick={onOpen}
       >
         {text}
-      </button>
+      </Button>
       <span id={descriptionId} className="visually-hidden">
         {describeToolCall(call)}
       </span>

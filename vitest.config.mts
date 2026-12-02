@@ -3,6 +3,7 @@ import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vitest/config'
 
 const aliases = {
+  '@': resolve('src/renderer/src'),
   '@shared': resolve('src/shared'),
   '@renderer': resolve('src/renderer/src'),
 }

@@ -5,6 +5,7 @@ import { SettingsPage } from './components/SettingsPage'
 import { SessionWorkspace } from './components/SessionWorkspace'
 import { Sidebar } from './components/Sidebar'
 import { UpdateNotice } from './components/UpdateNotice'
+import { Button } from '@/components/ui/button'
 import { formatWindowTitle } from './connection'
 import { useChatController } from './useChatController'
 import { useMediaQuery } from './useMediaQuery'
@@ -196,14 +197,14 @@ export default function App() {
           {state.notices.map((notice) => (
             <div key={notice.id} className="notice" role="status">
               <span>{notice.message}</span>
-              <button
+              <Button
                 type="button"
                 className="notice-dismiss"
                 aria-label="Dismiss notice"
                 onClick={() => chat.dismissNotice(notice.id)}
               >
                 ×
-              </button>
+              </Button>
             </div>
           ))}
         </div>

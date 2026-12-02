@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { PendingAttachment } from '../attachments'
+import { Button } from '@/components/ui/button'
 
 export interface QueuedDraft {
   id: string
@@ -66,7 +67,7 @@ export function PromptQueue({ queued, onRemove }: PromptQueueProps) {
                         : `${draft.attachments.length} attachments`}
                     </span>
                   ) : null}
-                  <button
+                  <Button
                     type="button"
                     className="secondary-button prompt-queue-remove"
                     aria-label={`Remove queued message ${text}`}
@@ -74,7 +75,7 @@ export function PromptQueue({ queued, onRemove }: PromptQueueProps) {
                     onClick={() => onRemove(draft.id)}
                   >
                     ×
-                  </button>
+                  </Button>
                 </li>
               )
             })}

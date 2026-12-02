@@ -1,5 +1,7 @@
 import { memo, useEffect, useRef, useState, type FormEvent, type PointerEvent } from 'react'
 import type { SessionDeletionResult, SessionSummary } from '@shared/protocol'
+import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
 
 interface SessionListProps {
   sessions: SessionSummary[]
@@ -300,7 +302,7 @@ export const SessionList = memo(function SessionList({
                     }
                   }}
                 >
-                  <input
+                  <Input
                     ref={renameInputRef}
                     className="session-rename-input"
                     type="text"
@@ -318,7 +320,7 @@ export const SessionList = memo(function SessionList({
                     }}
                   />
                   <div className="session-rename-controls">
-                    <button
+                    <Button
                       type="submit"
                       className="session-icon-button"
                       disabled={pending}
@@ -326,8 +328,8 @@ export const SessionList = memo(function SessionList({
                       title="Save title"
                     >
                       <CheckIcon />
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
                       className="session-icon-button"
                       disabled={pending}
@@ -336,7 +338,7 @@ export const SessionList = memo(function SessionList({
                       title="Cancel rename"
                     >
                       <CloseIcon />
-                    </button>
+                    </Button>
                   </div>
                   {renameError ? (
                     <span
@@ -361,7 +363,7 @@ export const SessionList = memo(function SessionList({
                 >
                   <span className="session-delete-question">Delete this session?</span>
                   <div className="session-delete-controls">
-                    <button
+                    <Button
                       ref={confirmCancelRef}
                       type="button"
                       className="secondary-button session-delete-cancel"
@@ -369,20 +371,20 @@ export const SessionList = memo(function SessionList({
                       onClick={() => cancelDelete(session.id)}
                     >
                       Cancel
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
                       className="danger-button session-delete-confirm-button"
                       disabled={pending}
                       onClick={() => void confirmDelete(session.id)}
                     >
                       Delete
-                    </button>
+                    </Button>
                   </div>
                 </div>
               ) : (
                 <>
-                  <button
+                  <Button
                     type="button"
                     className={`session-button${isActive ? ' session-button--active' : ''}`}
                     aria-current={isActive ? 'true' : undefined}
@@ -406,7 +408,7 @@ export const SessionList = memo(function SessionList({
                     <time className="session-time" dateTime={session.updatedAt}>
                       {formatTimestamp(session.updatedAt)}
                     </time>
-                  </button>
+                  </Button>
 
                   <div
                     className={`session-actions${isOpen ? ' session-actions--open' : ''}`}
@@ -423,7 +425,7 @@ export const SessionList = memo(function SessionList({
                       focusTrigger(session.id)
                     }}
                   >
-                    <button
+                    <Button
                       ref={(node) => {
                         if (node) triggerRefs.current.set(session.id, node)
                         else triggerRefs.current.delete(session.id)
@@ -452,14 +454,14 @@ export const SessionList = memo(function SessionList({
                         <circle cx="8" cy="8" r="1.25" fill="currentColor" />
                         <circle cx="12.5" cy="8" r="1.25" fill="currentColor" />
                       </svg>
-                    </button>
+                    </Button>
 
                     <div
                       className="session-actions-menu"
                       inert={!isOpen}
                       aria-hidden={!isOpen}
                     >
-                      <button
+                      <Button
                         type="button"
                         className="session-icon-button"
                         aria-label="Rename session"
@@ -468,7 +470,7 @@ export const SessionList = memo(function SessionList({
                         onClick={() => startRename(session)}
                       >
                         <PencilIcon />
-                      </button>
+                      </Button>
                       <button
                         type="button"
                         className="session-icon-button session-icon-button--danger"

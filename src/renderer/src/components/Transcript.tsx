@@ -6,6 +6,7 @@ import { useUserMessageRail } from '../useUserMessageRail'
 import type { ToolDefinition } from '@assistant-ui/react'
 import { MessageItem } from './MessageItem'
 import { UserMessageRail } from './UserMessageRail'
+import { Button } from '@/components/ui/button'
 
 const EMPTY_PENDING_UI_IDS: ReadonlySet<string> = new Set()
 
@@ -125,7 +126,7 @@ export function Transcript({
 
       {showNewMessages ? (
         <div className="transcript-nav" onWheel={handleNavWheel}>
-          <button
+          <Button
             type="button"
             className="new-messages-button"
             aria-label={label}
@@ -137,7 +138,7 @@ export function Transcript({
                 {newMessageCount}
               </span>
             ) : null}
-          </button>
+          </Button>
         </div>
       ) : null}
     </div>

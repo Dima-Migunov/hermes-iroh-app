@@ -4,6 +4,7 @@ import brandBanner from '../assets/hermes-iroh-banner.png'
 import { connectionStatusLabel } from '../connection'
 import { cyclePreference, THEME_LABELS, useTheme, type ThemePreference } from '../theme'
 import { SessionList } from './SessionList'
+import { Button } from '@/components/ui/button'
 
 interface SidebarProps {
   expanded: boolean
@@ -218,7 +219,7 @@ export function Sidebar({
             <span className="sidebar-status-label">{statusLabel}</span>
           </div>
           <div className="sidebar-actions">
-            <button
+            <Button
               ref={settingsButtonRef}
               type="button"
               className="settings-action"
@@ -237,8 +238,8 @@ export function Sidebar({
                 />
                 <circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" strokeWidth="2" />
               </svg>
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               className="settings-action"
               onClick={cyclePreference}
@@ -246,7 +247,7 @@ export function Sidebar({
               title={themeLabel}
             >
               <ThemeIcon preference={preference} />
-            </button>
+            </Button>
           </div>
         </footer>
       </aside>

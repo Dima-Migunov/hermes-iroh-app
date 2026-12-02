@@ -49,16 +49,7 @@ ENV ANDROID_HOME=/opt/android-sdk \
     ANDROID_SDK_ROOT=/opt/android-sdk \
     ANDROID_SDK_TOOLS_VERSION=15859902
 
-RUN node -e "
-  const t = require('/tmp/.toolchain.json')
-  const lines = [
-    'ANDROID_NDK_VERSION=' + t.androidNdk,
-    'ANDROID_PLATFORMS=' + t.androidPlatforms.join(' '),
-    'ANDROID_BUILD_TOOLS=' + t.androidBuildTools.join(' '),
-    'NDK_HOME=/opt/android-sdk/ndk/' + t.androidNdk,
-  ]
-  require('fs').writeFileSync('/tmp/android.env', lines.join('\\n') + '\\n')
-"
+RUN node -e "const t=require('/tmp/.toolchain.json');const lines=['ANDROID_NDK_VERSION='+t.androidNdk,'ANDROID_PLATFORMS='+t.androidPlatforms.join(' '),'ANDROID_BUILD_TOOLS='+t.androidBuildTools.join(' '),'NDK_HOME=/opt/android-sdk/ndk/'+t.androidNdk];require('fs').writeFileSync('/tmp/android.env',lines.join('\n')+'\n')"
 ENV PATH=$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH
 
 RUN curl -fsSL "https://dl.google.com/android/repository/commandlinetools-linux-${ANDROID_SDK_TOOLS_VERSION}_latest.zip" \

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { UpdaterState } from '@shared/protocol'
 import { bridge } from '../bridge'
+import { Button } from '@/components/ui/button'
 
 function messageOf(error: unknown): string {
   if (error instanceof Error) return error.message
@@ -79,9 +80,9 @@ export function UpdateNotice({ android = runningOnAndroid() }: UpdateNoticeProps
       <span>{message}</span>
       <div className="notice-actions">
         {phase === 'available' && !android ? (
-          <button type="button" className="primary-button" onClick={install}>
+          <Button type="button" className="primary-button" onClick={install}>
             Install
-          </button>
+          </Button>
         ) : null}
         {phase === 'available' && android ? (
           <a
@@ -98,39 +99,39 @@ export function UpdateNotice({ android = runningOnAndroid() }: UpdateNoticeProps
           </a>
         ) : null}
         {phase === 'failed' && !android ? (
-          <button type="button" className="secondary-button" onClick={install}>
+          <Button type="button" className="secondary-button" onClick={install}>
             Try again
-          </button>
+          </Button>
         ) : null}
         {phase === 'ready' && confirmingRestart ? (
           <>
             <span>Restart now?</span>
-            <button type="button" className="primary-button" onClick={restart}>
+            <Button type="button" className="primary-button" onClick={restart}>
               Confirm restart
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
               className="secondary-button"
               onClick={() => setConfirmingRestart(false)}
             >
               Cancel
-            </button>
+            </Button>
           </>
         ) : null}
         {phase === 'ready' && !confirmingRestart ? (
-          <button type="button" className="primary-button" onClick={() => setConfirmingRestart(true)}>
+          <Button type="button" className="primary-button" onClick={() => setConfirmingRestart(true)}>
             Restart
-          </button>
+          </Button>
         ) : null}
         {phase !== 'downloading' ? (
-          <button
+          <Button
             type="button"
             className="notice-dismiss"
             aria-label="Dismiss update notice"
             onClick={dismiss}
           >
             ×
-          </button>
+          </Button>
         ) : null}
       </div>
     </div>

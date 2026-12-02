@@ -117,7 +117,8 @@ describe('Composer paste', () => {
     })
 
     expect(event.defaultPrevented).toBe(true)
-    expect(pendingNames()).toEqual(['document.pdf'])
+    // Wait for the async attachment read instead of racing the fixed paste delay.
+    await vi.waitFor(() => expect(pendingNames()).toEqual(['document.pdf']))
   })
 
   it('reads the clipboard image when no file or text is exposed', async () => {
