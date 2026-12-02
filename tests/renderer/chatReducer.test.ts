@@ -799,3 +799,110 @@ describe('chatReducer terminal failures', () => {
     ])
   })
 })
+
+describe('chatReducer session previews', () => {
+  it('seeds the preview from the bootstrapped snapshot', () => {
+    const state = chatReducer(initialChatState, {
+      type: 'bootstrap',
+      identityNodeId: 'client-node',
+      config,
+      connection: { state: 'connected' },
+      sessions: [sessionA],
+      snapshot: {
+        session: sessionA,
+        messages: [message({ role: 'assistant', content: 'An earlier answer' })],
+      },
+      notices: [],
+    })
+
+    expect(state.sessionPreviews).toEqual({ 'session-a': 'An earlier answer' })
+  })
+
+  it('records the sent text and grows it with streamed deltas', () => {
+    let state = bootstrapped()
+    state = chatReducer(state, { type: 'preview/sent', sessionId: 'session-a', text: 'How\nlong?' })
+    expect(state.sessionPreviews['session-a']).toBe('How long?')
+
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-1', type: 'start', sessionId: 'session-a' },
+    })
+    expect(state.sessionPreviews['session-a']).toBe('How long?')
+
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-1', type: 'delta', content: 'Working ' },
+    })
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-1', type: 'delta', content: 'on it.' },
+    })
+    expect(state.sessionPreviews['session-a']).toBe('Working on it.')
+  })
+
+  it('keeps deltas of parallel sessions in their own rows', () => {
+    let state = bootstrapped()
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-a', type: 'start', sessionId: 'session-a' },
+    })
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-b', type: 'start', sessionId: 'session-b' },
+    })
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-a', type: 'delta', content: 'Answer A' },
+    })
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-b', type: 'delta', content: 'Answer B' },
+    })
+
+    expect(state.sessionPreviews['session-a']).toBe('Answer A')
+    expect(state.sessionPreviews['session-b']).toBe('Answer B')
+  })
+
+  it('drops the in-flight buffer when the response reaches a terminal outcome', () => {
+    let state = bootstrapped()
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-a', type: 'start', sessionId: 'session-a' },
+    })
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-a', type: 'delta', content: 'Partial' },
+    })
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-a', type: 'done', sessionId: 'session-a' },
+    })
+
+    expect(state.inFlightPreviews).toEqual({})
+    expect(state.previewRequestSession).toEqual({})
+    expect(state.sessionPreviews['session-a']).toBe('Partial')
+  })
+
+  it('clears previews for sessions removed by a delete', () => {
+    let state = bootstrapped()
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-b', type: 'start', sessionId: 'session-b' },
+    })
+    state = chatReducer(state, {
+      type: 'preview/prompt-event',
+      event: { requestId: 'request-b', type: 'delta', content: 'Answer B' },
+    })
+
+    state = chatReducer(state, {
+      type: 'session/deleted',
+      result: {
+        sessions: [sessionA],
+        activeSession: { session: sessionA, messages: [] },
+      },
+    })
+
+    expect(state.sessionPreviews).toEqual({})
+    expect('session-b' in state.sessionPreviews).toBe(false)
+  })
+})

@@ -367,6 +367,25 @@ primitives; there is no visual redesign and no behavior change. No formatter is 
   **No generated-UI contract change**: `npm run ui:contract` / `ui:contract:check` still derive
   from `src/renderer/src/generativeRegistry.ts` (`npm test` contract-determinism passes;
   `ui:contract:check` needs a sibling `hermes-iroh-channel` `ui_contract` output in this workspace).
+- **Design tokens and hairline grammar.** The restyle is token-driven: radius scale
+  (`--radius-sm/md/lg/full`), soft elevation (`--shadow-1/--shadow-2`), a translucent hairline
+  color (`--hairline`), motion tokens (`--dur-fast/base/slow`, `--ease-out`), the AI-glow accent
+  (`--ai-glow` plus `--ai-glow-from/to` gradient stops, only during generation), and the system
+  mono stack (`--font-mono`). Panels use the hairline grammar — one hairline border plus one soft
+  shadow, content grouped by whitespace instead of card-in-card — with light/dark parity asserted
+  by `tests/release/styles.test.mjs`. All motion is gated by `prefers-reduced-motion` overrides.
+- **Glass policy.** `backdrop-filter` appears only on the composer surface and the mobile drawer
+  scrim (plus the vendored command-palette overlay, which gates its blur with Tailwind's
+  `supports-backdrop-filter:` variant). Every blurred surface declares an opaque fallback in a
+  single `@supports not (backdrop-filter: blur(4px))` block at the end of `styles.css`; the
+  compact viewport budget is at most two blurred surfaces (asserted by the styles test).
+- **Mono layer.** Developer-facing values use `--font-mono`: tool-card names/arguments, status
+  values (RTT labels, server status messages), composer response metadata, and the palette hint
+  line. Prose never uses it.
+- **Command palette.** Built on vendored shadcn `Command` + `Dialog` (`cmdk`, `@base-ui/react`);
+  rendered only when `isMobileRuntime()` is false (see `src/renderer/src/runtime.ts`), wired in
+  `App.tsx`, and reset (query + selection) on every open. Vendored files live under
+  `src/renderer/src/components/ui` with `cn` imported from `@/lib/utils`.
 - **Verification.** `npm run typecheck`, `npm test` (`tests/release/styles.test.mjs`, renderer
   accessibility/keyboard/focus/theme/generative-UI tests), `npm run ui:contract:check`, full CI
   order inside the container (see `container/`). No CSP, `withGlobalTauri`, `src-tauri`, Android,
@@ -397,6 +416,12 @@ primitives; there is no visual redesign and no behavior change. No formatter is 
    while waiting for the first reply through streaming — choose the square stop button in place of
    the send arrow (↑) or press `Escape`. You can send one prompt per session and keep several
    sessions generating at once; each row shows a `Working` badge until its response ends.
+
+On the desktop runtime, `Ctrl+K` (`⌘K` on macOS) opens the command palette from any chat view:
+type to filter sessions by title case-insensitively, move the selection with `ArrowUp`/`ArrowDown`,
+and open with `Enter`. The palette also lists the `New chat` and `Settings` actions and closes with
+`Escape` (returning focus to the previous element) or its close control; it never appears on the
+mobile runtime and never interrupts a prompt that is already generating.
 
 While connected, Settings and the expanded sidebar append the selected Iroh path's current RTT
 estimate to the label, for example `Connected 42ms`. Positive estimates are rounded up to whole

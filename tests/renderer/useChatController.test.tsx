@@ -136,10 +136,12 @@ afterEach(async () => {
 })
 
 describe('useChatController bootstrap', () => {
-  it('leaves prompt event ownership to the runtime adapter', async () => {
+  it('subscribes to prompt events once for sidebar previews only', async () => {
     await mount()
 
-    expect(api.onPromptEvent).not.toHaveBeenCalled()
+    expect(api.onPromptEvent).toHaveBeenCalledTimes(1)
+    // Previews never add runtime transcripts of their own.
+    expect(Object.keys(controller.state.transcripts)).toEqual(['session-a'])
   })
 
   it('still bootstraps sessions when the notices read fails', async () => {

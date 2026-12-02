@@ -31,6 +31,7 @@ function sidebar(overrides: Partial<Parameters<typeof Sidebar>[0]> = {}) {
       sessions={sessions}
       activeSessionId="session-1"
       workingSessionIds={new Set()}
+      previews={{}}
       version="0.7.2"
       status={{ state: 'connected' }}
       onToggle={() => undefined}
@@ -91,6 +92,35 @@ describe('Sidebar expanded state', () => {
 
     expect(html).toContain('>Connected 42ms</span>')
     expect(html).toContain('title="Connected 42ms"')
+  })
+})
+
+describe('Sidebar session previews', () => {
+  it('shows a one-line preview without moving title or timestamp', () => {
+    const html = render({ previews: { 'session-1': 'Latest assistant answer' } })
+
+    expect(html).toMatch(/First session[\s\S]*?session-time[\s\S]*?session-preview/)
+    expect(html).toContain('>Latest assistant answer</span>')
+  })
+
+  it('omits the preview for sessions without one', () => {
+    const html = render({ previews: { 'session-1': 'Latest assistant answer' } })
+
+    expect(html).not.toMatch(/Second session[\s\S]*?session-preview/)
+  })
+
+  it('re-renders the preview when a new message updates the map', () => {
+    const first = render({ previews: { 'session-1': 'First answer' } })
+    const second = render({ previews: { 'session-1': 'Second answer' } })
+
+    expect(first).toContain('>First answer</span>')
+    expect(second).toContain('>Second answer</span>')
+  })
+
+  it('hides previews in the collapsed rail', () => {
+    const html = render({ expanded: false, previews: { 'session-1': 'Latest answer' } })
+
+    expect(html).not.toContain('session-preview')
   })
 })
 

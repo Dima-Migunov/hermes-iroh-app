@@ -45,3 +45,27 @@ describe('MessageItem memoization contract', () => {
     expect(render(value)).toContain('language-ts')
   })
 })
+
+describe('Streaming caret', () => {
+  it('renders at the tail of a streaming message', () => {
+    const html = render(message({ status: 'streaming', content: 'Partial an' }))
+
+    expect(html).toContain('streaming-caret')
+    expect(html).toContain('aria-hidden="true"')
+  })
+
+  it('disappears once the outcome is terminal', () => {
+    expect(render(message({ status: 'complete' }))).not.toContain('streaming-caret')
+    expect(render(message({ status: 'interrupted' }))).not.toContain('streaming-caret')
+    expect(render(message({ status: 'failed', error: { code: 'network', message: 'x' } }))).not.toContain(
+      'streaming-caret',
+    )
+  })
+
+  it('shows alongside the thinking placeholder on an empty stream', () => {
+    const html = render(message({ status: 'streaming', content: '' }))
+
+    expect(html).toContain('Assistant is responding…')
+    expect(html).toContain('streaming-caret')
+  })
+})

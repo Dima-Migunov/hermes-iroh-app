@@ -7,6 +7,8 @@ interface SessionListProps {
   sessions: SessionSummary[]
   activeSessionId: string | null
   workingSessionIds: ReadonlySet<string>
+  previews?: Readonly<Record<string, string>>
+  expanded?: boolean
   onCreate: () => void
   onSelect: (id: string) => void
   onRename: (id: string, title: string) => Promise<boolean>
@@ -89,6 +91,8 @@ export const SessionList = memo(function SessionList({
   sessions,
   activeSessionId,
   workingSessionIds,
+  previews,
+  expanded = true,
   onCreate,
   onSelect,
   onRename,
@@ -408,6 +412,9 @@ export const SessionList = memo(function SessionList({
                     <time className="session-time" dateTime={session.updatedAt}>
                       {formatTimestamp(session.updatedAt)}
                     </time>
+                    {expanded && previews?.[session.id] ? (
+                      <span className="session-preview">{previews[session.id]}</span>
+                    ) : null}
                   </Button>
 
                   <div

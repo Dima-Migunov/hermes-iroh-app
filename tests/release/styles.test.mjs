@@ -439,6 +439,97 @@ describe('sidebar session scrolling', () => {
   })
 })
 
+describe('glass policy', () => {
+  it('blurs only the allowed surfaces', () => {
+    const allowed = ['.composer', '.sidebar-backdrop']
+    const blurred = [...css.matchAll(/^\.([\w-]+(?:--[\w-]+)?)\s*\{[^}]*backdrop-filter:/gm)].map(
+      (match) => `.${match[1]}`,
+    )
+
+    expect(blurred.sort()).toEqual(allowed.sort())
+  })
+
+  it('gives every blurred surface an opaque fallback without backdrop-filter', () => {
+    const start = css.indexOf('@supports not (backdrop-filter: blur(4px))')
+    expect(start, 'missing glass fallback block').toBeGreaterThan(-1)
+    const body = css.slice(css.indexOf('{', start) + 1, css.indexOf('\n}', start))
+    expect(body).not.toContain('backdrop-filter')
+    expect(body).toMatch(/\.composer\s*\{[^}]*background:\s*var\(--composer-bg\)/)
+    expect(body).toMatch(/\.sidebar-backdrop\s*\{[^}]*background:\s*var\(--backdrop\)/)
+  })
+
+  it('keeps the compact blur budget at two surfaces', () => {
+    const compactGlass = compactBlock().match(/backdrop-filter:/g) ?? []
+    expect(compactGlass.length).toBeLessThanOrEqual(2)
+  })
+})
+
+describe('design tokens', () => {
+  const TOKENS = [
+    '--radius-sm',
+    '--radius-md',
+    '--radius-lg',
+    '--radius-full',
+    '--shadow-1',
+    '--shadow-2',
+    '--hairline',
+    '--ai-glow',
+    '--ai-glow-from',
+    '--ai-glow-to',
+    '--dur-fast',
+    '--dur-base',
+    '--dur-slow',
+    '--ease-out',
+    '--font-mono',
+  ]
+
+  it('defines the design token groups in the dark palette', () => {
+    const root = cssRule(':root')
+    for (const token of TOKENS) {
+      expect(root, `${token} is missing from :root`).toContain(`${token}:`)
+    }
+  })
+
+  it('gives light palettes the same token groups', () => {
+    for (const token of TOKENS) {
+      expect(mediaLightBlock(), `${token} is missing from the system light palette`).toContain(
+        `${token}:`,
+      )
+      expect(
+        cssRule(":root[data-theme='light']"),
+        `${token} is missing from the forced light palette`,
+      ).toContain(`${token}:`)
+    }
+  })
+
+  it('derives the glow stops from the accent hue, not a second color', () => {
+    const dark = cssRule(':root')
+    expect(dark).toMatch(/--ai-glow:\s*rgb\(76 154 255 \/ \d+%\)/)
+    expect(dark).toMatch(/--ai-glow-from:\s*rgb\(76 154 255 \/ \d+%\)/)
+
+    const light = cssRule(":root[data-theme='light']")
+    expect(light).toMatch(/--ai-glow:\s*rgb\(31 111 208 \/ \d+%\)/)
+    expect(light).toMatch(/--ai-glow-from:\s*rgb\(31 111 208 \/ \d+%\)/)
+  })
+
+  it('routes code and metadata text through the mono token', () => {
+    expect(css).toMatch(/\.markdown code\s*\{[^}]*font-family:\s*var\(--font-mono\)/)
+    expect(css).toMatch(
+      /\.tool-progress__tooltip-arguments\s*\{[^}]*font-family:\s*var\(--font-mono\)/,
+    )
+    expect(css).toMatch(/\.tool-progress__tooltip-name\s*\{[^}]*font-family:\s*var\(--font-mono\)/)
+    expect(css).toMatch(/\.composer-metadata\s*\{[^}]*font-family:\s*var\(--font-mono\)/)
+    expect(css).toMatch(/\.status-message\s*\{[^}]*font-family:\s*var\(--font-mono\)/)
+  })
+
+  it('shimmers the pending identity value and stills it under reduced motion', () => {
+    expect(cssRule('.identity-value--pending')).toMatch(/animation:\s*shimmer/)
+    expect(reducedMotionBlock()).toMatch(
+      /\.identity-value--pending\s*\{[^}]*animation:\s*none/,
+    )
+  })
+})
+
 function mediaLightBlock() {
   const start = css.indexOf('@media (prefers-color-scheme: light)')
   expect(start, 'missing light color scheme media query').toBeGreaterThan(-1)

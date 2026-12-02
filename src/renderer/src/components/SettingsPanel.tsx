@@ -60,7 +60,10 @@ export function SettingsPanel({
 
       <div className="identity">
         <span className="field-label">Client NodeId</span>
-        <output className="identity-value" aria-label="Client NodeId">
+        <output
+          className={identityNodeId ? 'identity-value' : 'identity-value identity-value--pending'}
+          aria-label="Client NodeId"
+        >
           {identityNodeId ?? 'Loading…'}
         </output>
         {identityNodeId ? (

@@ -158,3 +158,55 @@ describe('Composer draft handling', () => {
     expect(textarea().value).toBe('draft edited after failure')
   })
 })
+
+describe('Composer draft fill', () => {
+  it('fills the draft from a suggestion without sending', () => {
+    const onSend = vi.fn(async () => true)
+    mount(
+      <Composer
+        disabled={false}
+        generating={false}
+        onSend={onSend}
+        onStop={() => undefined}
+        draftFill={{ text: 'Summarize recent changes', nonce: 1 }}
+      />,
+    )
+
+    expect(textarea().value).toBe('Summarize recent changes')
+    expect(onSend).not.toHaveBeenCalled()
+  })
+
+  it('re-fills when the nonce changes even with identical text', () => {
+    const onSend = vi.fn(async () => true)
+    mount(
+      <Composer
+        disabled={false}
+        generating={false}
+        onSend={onSend}
+        onStop={() => undefined}
+      />,
+    )
+
+    act(() => root?.render(
+      <Composer
+        disabled={false}
+        generating={false}
+        onSend={onSend}
+        onStop={() => undefined}
+        draftFill={{ text: 'Same text', nonce: 1 }}
+      />,
+    ))
+    type('user typed over it')
+    act(() => root?.render(
+      <Composer
+        disabled={false}
+        generating={false}
+        onSend={onSend}
+        onStop={() => undefined}
+        draftFill={{ text: 'Same text', nonce: 2 }}
+      />,
+    ))
+
+    expect(textarea().value).toBe('Same text')
+  })
+})

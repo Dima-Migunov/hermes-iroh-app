@@ -54,7 +54,12 @@ async function selectFiles(files: File[]): Promise<void> {
   Object.defineProperty(input, 'files', { configurable: true, value: files })
   await act(async () => {
     input.dispatchEvent(new Event('change', { bubbles: true }))
-    await new Promise((resolve) => setTimeout(resolve, 10))
+    // The FileReader behind the tray resolves asynchronously; wait for the
+    // render instead of a fixed delay that flakes under load.
+    for (let waited = 0; waited < 500; waited += 10) {
+      if (container!.querySelector('.composer-attachments')) break
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
   })
 }
 

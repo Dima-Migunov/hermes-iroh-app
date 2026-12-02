@@ -19,7 +19,15 @@ interface TranscriptProps {
   toolkit?: Record<string, ToolDefinition>
   registerTools?: boolean
   onCopy: (text: string) => Promise<void>
+  onSuggestion?: (text: string) => void
 }
+
+const SUGGESTIONS: readonly string[] = [
+  'Summarize recent changes',
+  'Draft a release note',
+  'Explain how this codebase works',
+  'What can you help me with?',
+]
 
 export function Transcript({
   messages,
@@ -30,6 +38,7 @@ export function Transcript({
   toolkit,
   registerTools,
   onCopy,
+  onSuggestion,
 }: TranscriptProps) {
   const visibleMessages = useMemo(
     () =>
@@ -94,6 +103,20 @@ export function Transcript({
             <div className="empty-state">
               <h2>No messages yet</h2>
               <p>Connect to the server, then start the conversation below.</p>
+              {onSuggestion ? (
+                <div className="suggestion-chips" role="group" aria-label="Prompt suggestions">
+                  {SUGGESTIONS.map((suggestion) => (
+                    <Button
+                      key={suggestion}
+                      type="button"
+                      className="suggestion-chip"
+                      onClick={() => onSuggestion(suggestion)}
+                    >
+                      {suggestion}
+                    </Button>
+                  ))}
+                </div>
+              ) : null}
             </div>
           ) : (
             <ol className="message-list">

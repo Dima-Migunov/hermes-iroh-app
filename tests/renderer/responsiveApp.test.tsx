@@ -215,6 +215,7 @@ function queueTexts(scope: ParentNode): string[] {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  Element.prototype.scrollIntoView = () => {}
   viewportWidth = 721
   mediaListeners = new Set()
   promptListeners = new Set()
@@ -709,6 +710,38 @@ describe('responsive app state', () => {
     expect(element.querySelector('.message--assistant')).toBeNull()
   })
 
+  it('opens and closes the command palette without touching an active run', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+    await act(async () => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+    })
+    await flushRuntime()
+
+    await act(async () => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, cancelable: true, bubbles: true }),
+      )
+      await Promise.resolve()
+      await Promise.resolve()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(document.body.querySelector('[data-slot="dialog-content"]')).not.toBeNull()
+    expect(runtimeCancelRun).not.toHaveBeenCalled()
+
+    await act(async () => {
+      const input = document.body.querySelector<HTMLInputElement>('[data-slot="command-input"]')!
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(document.body.querySelector('[data-slot="dialog-content"]')).toBeNull()
+    expect(runtimeCancelRun).not.toHaveBeenCalled()
+    expect(api.cancelPrompt).not.toHaveBeenCalled()
+  })
+
   it('handles a rejected submission without an empty assistant or unhandled rejection', async () => {
     api.sendPrompt.mockRejectedValue(
       Object.assign(new Error('connection closed'), { code: 'network' }),
@@ -750,7 +783,8 @@ describe('responsive app state', () => {
     expect(element.querySelector('button[aria-label="Stop"]')).not.toBeNull()
     expect(element.querySelector('.sidebar-status-label')?.textContent).toBe('Connecting…')
     expect(api.getActiveSession).toHaveBeenCalledTimes(1)
-    expect(api.onPromptEvent).toHaveBeenCalledTimes(1)
+    // One preview subscription; the runtime adapter adds its own per session.
+    expect(api.onPromptEvent).toHaveBeenCalledTimes(2)
 
     await act(async () => resize(721))
 
@@ -761,7 +795,7 @@ describe('responsive app state', () => {
     expect(element.querySelector('button[aria-label="Stop"]')).not.toBeNull()
     expect(element.querySelector('.sidebar-status-label')?.textContent).toBe('Connecting…')
     expect(api.getActiveSession).toHaveBeenCalledTimes(1)
-    expect(api.onPromptEvent).toHaveBeenCalledTimes(1)
+    expect(api.onPromptEvent).toHaveBeenCalledTimes(2)
   })
 
   it('keeps a streaming session alive while another session is active', async () => {
@@ -888,6 +922,60 @@ describe('responsive app state', () => {
 
     await selectSession(element, 'Session B')
     expect(textarea(element).value).toBe('draft for B')
+  })
+})
+
+describe('empty-state suggestions', () => {
+  it('shows chips on a message-less session and fills the composer without sending', async () => {
+    const element = await mount()
+    const workspace = visibleWorkspace(element)
+
+    const chips = [...workspace.querySelectorAll<HTMLButtonElement>('.suggestion-chip')]
+    expect(chips.length).toBeGreaterThanOrEqual(3)
+    expect(chips.length).toBeLessThanOrEqual(4)
+
+    const label = chips[0].textContent ?? ''
+    await act(async () => {
+      chips[0].click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(textarea(element).value).toBe(label)
+    expect(document.activeElement).toBe(textarea(element))
+    expect(runtimeAppend).not.toHaveBeenCalled()
+    expect(runtimeStartRun).not.toHaveBeenCalled()
+  })
+
+  it('hides the chips once the session has a message', async () => {
+    api.getActiveSession.mockResolvedValue(snapshot([stored('m1', 'A first message')]))
+    const element = await mount()
+
+    expect(element.querySelectorAll('.suggestion-chip').length).toBe(0)
+  })
+
+  it('updates the sidebar preview as messages arrive', async () => {
+    const element = await mount()
+    type(element, 'What changed today?')
+    await pressEnter(element)
+    await flushRuntime()
+
+    await act(async () => {
+      promptListener?.({ type: 'start', requestId: 'request-preview', sessionId: session.id })
+      promptListener?.({ type: 'delta', requestId: 'request-preview', content: 'Here is ' })
+    })
+    await flushRuntime()
+
+    const duringStream = element.querySelector('.session-preview')?.textContent
+    expect(duringStream).toBe('Here is ')
+
+    await act(async () => {
+      promptListener?.({ type: 'delta', requestId: 'request-preview', content: 'the summary.' })
+      promptListener?.({ type: 'done', requestId: 'request-preview', sessionId: session.id })
+    })
+    await flushRuntime()
+
+    expect(element.querySelector('.session-preview')?.textContent).toBe('Here is the summary.')
   })
 })
 

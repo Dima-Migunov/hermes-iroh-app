@@ -79,6 +79,23 @@
   --shadow-button: 0 6px 18px rgba(0, 0, 0, 0.35);
   --backdrop: rgb(0 0 0 / 55%);
   --badge-bg: rgba(0, 0, 0, 0.25);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-full: 999px;
+  --shadow-1: 0 4px 16px rgb(0 0 0 / 18%);
+  --shadow-2: 0 12px 32px rgb(0 0 0 / 34%);
+  --hairline: rgb(255 255 255 / 9%);
+  --ai-glow: rgb(76 154 255 / 32%);
+  --ai-glow-from: rgb(76 154 255 / 26%);
+  --ai-glow-to: rgb(76 154 255 / 0%);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 280ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --glass-bg: rgb(15 21 26 / 78%);
+  --glass-blur: 16px;
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
 }
 
@@ -119,6 +136,23 @@
     --shadow-button: 0 6px 18px rgb(15 23 32 / 18%);
     --backdrop: rgb(15 23 32 / 35%);
     --badge-bg: rgb(0 0 0 / 12%);
+    --radius-sm: 6px;
+    --radius-md: 10px;
+    --radius-lg: 14px;
+    --radius-full: 999px;
+    --shadow-1: 0 4px 16px rgb(15 23 32 / 10%);
+    --shadow-2: 0 12px 32px rgb(15 23 32 / 16%);
+    --hairline: rgb(15 23 32 / 10%);
+    --ai-glow: rgb(31 111 208 / 28%);
+    --ai-glow-from: rgb(31 111 208 / 22%);
+    --ai-glow-to: rgb(31 111 208 / 0%);
+    --dur-fast: 120ms;
+    --dur-base: 180ms;
+    --dur-slow: 280ms;
+    --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+    --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --glass-bg: rgb(240 243 246 / 78%);
+    --glass-blur: 16px;
   }
 }
 
@@ -157,6 +191,23 @@
   --shadow-button: 0 6px 18px rgb(15 23 32 / 18%);
   --backdrop: rgb(15 23 32 / 35%);
   --badge-bg: rgb(0 0 0 / 12%);
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-full: 999px;
+  --shadow-1: 0 4px 16px rgb(15 23 32 / 10%);
+  --shadow-2: 0 12px 32px rgb(15 23 32 / 16%);
+  --hairline: rgb(15 23 32 / 10%);
+  --ai-glow: rgb(31 111 208 / 28%);
+  --ai-glow-from: rgb(31 111 208 / 22%);
+  --ai-glow-to: rgb(31 111 208 / 0%);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 280ms;
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --glass-bg: rgb(240 243 246 / 78%);
+  --glass-blur: 16px;
 }
 
 * {
@@ -248,6 +299,7 @@ textarea {
   padding: 0;
   border: 0;
   background: var(--backdrop);
+  backdrop-filter: blur(var(--glass-blur));
   cursor: pointer;
 }
 
@@ -353,7 +405,7 @@ textarea {
   right: 10px;
   transform: translateY(-50%);
   color: var(--brand-version-text);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 700;
   line-height: 1.4;
@@ -397,6 +449,7 @@ textarea {
 }
 
 .status-message {
+  font-family: var(--font-mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -424,10 +477,10 @@ textarea {
   gap: 6px;
   min-width: 0;
   max-width: 100%;
-  padding: 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--panel);
+  /* Inside the settings panel: separated by whitespace, not a second box. */
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
 .field-label {
@@ -438,9 +491,35 @@ textarea {
 .identity-value {
   min-width: 0;
   max-width: 100%;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   overflow-wrap: anywhere;
+}
+
+/* Shimmer sweep for the pending identity value; muted→text gradient keeps
+   the text readable without motion. */
+.identity-value--pending {
+  background: linear-gradient(
+    90deg,
+    var(--text-muted) 35%,
+    var(--text) 50%,
+    var(--text-muted) 65%
+  );
+  background-size: 200% 100%;
+  background-clip: text;
+  -webkit-background-clip: text;
+  color: transparent;
+  animation: shimmer 1.6s linear infinite;
+}
+
+@keyframes shimmer {
+  from {
+    background-position: 200% 0;
+  }
+
+  to {
+    background-position: -200% 0;
+  }
 }
 
 .settings-form {
@@ -587,6 +666,7 @@ textarea:disabled {
   align-items: flex-start;
   gap: 2px;
   width: 100%;
+  height: auto; /* The vendored Button baseline clamps height to 32px; rows size to content. */
   padding: 8px 62px 8px 10px;
   border: 0;
   border-left: 2px solid transparent;
@@ -625,6 +705,18 @@ textarea:disabled {
 
 .session-time {
   font-size: 11px;
+  color: var(--text-muted);
+}
+
+.session-preview {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 1.4;
   color: var(--text-muted);
 }
 
@@ -848,6 +940,10 @@ textarea:disabled {
   white-space: nowrap;
 }
 
+.sidebar-status-label {
+  font-family: var(--font-mono);
+}
+
 .settings-action {
   display: inline-flex;
   align-items: center;
@@ -932,9 +1028,10 @@ textarea:disabled {
 
 .settings-page .panel {
   padding: 16px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
   background: var(--panel);
+  box-shadow: var(--shadow-1);
 }
 
 .appearance-options {
@@ -949,13 +1046,13 @@ textarea:disabled {
   flex-direction: column;
   gap: 8px;
   padding: 8px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--panel-raised);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: transparent;
   cursor: pointer;
   transition:
-    border-color 120ms ease,
-    background 120ms ease;
+    border-color var(--dur-fast) ease,
+    background var(--dur-fast) ease;
 }
 
 .appearance-option:hover {
@@ -1261,10 +1358,10 @@ textarea:disabled {
   max-height: 50%;
   overflow: hidden;
   padding: 8px 10px 20px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
   background: var(--panel);
-  box-shadow: var(--shadow-popover);
+  box-shadow: var(--shadow-2);
   color: var(--text);
   font-size: 12px;
   line-height: 1.45;
@@ -1299,14 +1396,18 @@ textarea:disabled {
   min-width: 0;
   max-width: 100%;
   padding: 14px 16px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: var(--panel);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--user-message-border);
+  background: var(--user-message-bg);
+  box-shadow: var(--shadow-1);
 }
 
-.message--user {
-  background: var(--user-message-bg);
-  border-color: var(--user-message-border);
+/* Calm base: assistant prose is borderless; the bubble belongs to the user. */
+.message--assistant {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+  padding: 0;
 }
 
 .message-header {
@@ -1402,7 +1503,7 @@ textarea:disabled {
 }
 
 .markdown code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
   background: var(--control-bg);
   border-radius: 4px;
@@ -1475,10 +1576,10 @@ textarea:disabled {
 .tool-progress__row {
   display: block;
   width: 100%;
-  padding: 2px 6px;
-  border: 1px solid transparent;
-  border-radius: 6px;
-  background: transparent;
+  padding: 6px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--panel-raised);
   color: inherit;
   font: inherit;
   line-height: 1.5;
@@ -1486,13 +1587,20 @@ textarea:disabled {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   cursor: help;
-  transition: background 120ms ease, border-color 120ms ease;
+  transition: background var(--dur-fast) ease, border-color var(--dur-fast) ease;
 }
 
 .tool-progress__row:hover,
 .tool-progress__row--active {
   background: var(--panel-raised);
-  border-color: var(--border);
+  border-color: var(--accent);
+}
+
+/* Status glyph from the row's own active state; no new markup. */
+.tool-progress__row--active::before {
+  content: '▸';
+  margin-right: 6px;
+  color: var(--accent);
 }
 
 .tool-progress__row:focus-visible {
@@ -1507,10 +1615,10 @@ textarea:disabled {
   flex-direction: column;
   gap: 6px;
   padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
   background: var(--panel-raised);
-  box-shadow: var(--shadow-popover);
+  box-shadow: var(--shadow-2);
   color: var(--text);
   font-size: 12px;
   line-height: 1.45;
@@ -1540,12 +1648,13 @@ textarea:disabled {
 }
 
 .tool-progress__tooltip-name {
+  font-family: var(--font-mono);
   font-weight: 600;
   color: var(--text);
 }
 
 .tool-progress__tooltip-arguments {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
@@ -2181,7 +2290,8 @@ textarea:disabled {
   padding-left: max(clamp(16px, 4vw, 40px), env(safe-area-inset-left));
   padding-right: max(clamp(16px, 4vw, 40px), env(safe-area-inset-right));
   border-top: 1px solid var(--border);
-  background: var(--composer-bg);
+  background: var(--glass-bg);
+  backdrop-filter: blur(var(--glass-blur));
 }
 
 .composer textarea {
@@ -2192,6 +2302,30 @@ textarea:disabled {
 .composer--dragging .composer-field {
   border-color: var(--accent);
   box-shadow: 0 0 0 1px var(--accent);
+}
+
+/* Generation-only halo from the AI-glow accent; focus alone never lights it. */
+.composer--generating .composer-field {
+  border-color: transparent;
+  box-shadow:
+    0 0 0 1px var(--ai-glow),
+    0 0 24px var(--ai-glow);
+  animation: composer-glow 2.4s var(--ease-out) infinite;
+}
+
+@keyframes composer-glow {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 1px var(--ai-glow),
+      0 0 18px var(--ai-glow);
+  }
+
+  50% {
+    box-shadow:
+      0 0 0 1px var(--ai-glow),
+      0 0 28px var(--ai-glow);
+  }
 }
 
 .composer-drop-hint {
@@ -2412,6 +2546,7 @@ textarea:disabled {
 
 .composer-metadata {
   margin-left: auto;
+  font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.4;
   color: var(--text-muted);
@@ -2420,9 +2555,92 @@ textarea:disabled {
 }
 
 .empty-state {
+  position: relative;
   max-width: 520px;
   margin: 10vh auto 0;
+  padding: 32px 24px;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
   text-align: center;
+  color: var(--text-muted);
+}
+
+.empty-state > * {
+  position: relative;
+}
+
+/* Aurora: a slow AI-glow gradient drift behind the empty state. */
+.empty-state::before {
+  content: '';
+  position: absolute;
+  inset: -45%;
+  background:
+    radial-gradient(38% 55% at 30% 35%, var(--ai-glow-from), var(--ai-glow-to) 70%),
+    radial-gradient(34% 45% at 70% 60%, var(--ai-glow-from), var(--ai-glow-to) 70%);
+  filter: blur(48px);
+  opacity: 0.5;
+  animation: aurora-drift 16s var(--ease-out) infinite alternate;
+  pointer-events: none;
+}
+
+@keyframes aurora-drift {
+  from {
+    transform: translate3d(-4%, -2%, 0) scale(1);
+  }
+
+  to {
+    transform: translate3d(4%, 3%, 0) scale(1.08);
+  }
+}
+
+.suggestion-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.suggestion-chip {
+  min-height: 32px;
+  padding: 6px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-full);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  transition:
+    border-color var(--dur-fast) ease,
+    background var(--dur-fast) ease;
+}
+
+.suggestion-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--panel-raised);
+}
+
+/* Command palette */
+.command-session-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.command-no-results {
+  padding: 10px 12px;
+  font-size: 13px;
+  color: var(--text-muted);
+}
+
+.command-palette-hint {
+  margin: 0;
+  padding: 6px 10px;
+  border-top: 1px solid var(--hairline);
+  font-family: var(--font-mono);
+  font-size: 11px;
   color: var(--text-muted);
 }
 
@@ -2499,6 +2717,7 @@ textarea:disabled {
   .app--compact .pending-attachment-remove,
   .app--compact .copy-button,
   .app--compact .notice-dismiss,
+  .app--compact .suggestion-chip,
   .app--compact .primary-button,
   .app--compact .secondary-button,
   .app--compact .danger-button {
@@ -2644,6 +2863,18 @@ textarea:disabled {
     visibility: visible;
   }
 
+  .composer--generating .composer-field {
+    animation: none;
+  }
+
+  .empty-state::before {
+    animation: none;
+  }
+
+  .identity-value--pending {
+    animation: none;
+  }
+
   .session-working::before {
     animation: none;
   }
@@ -2657,5 +2888,17 @@ textarea:disabled {
   .generative-ui *::after {
     transition: none !important;
     animation: none !important;
+  }
+}
+
+/* Glass surfaces stay readable where backdrop-filter is unsupported:
+   every blurred surface re-declares its opaque fallback here. */
+@supports not (backdrop-filter: blur(4px)) {
+  .composer {
+    background: var(--composer-bg);
+  }
+
+  .sidebar-backdrop {
+    background: var(--backdrop);
   }
 }

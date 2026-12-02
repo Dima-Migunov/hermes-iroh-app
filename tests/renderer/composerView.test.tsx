@@ -84,3 +84,17 @@ describe('Composer message field', () => {
     expect(html).toContain('placeholder="Waiting for a session…"')
   })
 })
+
+describe('Composer generation glow', () => {
+  it('marks the composer while a prompt is in flight', () => {
+    const html = render(true)
+
+    expect(html).toContain('composer composer--generating')
+  })
+
+  it('leaves the composer unlit when idle', () => {
+    const html = render(false)
+
+    expect(html).not.toContain('composer--generating')
+  })
+})

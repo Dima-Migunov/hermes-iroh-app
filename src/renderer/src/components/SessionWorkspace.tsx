@@ -27,6 +27,7 @@ interface SessionWorkspaceProps {
   history: StoredMessage[]
   inputRef?: RefObject<HTMLTextAreaElement | null>
   onWorkingChange: (sessionId: string, working: boolean) => void
+  onPromptSend?: (sessionId: string, text: string) => void
   onCopy: (text: string) => Promise<void>
 }
 
@@ -68,6 +69,7 @@ export function SessionWorkspace({
   history,
   inputRef,
   onWorkingChange,
+  onPromptSend,
   onCopy,
 }: SessionWorkspaceProps) {
   const pendingUiRef = useRef(new Map<string, { requestId: string; runId: string }>())
@@ -173,6 +175,8 @@ export function SessionWorkspace({
     if (!active || !generating) return
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (!isCancelKey({ key: event.key, isComposing: event.isComposing })) return
+      // An open dialog (command palette) owns Escape; never cancel the run.
+      if (document.querySelector('[data-slot="dialog-content"]')) return
       event.preventDefault()
       runtime.thread.cancelRun()
     }
@@ -182,6 +186,7 @@ export function SessionWorkspace({
 
   const startDraft = useCallback(
     (text: string, attachments: PendingAttachment[]): boolean => {
+      onPromptSend?.(sessionId, text)
       runtime.thread.append({
         role: 'user',
         content: draftContent(text, attachments),
@@ -194,7 +199,7 @@ export function SessionWorkspace({
       void Promise.resolve(runtime.thread.startRun({ parentId })).catch(() => {})
       return true
     },
-    [runtime],
+    [onPromptSend, runtime, sessionId],
   )
 
   const sendMessage = useCallback(
@@ -226,6 +231,15 @@ export function SessionWorkspace({
     async (text: string, attachments: PendingAttachment[]) => sendMessage(text, attachments),
     [sendMessage],
   )
+
+  const [draftFill, setDraftFill] = useState<{ text: string; nonce: number } | null>(null)
+  const fillDraft = useCallback(
+    (text: string): void => {
+      setDraftFill((current) => ({ text, nonce: (current?.nonce ?? 0) + 1 }))
+      inputRef?.current?.focus()
+    },
+    [inputRef],
+  )
   const removeQueued = useCallback((id: string) => {
     setQueued((current) => current.filter((draft) => draft.id !== id))
   }, [])
@@ -254,6 +268,7 @@ export function SessionWorkspace({
           toolkit={toolkit}
           registerTools={false}
           onCopy={onCopy}
+          onSuggestion={fillDraft}
         />
 
         <PromptQueue queued={queued} onRemove={removeQueued} />
@@ -268,6 +283,7 @@ export function SessionWorkspace({
           readClipboardImage={bridge.clipboardReadImage}
           inputRef={inputRef}
           inputId={active ? 'composer-input' : `composer-input-${sessionId}`}
+          draftFill={draftFill}
         />
       </div>
     </AssistantRuntimeProvider>

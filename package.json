@@ -1,6 +1,6 @@
 {
   "name": "hermes-iroh-app",
-  "version": "0.16.10",
+  "version": "0.17.0",
   "description": "Desktop client for the Hermes Agent Iroh-channel plugin",
   "type": "module",
   "license": "MIT",
@@ -30,6 +30,7 @@
     "@fontsource-variable/geist": "^5.3.0",
     "@tauri-apps/api": "^2.12.5",
     "class-variance-authority": "^0.7.1",
+    "cmdk": "^1.1.1",
     "cn": "^0.5.2",
     "generative-frame": "^0.0.12",
     "highlight.js": "^11.12.0",

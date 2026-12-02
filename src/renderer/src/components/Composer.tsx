@@ -1,4 +1,5 @@
 import {
+  useEffect,
   useRef,
   useState,
   type ClipboardEvent,
@@ -37,6 +38,7 @@ interface ComposerProps {
   readClipboardImage?: IpcApi['clipboardReadImage']
   inputRef?: RefObject<HTMLTextAreaElement | null>
   inputId?: string
+  draftFill?: { text: string; nonce: number } | null
 }
 
 export function Composer({
@@ -49,6 +51,7 @@ export function Composer({
   readClipboardImage,
   inputRef,
   inputId = 'composer-input',
+  draftFill,
 }: ComposerProps) {
   const [text, setText] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -57,6 +60,13 @@ export function Composer({
   const [dragging, setDragging] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const dragDepth = useRef(0)
+
+  // Suggestion chips fill the draft from outside; the nonce re-triggers the
+  // effect even when the text is unchanged.
+  useEffect(() => {
+    if (!draftFill) return
+    setText(draftFill.text)
+  }, [draftFill])
 
   const addFiles = async (files: File[]): Promise<void> => {
     let next = attachments
@@ -163,7 +173,9 @@ export function Composer({
 
   return (
     <form
-      className={dragging ? 'composer composer--dragging' : 'composer'}
+      className={`composer${dragging ? ' composer--dragging' : ''}${
+        generating ? ' composer--generating' : ''
+      }`}
       onSubmit={(event) => {
         event.preventDefault()
         void submit()

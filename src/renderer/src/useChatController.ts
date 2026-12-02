@@ -17,6 +17,7 @@ export interface ChatController {
   saveAndConnect(config: ClientConfig): Promise<ClientConfig>
   copyText(text: string): Promise<void>
   dismissNotice(id: string): void
+  trackPromptSend(sessionId: string, text: string): void
 }
 
 export function useChatController(): ChatController {
@@ -48,6 +49,9 @@ export function useChatController(): ChatController {
     const unsubscribeHistory = api.onHistoryChanged(refreshSessions)
     const unsubscribeNotice = api.onNotice((notice) =>
       dispatch({ type: 'notice/add', notice }),
+    )
+    const unsubscribePrompt = api.onPromptEvent((event) =>
+      dispatch({ type: 'preview/prompt-event', event }),
     )
 
     void (async () => {
@@ -91,7 +95,12 @@ export function useChatController(): ChatController {
       unsubscribeStatus()
       unsubscribeHistory()
       unsubscribeNotice()
+      unsubscribePrompt()
     }
+  }, [])
+
+  const trackPromptSend = useCallback((sessionId: string, text: string): void => {
+    dispatch({ type: 'preview/sent', sessionId, text })
   }, [])
 
   const createSession = useCallback(async (): Promise<void> => {
@@ -181,5 +190,6 @@ export function useChatController(): ChatController {
     saveAndConnect,
     copyText,
     dismissNotice,
+    trackPromptSend,
   }
 }

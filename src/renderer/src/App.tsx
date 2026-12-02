@@ -1,12 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getVersion } from '@tauri-apps/api/app'
 import type { StoredMessage } from '@shared/protocol'
+import { CommandPalette } from './components/CommandPalette'
 import { SettingsPage } from './components/SettingsPage'
 import { SessionWorkspace } from './components/SessionWorkspace'
 import { Sidebar } from './components/Sidebar'
 import { UpdateNotice } from './components/UpdateNotice'
 import { Button } from '@/components/ui/button'
 import { formatWindowTitle } from './connection'
+import { isMobileRuntime } from './runtime'
 import { useChatController } from './useChatController'
 import { useMediaQuery } from './useMediaQuery'
 import { useSidebarState } from './useSidebarState'
@@ -51,8 +53,12 @@ export default function App() {
 
   const [activeView, setActiveView] = useState<ActiveView>('chat')
   const [version, setVersion] = useState<string | null>(null)
+  const [paletteOpen, setPaletteOpen] = useState(false)
+  const paletteSupported = useMemo(() => !isMobileRuntime(), [])
   const compact = useMediaQuery(COMPACT_BREAKPOINT)
-  const sidebar = useSidebarState(compact)
+  const sidebar = useSidebarState(compact)  // Live previews are maintained by the reducer from the prompt stream and
+  // server snapshots; sessions without messages have no entry.
+  const sessionPreviews = state.sessionPreviews
   const settingsButtonRef = useRef<HTMLButtonElement>(null)
   const settingsHeadingRef = useRef<HTMLHeadingElement>(null)
   const sidebarToggleRef = useRef<HTMLButtonElement>(null)
@@ -93,6 +99,19 @@ export default function App() {
     if (!version) return
     document.title = formatWindowTitle(state.connection.state, version)
   }, [state.connection.state, version])
+
+  useEffect(() => {
+    if (!paletteSupported) return
+    const handleKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.altKey || event.shiftKey) return
+      if (!(event.ctrlKey || event.metaKey)) return
+      if (event.key.toLowerCase() !== 'k') return
+      event.preventDefault()
+      setPaletteOpen((open) => !open)
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [paletteSupported])
 
   useEffect(() => {
     if (activeView === 'settings' || !returnFocusToSettingsRef.current) return
@@ -170,6 +189,29 @@ export default function App() {
     sidebar.close()
   }, [requestFocus, sidebar])
 
+  const closePalette = useCallback((): void => {
+    setPaletteOpen(false)
+  }, [])
+
+  const handlePaletteSession = useCallback(
+    (id: string): void => {
+      closePalette()
+      focusIntentRef.current = 'composer'
+      void chat.activateSession(id).then(() => requestFocus('composer'))
+    },
+    [closePalette, chat, requestFocus],
+  )
+
+  const handlePaletteNewChat = useCallback((): void => {
+    closePalette()
+    handleSessionCreate()
+  }, [closePalette, handleSessionCreate])
+
+  const handlePaletteSettings = useCallback((): void => {
+    closePalette()
+    openSettings()
+  }, [closePalette, openSettings])
+
   return (
     <div className={`app${compact ? ' app--compact' : ''}`}>
       <Sidebar
@@ -178,6 +220,7 @@ export default function App() {
         sessions={state.sessions}
         activeSessionId={state.activeSessionId}
         workingSessionIds={workingSessionIds}
+        previews={sessionPreviews}
         version={version}
         status={state.connection}
         toggleRef={sidebarToggleRef}
@@ -217,6 +260,7 @@ export default function App() {
             history={state.transcripts[sessionId] ?? NO_MESSAGES}
             inputRef={sessionId === state.activeSessionId ? composerInputRef : undefined}
             onWorkingChange={handleWorkingChange}
+            onPromptSend={chat.trackPromptSend}
             onCopy={chat.copyText}
           />
         ))}
@@ -233,6 +277,18 @@ export default function App() {
           />
         ) : null}
       </main>
+
+      {paletteSupported ? (
+        <CommandPalette
+          open={paletteOpen}
+          sessions={state.sessions}
+          workingSessionIds={workingSessionIds}
+          onClose={closePalette}
+          onSelectSession={handlePaletteSession}
+          onNewChat={handlePaletteNewChat}
+          onSettings={handlePaletteSettings}
+        />
+      ) : null}
     </div>
   )
 }
