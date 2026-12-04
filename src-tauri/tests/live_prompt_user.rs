@@ -134,6 +134,8 @@ async fn live_prompt_user_continues_the_same_turn() {
             PromptEvent::ToolResult { .. } => "tool_result",
             PromptEvent::Done { .. } => "done",
             PromptEvent::Cancelled { .. } => "cancelled",
+            PromptEvent::FileRef { .. } => "file_ref",
+
             PromptEvent::Error { .. } => "error",
         })
         .collect();

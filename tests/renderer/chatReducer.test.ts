@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type {
   ClientConfig,
+  DownloadState,
   ResponseMetadata,
   SessionSnapshot,
   SessionSummary,
@@ -8,6 +9,7 @@ import type {
   ToolCall,
 } from '@shared/protocol'
 import {
+  applyPromptEventToState,
   chatReducer,
   initialChatState,
   selectActiveMessages,
@@ -881,6 +883,79 @@ describe('chatReducer session previews', () => {
     expect(state.inFlightPreviews).toEqual({})
     expect(state.previewRequestSession).toEqual({})
     expect(state.sessionPreviews['session-a']).toBe('Partial')
+  })
+
+  it('appends a served file reference once and keeps live download state', () => {
+    let state = bootstrapped()
+    state = sent(state)
+    state = started(state)
+    const file = {
+      id: 'file-1',
+      toolCallId: 'call-1',
+      name: 'backup.tar',
+      mime: 'application/x-tar',
+      size: 4096,
+    }
+    for (let index = 0; index < 2; index += 1) {
+      state = chatReducer(state, {
+        type: 'prompt/file_ref',
+        requestId: 'request-1',
+        sessionId: 'session-a',
+        file,
+        createdAt: '2026-01-01T00:00:05.000Z',
+      })
+    }
+
+    expect(selectActiveMessages(state)[1]?.files).toEqual([file])
+
+    const download: DownloadState = {
+      id: 'file-1',
+      toolCallId: 'call-1',
+      name: 'backup.tar',
+      mime: 'application/x-tar',
+      size: 4096,
+      bytes: 1024,
+      status: 'downloading',
+      path: 'relay',
+    }
+    state = chatReducer(state, { type: 'download/state', download })
+    expect(state.downloads['file-1']).toEqual(download)
+
+    state = chatReducer(state, {
+      type: 'downloads/set',
+      downloads: [{ ...download, status: 'complete', bytes: 4096 }],
+    })
+    expect(state.downloads['file-1']?.status).toBe('complete')
+  })
+
+  it('routes a file_ref prompt event to the active assistant message', () => {
+    let state = bootstrapped()
+    state = sent(state)
+    state = started(state)
+    state = applyPromptEventToState(
+      state,
+      {
+        requestId: 'request-1',
+        type: 'file_ref',
+        sessionId: 'session-a',
+        id: 'file-1',
+        toolCallId: 'call-1',
+        name: 'backup.tar',
+        mime: 'application/x-tar',
+        size: 4096,
+      },
+      '2026-01-01T00:00:05.000Z',
+    )
+
+    expect(selectActiveMessages(state)[1]?.files).toEqual([
+      {
+        id: 'file-1',
+        toolCallId: 'call-1',
+        name: 'backup.tar',
+        mime: 'application/x-tar',
+        size: 4096,
+      },
+    ])
   })
 
   it('clears previews for sessions removed by a delete', () => {

@@ -15,7 +15,7 @@ use crate::line_decoder::LineDecoder;
 use crate::protocol::{
     parse_server_frame, serialize_attachment_frames, serialize_prompt, serialize_ui_response,
     AttachmentPayload, ClientConfig, ConnectionState, ConnectionStatus, HelloFrame, PromptEvent,
-    PromptStateMachine, UiResponseFrame, HELLO_PROTOCOL_VERSION,
+    PromptStateMachine, ServerFeatures, UiResponseFrame, HELLO_PROTOCOL_VERSION,
 };
 use crate::targets::resolve_address;
 
@@ -65,10 +65,9 @@ enum OpenError {
     Failed(AppError),
 }
 
-fn parse_attachment_support_response(line: &str) -> Result<bool, AppError> {
-    let response: serde_json::Value = serde_json::from_str(line).map_err(|_| {
-        AppError::protocol("The server returned an invalid attachment capability response.")
-    })?;
+fn parse_server_features_response(line: &str) -> Result<ServerFeatures, AppError> {
+    let response: serde_json::Value = serde_json::from_str(line)
+        .map_err(|_| AppError::protocol("The server returned an invalid capability response."))?;
 
     match response.get("type").and_then(serde_json::Value::as_str) {
         Some("hello") => {
@@ -76,30 +75,36 @@ fn parse_attachment_support_response(line: &str) -> Result<bool, AppError> {
                 != Some(u64::from(HELLO_PROTOCOL_VERSION))
             {
                 return Err(AppError::protocol(
-                    "The server returned an unsupported attachment capability protocol.",
+                    "The server returned an unsupported capability protocol.",
                 ));
             }
-            Ok(response
-                .get("features")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|features| {
-                    features
-                        .iter()
-                        .any(|feature| feature.as_str() == Some("attachments"))
-                }))
+            let has = |name: &str| {
+                response
+                    .get("features")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|features| {
+                        features
+                            .iter()
+                            .any(|feature| feature.as_str() == Some(name))
+                    })
+            };
+            Ok(ServerFeatures {
+                attachments: has("attachments"),
+                blobs_out: has("blobs-out"),
+            })
         }
         Some("error") => {
             if response.get("code").and_then(serde_json::Value::as_str) == Some("invalid_prompt") {
-                return Ok(false);
+                return Ok(ServerFeatures::default());
             }
             let message = response
                 .get("message")
                 .and_then(serde_json::Value::as_str)
-                .unwrap_or("The server rejected the attachment capability probe.");
+                .unwrap_or("The server rejected the capability probe.");
             Err(AppError::new(ErrorCode::Server, message))
         }
         _ => Err(AppError::protocol(
-            "The server returned an invalid attachment capability response.",
+            "The server returned an invalid capability response.",
         )),
     }
 }
@@ -281,28 +286,34 @@ impl IrohClient {
             }
         }
 
-        let result = self.probe_attachment_support().await;
+        let result = self
+            .probe_server_features()
+            .await
+            .map(|features| features.attachments);
         *capability = Some((config, result.as_ref().ok().copied()));
         result
     }
 
-    async fn probe_attachment_support(&self) -> Result<bool, AppError> {
+    /// Sends this client's protocol-3 hello and returns the server's features.
+    ///
+    /// The server records `blobs-out` opt-in per node when it sees the hello, so this
+    /// must run on the current connection before a prompt can receive `file_ref`
+    /// frames. Nothing is cached: a gateway restart must be re-negotiated.
+    pub async fn negotiate_features(&self) -> Result<ServerFeatures, AppError> {
+        self.probe_server_features().await
+    }
+
+    async fn probe_server_features(&self) -> Result<ServerFeatures, AppError> {
         let cancel = CancellationToken::new();
         let (mut send, mut recv) = match self.open_with_reconnect(&cancel).await {
             Ok(streams) => streams,
             Err(OpenError::Cancelled) => {
-                return Err(AppError::internal(
-                    "The attachment capability probe was cancelled.",
-                ));
+                return Err(AppError::internal("The capability probe was cancelled."));
             }
             Err(OpenError::Failed(error)) => return Err(error),
         };
 
-        let hello = serde_json::to_vec(&HelloFrame {
-            kind: HelloFrame::KIND,
-            protocol: HELLO_PROTOCOL_VERSION,
-        })
-        .expect("static hello frame");
+        let hello = serde_json::to_vec(&HelloFrame::current()).expect("static hello frame");
         if let Err(error) = send.write_all(&[hello.as_slice(), b"\n"].concat()).await {
             let _ = recv.stop(0u32.into());
             return Err(map_iroh_error_with(&error, true));
@@ -319,20 +330,20 @@ impl IrohClient {
                         Err(error) => break Err(error),
                     };
                     if let Some(line) = lines.into_iter().next() {
-                        break parse_attachment_support_response(&line);
+                        break parse_server_features_response(&line);
                     }
                 }
                 Ok(Ok(None)) => {
                     break Err(AppError::new(
                         ErrorCode::ConnectionClosed,
-                        "The server closed the connection during the attachment capability probe.",
+                        "The server closed the connection during the capability probe.",
                     ));
                 }
                 Ok(Err(error)) => break Err(map_iroh_error_with(&error, true)),
                 Err(_) => {
                     break Err(AppError::new(
                         ErrorCode::Timeout,
-                        "The server did not respond to the attachment capability probe in time.",
+                        "The server did not respond to the capability probe in time.",
                     ));
                 }
             }
@@ -738,6 +749,12 @@ impl IrohClient {
         }
     }
 
+    /// The shared chat endpoint, reusing `client.key` so the sidecar allowlist sees
+    /// the same node id for blob downloads.
+    pub async fn endpoint(&self) -> Result<Endpoint, AppError> {
+        self.get_endpoint().await
+    }
+
     async fn get_endpoint(&self) -> Result<Endpoint, AppError> {
         let mut slot = self.endpoint.lock().await;
         if let Some(endpoint) = slot.as_ref() {
@@ -1077,6 +1094,8 @@ mod tests {
                 PromptEvent::ToolResult { .. } => "tool_result",
                 PromptEvent::Done { .. } => "done",
                 PromptEvent::Cancelled { .. } => "cancelled",
+                PromptEvent::FileRef { .. } => "file_ref",
+
                 PromptEvent::Error { .. } => "error",
             })
             .collect()
@@ -1141,7 +1160,7 @@ mod tests {
             start_mock_server(move |_connection, mut send, mut recv| async move {
                 assert_eq!(
                     read_prompt_line(&mut recv).await,
-                    "{\"type\":\"hello\",\"protocol\":3}\n"
+                    "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
                 );
                 server_probes.fetch_add(1, Ordering::SeqCst);
                 write_line(
@@ -1167,6 +1186,50 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn negotiates_blobs_out_and_repeats_the_hello_after_a_reconnect() {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let server_probes = Arc::clone(&probes);
+        let (server, ticket) = start_mock_server_with_rounds(2, move |_round, _conn, mut send, mut recv| {
+            let probes = Arc::clone(&server_probes);
+            async move {
+                assert_eq!(
+                    read_prompt_line(&mut recv).await,
+                    "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
+                );
+                probes.fetch_add(1, Ordering::SeqCst);
+                write_line(
+                    &mut send,
+                    serde_json::json!({
+                        "type": "hello",
+                        "protocol": 3,
+                        "features": ["attachments", "blobs-out"]
+                    }),
+                )
+                .await;
+                let _ = send.finish();
+            }
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        let features = client.negotiate_features().await.expect("first probe");
+        assert!(features.attachments);
+        assert!(features.blobs_out);
+        client.disconnect().await;
+        assert!(
+            client
+                .negotiate_features()
+                .await
+                .expect("second probe")
+                .blobs_out
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 2);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn treats_invalid_prompt_as_an_old_server_and_caches_it() {
         let probes = Arc::new(AtomicUsize::new(0));
         let server_probes = Arc::clone(&probes);
@@ -1174,7 +1237,7 @@ mod tests {
             start_mock_server(move |_connection, mut send, mut recv| async move {
                 assert_eq!(
                     read_prompt_line(&mut recv).await,
-                    "{\"type\":\"hello\",\"protocol\":3}\n"
+                    "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
                 );
                 server_probes.fetch_add(1, Ordering::SeqCst);
                 write_line(
@@ -1317,7 +1380,7 @@ mod tests {
             start_mock_server_with_rounds(2, |round, _connection, mut send, mut recv| async move {
                 assert_eq!(
                     read_prompt_line(&mut recv).await,
-                    "{\"type\":\"hello\",\"protocol\":3}\n"
+                    "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
                 );
                 if round == 0 {
                     write_line(

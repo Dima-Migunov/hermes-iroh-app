@@ -6,6 +6,7 @@ import type {
   AppNotice,
   ClientConfig,
   ConnectionStatus,
+  DownloadState,
   PromptEvent,
   SessionDeletionResult,
   SessionSnapshot,
@@ -27,6 +28,7 @@ const EVENTS = {
   historyChanged: 'history:changed',
   notice: 'app:notice',
   updaterState: 'updater:state',
+  downloadState: 'download:state',
 } as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -131,6 +133,64 @@ function requireAttachments(value: unknown): AttachmentPayload[] {
 
     return { id, kind, name, mime, size, data }
   })
+}
+
+const DOWNLOAD_STATUSES = new Set([
+  'queued',
+  'downloading',
+  'paused',
+  'interrupted',
+  'complete',
+  'failed',
+  'cancelled',
+])
+
+function requireFileId(value: unknown, name: string): string {
+  const id = requireNonEmptyString(value, name)
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+    throw new TypeError(`${name} is invalid.`)
+  }
+  return id
+}
+
+function requireDownloadState(value: unknown): DownloadState {
+  if (!isRecord(value)) throw new TypeError('download must be an object.')
+  const id = requireFileId(value.id, 'download.id')
+  const status = value.status
+  if (typeof status !== 'string' || !DOWNLOAD_STATUSES.has(status)) {
+    throw new TypeError('download.status is invalid.')
+  }
+  const size = value.size
+  const bytes = value.bytes
+  if (
+    typeof size !== 'number' ||
+    !Number.isSafeInteger(size) ||
+    size <= 0 ||
+    typeof bytes !== 'number' ||
+    !Number.isSafeInteger(bytes) ||
+    bytes < 0
+  ) {
+    throw new TypeError('download size or progress is invalid.')
+  }
+  const path = value.path
+  if (path !== undefined && path !== 'direct' && path !== 'relay') {
+    throw new TypeError('download.path is invalid.')
+  }
+  const error = value.error
+  if (error !== undefined && typeof error !== 'string') {
+    throw new TypeError('download.error is invalid.')
+  }
+  return {
+    id,
+    toolCallId: requireNonEmptyString(value.toolCallId, 'download.toolCallId'),
+    name: requireNonEmptyString(value.name, 'download.name'),
+    mime: requireNonEmptyString(value.mime, 'download.mime'),
+    size,
+    bytes,
+    status: status as DownloadState['status'],
+    ...(path === undefined ? {} : { path }),
+    ...(error === undefined ? {} : { error }),
+  }
 }
 
 function requirePromptSubmission(value: unknown): PromptSubmission {
@@ -292,6 +352,32 @@ const api: IpcApi = {
     return call<string>('attachment_read', { sessionId: session, attachmentId: attachment })
   },
 
+  listDownloads: async () => call<DownloadState[]>('downloads_list'),
+
+  pauseDownload: async (fileId: string) =>
+    call<DownloadState>('download_pause', {
+      payload: { fileId: requireFileId(fileId, 'file id') },
+    }),
+
+  resumeDownload: async (fileId: string) =>
+    call<DownloadState>('download_resume', {
+      payload: { fileId: requireFileId(fileId, 'file id') },
+    }),
+
+  cancelDownload: async (fileId: string) =>
+    call<DownloadState>('download_cancel', {
+      payload: { fileId: requireFileId(fileId, 'file id') },
+    }),
+
+  openDownload: async (fileId: string) => {
+    await call('download_open', { payload: { fileId: requireFileId(fileId, 'file id') } })
+  },
+
+  saveDownloadAs: async (fileId: string) =>
+    call<boolean>('download_save_as', {
+      payload: { fileId: requireFileId(fileId, 'file id') },
+    }),
+
   clipboardReadImage: async () =>
     call<{ mime: string; data: string } | null>('clipboard_read_image'),
 
@@ -317,6 +403,9 @@ const api: IpcApi = {
     subscribe(EVENTS.historyChanged, handler),
 
   onNotice: (handler: (notice: AppNotice) => void) => subscribe(EVENTS.notice, handler),
+
+  onDownloadState: (handler: (state: DownloadState) => void) =>
+    subscribe<unknown>(EVENTS.downloadState, (payload) => handler(requireDownloadState(payload))),
 
   onUpdaterState: (handler: (state: UpdaterState) => void) =>
     subscribe(EVENTS.updaterState, handler),

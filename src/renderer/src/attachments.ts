@@ -43,8 +43,12 @@ export function formatAttachmentSize(bytes: number): string {
     const kib = bytes / 1024
     return `${kib < 10 ? kib.toFixed(1) : Math.round(kib)} KiB`
   }
-  const mib = bytes / (1024 * 1024)
-  return `${mib < 10 ? mib.toFixed(1) : Math.round(mib)} MiB`
+  if (bytes < 1024 * 1024 * 1024) {
+    const mib = bytes / (1024 * 1024)
+    return `${mib < 10 ? mib.toFixed(1) : Math.round(mib)} MiB`
+  }
+  const gib = bytes / (1024 * 1024 * 1024)
+  return `${gib < 10 ? gib.toFixed(1) : Math.round(gib)} GiB`
 }
 
 export interface PendingAttachment extends AttachmentPayload {

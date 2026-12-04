@@ -1,5 +1,6 @@
 pub mod attachments;
 pub mod commands;
+pub mod downloads;
 pub mod errors;
 pub mod events;
 pub mod iroh;
@@ -24,12 +25,14 @@ use tauri::{AppHandle, Manager, RunEvent, WebviewUrl};
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 
+use crate::downloads::{DownloadManager, DownloadStatus, IrohBlobFetcher};
 use crate::errors::AppError;
 use crate::events::{EventSink, TauriEventSink};
 use crate::iroh::client::{ConfigProvider, IrohClient, StatusCallback};
 use crate::iroh::retry::RetryPolicy;
 use crate::iroh::supervisor::ConnectionSupervisor;
 use crate::prompt::PromptCoordinator;
+use crate::protocol::AppNotice;
 #[cfg(desktop)]
 use crate::protocol::ConnectionState;
 use crate::protocol::ConnectionStatus;
@@ -40,7 +43,9 @@ use crate::storage::config::ConfigStore;
 use crate::storage::data_dir::data_dir;
 #[cfg(mobile)]
 use crate::storage::data_dir::resolve_android_data_dir;
-use crate::storage::data_dir::{config_path, history_dir};
+use crate::storage::data_dir::{
+    blob_store_dir, config_path, downloads_dir, downloads_state_path, history_dir,
+};
 use crate::storage::history::HistoryStore;
 use crate::storage::keys::{load_identity, ClientIdentity};
 use crate::targets::validate_server_target;
@@ -75,6 +80,12 @@ pub fn run() {
             commands::clipboard_write,
             commands::attachment_supported,
             commands::attachment_read,
+            commands::downloads_list,
+            commands::download_pause,
+            commands::download_resume,
+            commands::download_cancel,
+            commands::download_open,
+            commands::download_save_as,
             commands::clipboard_read_image,
             commands::notices_get,
             commands::updater_check,
@@ -200,13 +211,32 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         get_config,
         RetryPolicy::production(),
     ));
-    let transport: crate::prompt::PromptTransportRef = client.clone();
-    let coordinator = Arc::new(PromptCoordinator::new(
-        transport,
-        sessions.clone(),
-        Arc::clone(&events),
-        None,
+    let downloads = Arc::new(DownloadManager::load(
+        downloads_dir(&directory),
+        downloads_state_path(&directory),
+        Arc::new(IrohBlobFetcher::new(
+            Arc::clone(&client),
+            blob_store_dir(&directory),
+        )),
+        {
+            let events = Arc::clone(&events);
+            Arc::new(move |state| {
+                if state.status == DownloadStatus::Complete {
+                    events.notice(AppNotice::info(format!("Downloaded {}", state.name)));
+                }
+                events.download_state(state)
+            })
+        },
+        Arc::new(|path| {
+            fs4::available_space(path)
+                .map_err(|_| AppError::internal("Free disk space could not be checked."))
+        }),
     ));
+    let transport: crate::prompt::PromptTransportRef = client.clone();
+    let coordinator = Arc::new(
+        PromptCoordinator::new(transport, sessions.clone(), Arc::clone(&events), None)
+            .with_downloads(Arc::clone(&downloads)),
+    );
 
     let state = AppState {
         node_id: identity.node_id,
@@ -215,6 +245,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         supervisor: Arc::clone(&supervisor),
         sessions,
         coordinator,
+        downloads,
         events: Arc::clone(&events),
         updater: Arc::clone(&updater),
         notices,

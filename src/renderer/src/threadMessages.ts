@@ -4,6 +4,7 @@ import type {
   ErrorCode,
   ResponseMetadata,
   StoredAttachment,
+  StoredFileRef,
   StoredMessage,
   ToolCall,
 } from '@shared/protocol'
@@ -24,13 +25,36 @@ function threadMetadata(message: StoredMessage): ThreadMessageLike['metadata'] |
     message.role === 'user' && message.attachments && message.attachments.length > 0
       ? message.attachments
       : undefined
-  if (!message.metadata && !attachments) return undefined
+  const files =
+    message.role === 'assistant' && message.files && message.files.length > 0
+      ? message.files
+      : undefined
+  if (!message.metadata && !attachments && !files) return undefined
   return {
     custom: {
       ...(message.metadata ?? {}),
       ...(attachments ? { hermesAttachments: attachments } : {}),
+      ...(files ? { hermesFiles: files } : {}),
     },
   }
+}
+
+function storedFiles(value: unknown): StoredFileRef[] {
+  if (!Array.isArray(value)) return []
+  const files: StoredFileRef[] = []
+  const ids = new Set<string>()
+  for (const item of value) {
+    if (!isRecord(item)) continue
+    const { id, toolCallId, name, mime, size } = item
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(id) || ids.has(id)) continue
+    if (typeof toolCallId !== 'string' || toolCallId.length === 0) continue
+    if (typeof name !== 'string' || !isSafeAttachmentName(name)) continue
+    if (typeof mime !== 'string' || !isValidAttachmentMime(mime)) continue
+    if (typeof size !== 'number' || !Number.isSafeInteger(size) || size <= 0) continue
+    files.push({ id, toolCallId, name, mime, size })
+    ids.add(id)
+  }
+  return files
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -317,6 +341,7 @@ export function fromThreadMessages(
     const status = storedStatus(message)
     const metadata = responseMetadata(message.metadata?.custom)
     const attachments = attachmentsForMessage(message)
+    const files = storedFiles(message.metadata?.custom?.hermesFiles)
     const converted: StoredMessage = {
       id: message.id ?? `runtime-${index}`,
       role: message.role,
@@ -329,6 +354,7 @@ export function fromThreadMessages(
         : {}),
       ...(metadata ? { metadata } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
+      ...(files.length > 0 ? { files } : {}),
     }
     convertedMessages.set(message, converted)
     return [converted]

@@ -93,11 +93,19 @@ const api = vi.hoisted(() => ({
   cancelPrompt: vi.fn(),
   respondToPrompt: vi.fn(),
   attachmentSupported: vi.fn(),
+  attachmentRead: vi.fn(),
+  listDownloads: vi.fn(),
+  pauseDownload: vi.fn(),
+  resumeDownload: vi.fn(),
+  cancelDownload: vi.fn(),
+  openDownload: vi.fn(),
+  saveDownloadAs: vi.fn(),
   copyText: vi.fn(),
   onPromptEvent: vi.fn(),
   onConnectionStatus: vi.fn(),
   onHistoryChanged: vi.fn(),
   onNotice: vi.fn(),
+  onDownloadState: vi.fn(),
   checkForUpdate: vi.fn(),
   installUpdate: vi.fn(),
   restartForUpdate: vi.fn(),
@@ -265,6 +273,8 @@ beforeEach(() => {
   })
   api.onHistoryChanged.mockReturnValue(() => undefined)
   api.onNotice.mockReturnValue(() => undefined)
+  api.listDownloads.mockResolvedValue([])
+  api.onDownloadState.mockReturnValue(() => undefined)
   api.checkForUpdate.mockResolvedValue({
     phase: 'idle',
     currentVersion: '0.12.0',
@@ -742,7 +752,7 @@ describe('responsive app state', () => {
     expect(api.cancelPrompt).not.toHaveBeenCalled()
   })
 
-  it('handles a rejected submission without an empty assistant or unhandled rejection', async () => {
+  it('shows a rejected submission banner only while the connection is down', async () => {
     api.sendPrompt.mockRejectedValue(
       Object.assign(new Error('connection closed'), { code: 'network' }),
     )
@@ -752,7 +762,17 @@ describe('responsive app state', () => {
     await flushRuntime()
 
     expect(element.querySelector('.message--assistant')).toBeNull()
+    expect(element.querySelector('.error-banner')).toBeNull()
+
+    await act(async () => {
+      connectionListener?.({ state: 'error', message: 'connection lost' })
+    })
     expect(element.querySelector('.error-banner')?.textContent).toContain('connection closed')
+
+    await act(async () => {
+      connectionListener?.({ state: 'connected' })
+    })
+    expect(element.querySelector('.error-banner')).toBeNull()
   })
 
   it('preserves the active session, draft, generation, and connection across live resizes', async () => {

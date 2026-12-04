@@ -8,6 +8,7 @@ import { Sidebar } from './components/Sidebar'
 import { UpdateNotice } from './components/UpdateNotice'
 import { Button } from '@/components/ui/button'
 import { formatWindowTitle } from './connection'
+import type { FileActions } from './fileDownloads'
 import { isMobileRuntime } from './runtime'
 import { useChatController } from './useChatController'
 import { useMediaQuery } from './useMediaQuery'
@@ -22,6 +23,13 @@ const NO_MESSAGES: StoredMessage[] = []
 export default function App() {
   const chat = useChatController()
   const { state } = chat
+  const {
+    pauseDownload,
+    resumeDownload,
+    cancelDownload,
+    openDownload,
+    saveDownloadAs,
+  } = chat
   const [visitedSessionIds, setVisitedSessionIds] = useState<string[]>([])
   const [workingSessionIds, setWorkingSessionIds] = useState<ReadonlySet<string>>(() => new Set())
 
@@ -40,6 +48,27 @@ export default function App() {
       return next.length === current.length ? current : next
     })
   }, [state.sessions])
+
+  const fileActions = useMemo<FileActions>(
+    () => ({
+      pause: (fileId) => {
+        void pauseDownload(fileId)
+      },
+      resume: (fileId) => {
+        void resumeDownload(fileId)
+      },
+      cancel: (fileId) => {
+        void cancelDownload(fileId)
+      },
+      open: (fileId) => {
+        void openDownload(fileId)
+      },
+      saveAs: (fileId) => {
+        void saveDownloadAs(fileId)
+      },
+    }),
+    [cancelDownload, openDownload, pauseDownload, resumeDownload, saveDownloadAs],
+  )
 
   const handleWorkingChange = useCallback((sessionId: string, working: boolean): void => {
     setWorkingSessionIds((current) => {
@@ -238,7 +267,7 @@ export default function App() {
         <div className="notices" hidden={activeView !== 'chat'}>
           <UpdateNotice />
           {state.notices.map((notice) => (
-            <div key={notice.id} className="notice" role="status">
+            <div key={notice.id} className={`notice notice--${notice.level}`} role="status">
               <span>{notice.message}</span>
               <Button
                 type="button"
@@ -257,10 +286,13 @@ export default function App() {
             key={sessionId}
             sessionId={sessionId}
             active={activeView === 'chat' && sessionId === state.activeSessionId}
+            connection={state.connection.state}
             history={state.transcripts[sessionId] ?? NO_MESSAGES}
             inputRef={sessionId === state.activeSessionId ? composerInputRef : undefined}
             onWorkingChange={handleWorkingChange}
             onPromptSend={chat.trackPromptSend}
+            downloads={state.downloads}
+            fileActions={fileActions}
             onCopy={chat.copyText}
           />
         ))}

@@ -1,5 +1,6 @@
 use tauri::{AppHandle, Emitter};
 
+use crate::downloads::DownloadState;
 use crate::protocol::{AppNotice, ConnectionStatus, PromptEvent};
 use crate::updater::UpdaterState;
 
@@ -8,6 +9,7 @@ pub const CONNECTION_STATUS_CHANGED: &str = "connection:status-changed";
 pub const HISTORY_CHANGED: &str = "history:changed";
 pub const APP_NOTICE: &str = "app:notice";
 pub const UPDATER_STATE_CHANGED: &str = "updater:state";
+pub const DOWNLOAD_STATE_CHANGED: &str = "download:state";
 
 pub trait EventSink: Send + Sync {
     fn prompt_event(&self, event: PromptEvent);
@@ -15,6 +17,7 @@ pub trait EventSink: Send + Sync {
     fn history_changed(&self);
     fn notice(&self, notice: AppNotice);
     fn updater_state(&self, state: UpdaterState);
+    fn download_state(&self, state: DownloadState);
 }
 
 pub struct TauriEventSink {
@@ -46,6 +49,10 @@ impl EventSink for TauriEventSink {
 
     fn updater_state(&self, state: UpdaterState) {
         let _ = self.app.emit(UPDATER_STATE_CHANGED, state);
+    }
+
+    fn download_state(&self, state: DownloadState) {
+        let _ = self.app.emit(DOWNLOAD_STATE_CHANGED, state);
     }
 }
 
@@ -219,5 +226,6 @@ mod tests {
         assert_eq!(HISTORY_CHANGED, "history:changed");
         assert_eq!(APP_NOTICE, "app:notice");
         assert_eq!(UPDATER_STATE_CHANGED, "updater:state");
+        assert_eq!(DOWNLOAD_STATE_CHANGED, "download:state");
     }
 }

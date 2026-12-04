@@ -7,12 +7,13 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::downloads::{DownloadManager, FileOffer};
 use crate::errors::{AppError, ErrorCode};
 use crate::events::EventSink;
 use crate::iroh::client::{IrohClient, PromptStreamRequest};
 use crate::protocol::{
-    serialize_ui_response, AttachmentPayload, PromptEvent, PromptSubmissionResult, ToolCall,
-    UiResponseFrame, UiResponseType,
+    serialize_ui_response, AttachmentPayload, PromptEvent, PromptSubmissionResult, ServerFeatures,
+    StoredFileRef, ToolCall, UiResponseFrame, UiResponseType,
 };
 use crate::sessions::{IdFactory, SessionStore};
 
@@ -22,6 +23,9 @@ pub trait PromptTransport: Send + Sync {
     fn attachment_supported<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<bool, AppError>> + Send + 'a>>;
+    fn negotiate_features<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<ServerFeatures, AppError>> + Send + 'a>>;
     fn stream_prompt<'a>(
         &'a self,
         request: PromptStreamRequest,
@@ -33,6 +37,12 @@ impl PromptTransport for IrohClient {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<bool, AppError>> + Send + 'a>> {
         Box::pin(IrohClient::attachment_supported(self))
+    }
+
+    fn negotiate_features<'a>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = Result<ServerFeatures, AppError>> + Send + 'a>> {
+        Box::pin(IrohClient::negotiate_features(self))
     }
 
     fn stream_prompt<'a>(
@@ -153,6 +163,7 @@ pub struct PromptCoordinator {
     id_factory: IdFactory,
     active: Arc<Mutex<HashMap<String, Arc<TrackedRequest>>>>,
     run_tasks: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    downloads: Option<Arc<DownloadManager>>,
 }
 
 impl PromptCoordinator {
@@ -169,7 +180,14 @@ impl PromptCoordinator {
             id_factory: id_factory.unwrap_or_else(|| Arc::new(|| Uuid::new_v4().to_string())),
             active: Arc::new(Mutex::new(HashMap::new())),
             run_tasks: Arc::new(Mutex::new(HashMap::new())),
+            downloads: None,
         }
+    }
+
+    /// Enables `file_ref` handling (auto-download) for the serving client.
+    pub fn with_downloads(mut self, downloads: Arc<DownloadManager>) -> Self {
+        self.downloads = Some(downloads);
+        self
     }
 
     /// True while any session has an in-flight prompt.
@@ -216,21 +234,24 @@ impl PromptCoordinator {
             request
         };
 
-        if !input.attachments.is_empty() {
-            match self.client.attachment_supported().await {
-                Ok(true) => {}
-                Ok(false) => {
-                    release_request(&self.active, &request).await;
-                    return Err(AppError::new(
-                        ErrorCode::Server,
-                        "Update the Hermes Iroh-channel server to a version that supports attachments.",
-                    ));
-                }
-                Err(error) => {
+        // A hello on the current connection opts this node in to `blobs-out` on the
+        // server; without it a later `serve_files` call is rejected as incapable.
+        let features = match self.client.negotiate_features().await {
+            Ok(features) => Some(features),
+            Err(error) => {
+                if !input.attachments.is_empty() {
                     release_request(&self.active, &request).await;
                     return Err(error);
                 }
+                None
             }
+        };
+        if !input.attachments.is_empty() && !features.is_some_and(|features| features.attachments) {
+            release_request(&self.active, &request).await;
+            return Err(AppError::new(
+                ErrorCode::Server,
+                "Update the Hermes Iroh-channel server to a version that supports attachments.",
+            ));
         }
 
         if let Err(error) = self
@@ -251,6 +272,7 @@ impl PromptCoordinator {
         let events = Arc::clone(&self.events);
         let active = Arc::clone(&self.active);
         let run_tasks = Arc::clone(&self.run_tasks);
+        let downloads = self.downloads.clone();
         let task_id = request.request_id.clone();
 
         let task = tokio::spawn(async move {
@@ -263,6 +285,7 @@ impl PromptCoordinator {
                 input.text,
                 input.attachments,
                 control_rx,
+                downloads,
             )
             .await;
             run_tasks.lock().await.remove(&task_id);
@@ -443,6 +466,7 @@ async fn run_prompt(
     text: String,
     attachments: Vec<AttachmentPayload>,
     control: tokio::sync::mpsc::UnboundedReceiver<UiResponseFrame>,
+    downloads: Option<Arc<DownloadManager>>,
 ) {
     let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<PromptEvent>();
     let deltas = Arc::clone(&request.deltas);
@@ -794,6 +818,50 @@ async fn run_prompt(
                 )
                 .await;
             }
+            PromptEvent::FileRef {
+                id,
+                tool_call_id,
+                name,
+                mime,
+                size,
+                ticket,
+                ..
+            } => {
+                let Some(message_id) = assistant_message_id.as_deref() else {
+                    continue;
+                };
+                let stored = StoredFileRef {
+                    id: id.clone(),
+                    tool_call_id: tool_call_id.clone(),
+                    name: name.clone(),
+                    mime: mime.clone(),
+                    size,
+                };
+                sessions
+                    .append_file_ref(&request.session_id, message_id, stored)
+                    .await;
+                if let Some(downloads) = downloads.as_ref() {
+                    downloads.enqueue(FileOffer {
+                        id: id.clone(),
+                        tool_call_id: tool_call_id.clone(),
+                        name: name.clone(),
+                        mime: mime.clone(),
+                        size,
+                        ticket,
+                    });
+                }
+                // The ticket stays in the backend; the renderer event is ticket-free.
+                events.prompt_event(PromptEvent::FileRef {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    id,
+                    tool_call_id,
+                    name,
+                    mime,
+                    size,
+                    ticket: String::new(),
+                });
+            }
             PromptEvent::Cancelled { .. } => {}
         }
     }
@@ -958,6 +1026,8 @@ pub mod tests {
         }
 
         fn updater_state(&self, _state: crate::updater::UpdaterState) {}
+
+        fn download_state(&self, _state: crate::downloads::DownloadState) {}
     }
 
     type TransportFn =
@@ -974,6 +1044,19 @@ pub mod tests {
         ) -> Pin<Box<dyn Future<Output = Result<bool, AppError>> + Send + 'a>> {
             let supported = self.support.clone();
             Box::pin(async move { supported })
+        }
+
+        fn negotiate_features<'a>(
+            &'a self,
+        ) -> Pin<Box<dyn Future<Output = Result<ServerFeatures, AppError>> + Send + 'a>> {
+            let supported = self.support.clone();
+            Box::pin(async move {
+                let attachments = supported?;
+                Ok(ServerFeatures {
+                    attachments,
+                    blobs_out: attachments,
+                })
+            })
         }
 
         fn stream_prompt<'a>(
@@ -994,10 +1077,22 @@ pub mod tests {
 
     impl Harness {
         async fn new(handler: TransportFn) -> Self {
-            Self::new_with_support(handler, Ok(true)).await
+            Self::new_with(handler, Ok(true), None).await
         }
 
         async fn new_with_support(handler: TransportFn, support: Result<bool, AppError>) -> Self {
+            Self::new_with(handler, support, None).await
+        }
+
+        async fn new_with_downloads(handler: TransportFn, downloads: Arc<DownloadManager>) -> Self {
+            Self::new_with(handler, Ok(true), Some(downloads)).await
+        }
+
+        async fn new_with(
+            handler: TransportFn,
+            support: Result<bool, AppError>,
+            downloads: Option<Arc<DownloadManager>>,
+        ) -> Self {
             let directory = tempfile::tempdir().expect("temp dir").keep();
             let sessions = SessionStore::new(
                 HistoryStore::new(directory.join("history")),
@@ -1024,6 +1119,10 @@ pub mod tests {
                     format!("request-{next}")
                 })),
             );
+            let coordinator = match downloads {
+                Some(downloads) => coordinator.with_downloads(downloads),
+                None => coordinator,
+            };
 
             Self {
                 coordinator,
@@ -1056,6 +1155,8 @@ pub mod tests {
                 PromptEvent::ToolResult { .. } => "tool_result",
                 PromptEvent::Done { .. } => "done",
                 PromptEvent::Cancelled { .. } => "cancelled",
+                PromptEvent::FileRef { .. } => "file_ref",
+
                 PromptEvent::Error { .. } => "error",
             })
             .collect()
@@ -2226,6 +2327,123 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&harness.directory);
     }
 
+    struct PendingFetcher;
+
+    impl crate::downloads::BlobFetcher for PendingFetcher {
+        fn fetch<'a>(
+            &'a self,
+            _offer: &'a FileOffer,
+            _target: &'a std::path::Path,
+            cancel: CancellationToken,
+            _progress: crate::downloads::ProgressSink,
+        ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>> {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Err(AppError::new(ErrorCode::ConnectionClosed, "cancelled"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn persists_a_file_ref_and_enqueues_a_download_without_leaking_the_ticket() {
+        let handler: TransportFn = Arc::new(move |request| {
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::Tool {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    id: Some("call-1".to_owned()),
+                    name: "serve_files".to_owned(),
+                    arguments: serde_json::json!({ "paths": ["backup.tar"] }),
+                    truncated: false,
+                    line_index: 0,
+                    content_offset: None,
+                    ui: None,
+                    ui_request_id: None,
+                });
+                (request.emit)(PromptEvent::FileRef {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    id: "file-1".to_owned(),
+                    tool_call_id: "call-1".to_owned(),
+                    name: "backup.tar".to_owned(),
+                    mime: "application/x-tar".to_owned(),
+                    size: 4096,
+                    ticket: "secret-ticket".to_owned(),
+                });
+                (request.emit)(PromptEvent::Done {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    metadata: None,
+                });
+            })
+        });
+
+        let directory = tempfile::tempdir().expect("temp dir").keep();
+        let downloads = Arc::new(DownloadManager::load(
+            directory.join("downloads"),
+            directory.join("downloads.json"),
+            Arc::new(PendingFetcher),
+            Arc::new(|_| {}),
+            Arc::new(|_| Ok(u64::MAX)),
+        ));
+        let harness = Harness::new_with_downloads(handler, Arc::clone(&downloads)).await;
+
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: "send the backup".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("prompt");
+        harness.wait_until_idle().await;
+
+        let snapshot = harness
+            .sessions
+            .get_snapshot(&harness.session_id)
+            .await
+            .expect("snapshot");
+        let assistant = snapshot
+            .messages
+            .iter()
+            .find(|entry| entry.role == crate::protocol::MessageRole::Assistant)
+            .expect("assistant");
+        assert_eq!(
+            assistant.files,
+            Some(vec![StoredFileRef {
+                id: "file-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                name: "backup.tar".to_owned(),
+                mime: "application/x-tar".to_owned(),
+                size: 4096,
+            }])
+        );
+
+        let events = harness.sink.events();
+        let file_event = events
+            .iter()
+            .find(|event| matches!(event, PromptEvent::FileRef { .. }))
+            .expect("file_ref event");
+        let value = serde_json::to_value(file_event).expect("serialize");
+        assert!(value.get("ticket").is_none());
+        assert!(!value.to_string().contains("secret-ticket"));
+
+        let state = downloads.state("file-1").expect("download queued");
+        assert!(matches!(
+            state.status,
+            crate::downloads::DownloadStatus::Downloading
+                | crate::downloads::DownloadStatus::Queued
+        ));
+
+        let _ = std::fs::remove_dir_all(&harness.directory);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
     #[tokio::test]
     async fn cancelled_and_done_are_never_both_delivered_for_one_request() {
         let release = Arc::new(tokio::sync::Notify::new());
@@ -2482,6 +2700,8 @@ pub mod tests {
                 PromptEvent::ToolResult { .. } => "tool_result",
                 PromptEvent::Done { .. } => "done",
                 PromptEvent::Cancelled { .. } => "cancelled",
+                PromptEvent::FileRef { .. } => "file_ref",
+
                 PromptEvent::Error { .. } => "error",
             })
             .collect();
@@ -2631,6 +2851,8 @@ pub mod tests {
         fn notice(&self, _notice: AppNotice) {}
 
         fn updater_state(&self, _state: crate::updater::UpdaterState) {}
+
+        fn download_state(&self, _state: crate::downloads::DownloadState) {}
     }
 
     #[tokio::test]

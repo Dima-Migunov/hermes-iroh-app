@@ -26,6 +26,12 @@ const api = vi.hoisted(() => ({
   getSession: vi.fn(),
   getActiveSession: vi.fn(),
   getNotices: vi.fn(),
+  listDownloads: vi.fn(),
+  pauseDownload: vi.fn(),
+  resumeDownload: vi.fn(),
+  cancelDownload: vi.fn(),
+  openDownload: vi.fn(),
+  saveDownloadAs: vi.fn(),
   sendPrompt: vi.fn(),
   cancelPrompt: vi.fn(),
   copyText: vi.fn(),
@@ -33,6 +39,7 @@ const api = vi.hoisted(() => ({
   onConnectionStatus: vi.fn(),
   onHistoryChanged: vi.fn(),
   onNotice: vi.fn(),
+  onDownloadState: vi.fn(),
   checkForUpdate: vi.fn(),
   installUpdate: vi.fn(),
   restartForUpdate: vi.fn(),
@@ -54,6 +61,8 @@ beforeEach(() => {
   api.onConnectionStatus.mockReturnValue(() => undefined)
   api.onHistoryChanged.mockReturnValue(() => undefined)
   api.onNotice.mockReturnValue(() => undefined)
+  api.listDownloads.mockResolvedValue([])
+  api.onDownloadState.mockReturnValue(() => undefined)
   api.checkForUpdate.mockResolvedValue({
     phase: 'idle',
     currentVersion: '9.9.9',

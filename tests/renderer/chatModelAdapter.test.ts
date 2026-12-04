@@ -104,6 +104,42 @@ describe('createChatModelAdapter', () => {
     expect(bridge.unsubscribe).toHaveBeenCalledOnce()
   })
 
+  it('streams served file refs into the message metadata without tickets', async () => {
+    const bridge = fakeBridge()
+    bridge.sendPrompt.mockResolvedValue({ requestId: 'request-1' })
+    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+    const updatesPromise = collect(adapter.run(runOptions()))
+
+    bridge.emit({
+      requestId: 'request-1',
+      type: 'file_ref',
+      sessionId: 'session-a',
+      id: 'file-1',
+      toolCallId: 'call-1',
+      name: 'backup.tar',
+      mime: 'application/x-tar',
+      size: 4096,
+    })
+    bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
+
+    const updates = await updatesPromise
+    const fileUpdate = updates.find(
+      (update) => update.metadata?.custom?.hermesFiles !== undefined,
+    )
+    expect(fileUpdate?.metadata?.custom).toEqual({
+      hermesFiles: [
+        {
+          id: 'file-1',
+          toolCallId: 'call-1',
+          name: 'backup.tar',
+          mime: 'application/x-tar',
+          size: 4096,
+        },
+      ],
+    })
+    expect(JSON.stringify(updates)).not.toContain('ticket')
+  })
+
   it('preserves response metadata on the completed turn', async () => {
     const bridge = fakeBridge()
     bridge.sendPrompt.mockResolvedValue({ requestId: 'request-1' })

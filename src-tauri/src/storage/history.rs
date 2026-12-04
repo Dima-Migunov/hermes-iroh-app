@@ -510,7 +510,26 @@ fn normalize_stored_message(value: &Value) -> StoredMessage {
         error: record.get("error").and_then(parse_stored_error),
         metadata: record.get("metadata").and_then(normalize_response_metadata),
         attachments: None,
+        files: record.get("files").and_then(normalize_stored_file_refs),
     }
+}
+
+const STORED_FILE_REF_LIMIT: usize = 64;
+
+fn normalize_stored_file_refs(value: &Value) -> Option<Vec<crate::protocol::StoredFileRef>> {
+    let items = value.as_array()?;
+    let mut refs = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for item in items.iter().take(STORED_FILE_REF_LIMIT) {
+        let Some(file_ref) = crate::protocol::StoredFileRef::from_value(item) else {
+            continue;
+        };
+        if !ids.insert(file_ref.id.clone()) {
+            continue;
+        }
+        refs.push(file_ref);
+    }
+    (!refs.is_empty()).then_some(refs)
 }
 
 const TOOL_CALL_LIMIT: usize = 64;
@@ -647,6 +666,7 @@ mod tests {
             error: None,
             metadata: None,
             attachments: None,
+            files: None,
         }
     }
 

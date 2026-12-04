@@ -2,12 +2,14 @@ import type {
   AppNotice,
   ClientConfig,
   ConnectionStatus,
+  DownloadState,
   ErrorCode,
   PromptEvent,
   ResponseMetadata,
   SessionDeletionResult,
   SessionSnapshot,
   SessionSummary,
+  StoredFileRef,
   StoredMessage,
   ToolCall,
 } from '@shared/protocol'
@@ -32,6 +34,7 @@ export interface ChatState {
   activeRequestSessionId: string | null
   activeAssistantId: string | null
   generating: boolean
+  downloads: Record<string, DownloadState>
   error: { code: ErrorCode; message: string } | null
   notices: NoticeEntry[]
 }
@@ -57,6 +60,7 @@ export const initialChatState: ChatState = {
   activeRequestSessionId: null,
   activeAssistantId: null,
   generating: false,
+  downloads: {},
   error: null,
   notices: [],
 }
@@ -107,6 +111,15 @@ export type ChatAction =
       toolCall: ToolCall
       createdAt: string
     }
+  | {
+      type: 'prompt/file_ref'
+      requestId: string
+      sessionId: string
+      file: StoredFileRef
+      createdAt: string
+    }
+  | { type: 'downloads/set'; downloads: DownloadState[] }
+  | { type: 'download/state'; download: DownloadState }
   | {
       type: 'prompt/done'
       requestId: string
@@ -397,6 +410,63 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       }
     }
 
+    case 'prompt/file_ref': {
+      if (!state.generating) return state
+      if (action.sessionId !== state.activeRequestSessionId) return state
+      if (state.activeRequestId !== 'pending' && state.activeRequestId !== action.requestId) {
+        return state
+      }
+      const sessionId = state.activeRequestSessionId
+      const assistantId = state.activeAssistantId ?? `assistant-${action.requestId}`
+      const messages = state.transcripts[sessionId] ?? EMPTY_MESSAGES
+      const existingIndex = messages.findIndex((message) => message.id === assistantId)
+
+      if (existingIndex === -1) {
+        const assistantMessage: StoredMessage = {
+          id: assistantId,
+          role: 'assistant',
+          content: '',
+          createdAt: action.createdAt,
+          status: 'streaming',
+          files: [action.file],
+        }
+        return {
+          ...state,
+          activeRequestId: action.requestId,
+          activeAssistantId: assistantId,
+          transcripts: {
+            ...state.transcripts,
+            [sessionId]: [...messages, assistantMessage],
+          },
+        }
+      }
+
+      const target = messages[existingIndex]
+      const files = target.files ?? []
+      if (files.some((file) => file.id === action.file.id)) return state
+      const updated = messages.map((message, index) =>
+        index === existingIndex ? { ...message, files: [...files, action.file] } : message,
+      )
+      return {
+        ...state,
+        activeRequestId: action.requestId,
+        activeAssistantId: assistantId,
+        transcripts: { ...state.transcripts, [sessionId]: updated },
+      }
+    }
+
+    case 'downloads/set': {
+      const downloads: Record<string, DownloadState> = {}
+      for (const download of action.downloads) downloads[download.id] = download
+      return { ...state, downloads }
+    }
+
+    case 'download/state':
+      return {
+        ...state,
+        downloads: { ...state.downloads, [action.download.id]: action.download },
+      }
+
     case 'prompt/done': {
       if (!state.generating) return state
       if (action.sessionId !== state.activeRequestSessionId) return state
@@ -683,6 +753,20 @@ export function applyPromptEventToState(
     case 'tool_wait':
     case 'tool_result':
       return state
+    case 'file_ref':
+      return chatReducer(state, {
+        type: 'prompt/file_ref',
+        requestId: event.requestId,
+        sessionId: event.sessionId,
+        file: {
+          id: event.id,
+          toolCallId: event.toolCallId,
+          name: event.name,
+          mime: event.mime,
+          size: event.size,
+        },
+        createdAt,
+      })
     case 'done':
       return chatReducer(state, {
         type: 'prompt/done',

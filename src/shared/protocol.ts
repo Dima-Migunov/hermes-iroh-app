@@ -144,6 +144,36 @@ export interface AttachmentPayload extends StoredAttachment {
   data: string
 }
 
+/** One file offered by `serve_files`; tickets never reach the renderer. */
+export interface StoredFileRef {
+  id: string
+  toolCallId: string
+  name: string
+  mime: string
+  size: number
+}
+
+export type DownloadStatus =
+  | 'queued'
+  | 'downloading'
+  | 'paused'
+  | 'interrupted'
+  | 'complete'
+  | 'failed'
+  | 'cancelled'
+
+export interface DownloadState {
+  id: string
+  toolCallId: string
+  name: string
+  mime: string
+  size: number
+  bytes: number
+  status: DownloadStatus
+  path?: 'direct' | 'relay'
+  error?: string
+}
+
 export interface StoredMessage {
   id: string
   role: 'user' | 'assistant'
@@ -157,6 +187,7 @@ export interface StoredMessage {
   }
   metadata?: ResponseMetadata
   attachments?: StoredAttachment[]
+  files?: StoredFileRef[]
 }
 
 export interface SessionSummary {
@@ -199,6 +230,15 @@ export type ServerFrame =
     }
   | { type: 'tool_wait'; request_id: string; tool_call_id: string; mode?: UiToolMode; response_type?: UiResponseType }
   | { type: 'tool_result'; request_id: string; tool_call_id: string; mode?: UiToolMode; result?: unknown }
+  | {
+      type: 'file_ref'
+      id: string
+      tool_call_id: string
+      name: string
+      mime: string
+      size: number
+      ticket: string
+    }
   | { type: 'done'; metadata?: ResponseMetadata }
   | { type: 'error'; message: string }
 
@@ -235,6 +275,16 @@ export type PromptEvent =
       uiRequestId: string
       toolCallId: string
       result?: unknown
+    }
+  | {
+      requestId: string
+      type: 'file_ref'
+      sessionId: string
+      id: string
+      toolCallId: string
+      name: string
+      mime: string
+      size: number
     }
   | { requestId: string; type: 'done'; sessionId: string; metadata?: ResponseMetadata }
   | { requestId: string; type: 'cancelled'; sessionId: string }

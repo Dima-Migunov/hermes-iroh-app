@@ -680,6 +680,7 @@ impl SessionStore {
                 error: None,
                 metadata: None,
                 attachments: (!metadata.is_empty()).then_some(metadata.clone()),
+                files: None,
             };
 
             let is_first_user_message = {
@@ -742,6 +743,7 @@ impl SessionStore {
             error: None,
             metadata: None,
             attachments: None,
+            files: None,
         };
 
         inner
@@ -793,6 +795,31 @@ impl SessionStore {
         touch_session(&mut inner, session_id, &updated_at);
         schedule_save(&mut inner, &self.inner, session_id);
         content_offset
+    }
+
+    /// Persists one served file reference with the assistant message. Repeated ids are
+    /// ignored so a duplicated `file_ref` frame cannot create a second card.
+    pub async fn append_file_ref(
+        &self,
+        session_id: &str,
+        message_id: &str,
+        file_ref: crate::protocol::StoredFileRef,
+    ) {
+        let mut inner = self.inner.lock().await;
+        let Some(messages) = inner.messages.get_mut(session_id) else {
+            return;
+        };
+        let Some(message) = messages.iter_mut().find(|entry| entry.id == message_id) else {
+            return;
+        };
+        let files = message.files.get_or_insert_with(Vec::new);
+        if files.iter().any(|entry| entry.id == file_ref.id) {
+            return;
+        }
+        files.push(file_ref);
+        let updated_at = now_iso(&inner);
+        touch_session(&mut inner, session_id, &updated_at);
+        schedule_save(&mut inner, &self.inner, session_id);
     }
 
     pub async fn set_tool_result(
@@ -1683,6 +1710,7 @@ mod tests {
                     error: None,
                     metadata: None,
                     attachments: None,
+                    files: None,
                 }],
             )
             .expect("seed");
@@ -2698,6 +2726,7 @@ mod tests {
             error: None,
             metadata: None,
             attachments: None,
+            files: None,
         };
         let compact = HistoryStore::session_document("session-1", std::slice::from_ref(&message))
             .expect("compact");

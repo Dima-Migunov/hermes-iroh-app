@@ -3,6 +3,7 @@ import type {
   AttachmentPayload,
   ClientConfig,
   ConnectionStatus,
+  DownloadState,
   PromptEvent,
   SessionDeletionResult,
   UpdaterState,
@@ -52,6 +53,13 @@ export interface IpcApi {
   copyText(text: string): Promise<void>
   attachmentSupported(): Promise<boolean>
   attachmentRead(sessionId: string, attachmentId: string): Promise<string>
+  listDownloads(): Promise<DownloadState[]>
+  pauseDownload(fileId: string): Promise<DownloadState>
+  resumeDownload(fileId: string): Promise<DownloadState>
+  cancelDownload(fileId: string): Promise<DownloadState>
+  openDownload(fileId: string): Promise<void>
+  saveDownloadAs(fileId: string): Promise<boolean>
+  onDownloadState(handler: (state: DownloadState) => void): () => void
   clipboardReadImage(): Promise<{ mime: string; data: string } | null>
   checkForUpdate(): Promise<UpdaterState>
   installUpdate(): Promise<UpdaterState>

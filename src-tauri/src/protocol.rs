@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
@@ -9,15 +11,35 @@ pub const ALPN_PROTOCOL: &[u8] = b"iroh-channel/2";
 /// Hello probe protocol version (`{"type":"hello","protocol":3}`).
 pub const HELLO_PROTOCOL_VERSION: u32 = 3;
 
+/// Features this client advertises in its protocol-3 hello. `blobs-out` opts in to
+/// receiving `file_ref` frames; unknown entries are ignored by older servers.
+pub const HELLO_FEATURES: &[&str] = &["attachments", "generative-ui", "ui-control", "blobs-out"];
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HelloFrame {
     #[serde(rename = "type")]
     pub kind: &'static str,
     pub protocol: u32,
+    pub features: &'static [&'static str],
 }
 
 impl HelloFrame {
     pub const KIND: &'static str = "hello";
+
+    pub fn current() -> Self {
+        Self {
+            kind: Self::KIND,
+            protocol: HELLO_PROTOCOL_VERSION,
+            features: HELLO_FEATURES,
+        }
+    }
+}
+
+/// Capabilities the server advertises in its hello response.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServerFeatures {
+    pub attachments: bool,
+    pub blobs_out: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -314,6 +336,59 @@ pub struct AttachmentPayload {
     pub data: String,
 }
 
+/// One served file reference persisted with the assistant message. Never holds a
+/// ticket: tickets are bearer credentials and stay in the download manager.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredFileRef {
+    pub id: String,
+    pub tool_call_id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+impl StoredFileRef {
+    /// Reads a persisted camelCase reference, re-validating every field so history
+    /// files cannot smuggle path separators or control characters into the UI.
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let record = value.as_object()?;
+        let id = record.get("id")?.as_str()?;
+        if !valid_file_ref_id(id) {
+            return None;
+        }
+        let tool_call_id = record.get("toolCallId")?.as_str()?;
+        if tool_call_id.is_empty()
+            || tool_call_id.chars().count() > FILE_REF_TOOL_CALL_ID_MAX_CHARS
+            || contains_control_characters(tool_call_id)
+        {
+            return None;
+        }
+        let name = record.get("name")?.as_str()?;
+        if !valid_file_ref_name(name) {
+            return None;
+        }
+        let mime = record.get("mime")?.as_str()?;
+        if mime.is_empty()
+            || mime.chars().count() > FILE_REF_MIME_MAX_CHARS
+            || contains_control_characters(mime)
+        {
+            return None;
+        }
+        let size = record.get("size")?.as_u64()?;
+        if size == 0 {
+            return None;
+        }
+        Some(Self {
+            id: id.to_owned(),
+            tool_call_id: tool_call_id.to_owned(),
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            size,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredMessage {
@@ -330,6 +405,8 @@ pub struct StoredMessage {
     pub metadata: Option<ResponseMetadata>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<StoredAttachment>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<StoredFileRef>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -408,6 +485,19 @@ pub enum PromptEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<Value>,
     },
+    #[serde(rename = "file_ref")]
+    FileRef {
+        request_id: String,
+        session_id: String,
+        id: String,
+        tool_call_id: String,
+        name: String,
+        mime: String,
+        size: u64,
+        /// A bearer credential: used by the download manager and never serialized.
+        #[serde(skip)]
+        ticket: String,
+    },
     Done {
         request_id: String,
         session_id: String,
@@ -440,6 +530,13 @@ pub struct AppNotice {
 }
 
 impl AppNotice {
+    pub fn info(message: impl Into<String>) -> Self {
+        Self {
+            level: NoticeLevel::Info,
+            message: message.into(),
+        }
+    }
+
     pub fn warning(message: impl Into<String>) -> Self {
         Self {
             level: NoticeLevel::Warning,
@@ -564,6 +661,14 @@ pub enum ServerFrame {
         tool_call_id: String,
         result: Option<Value>,
     },
+    FileRef {
+        id: String,
+        tool_call_id: String,
+        name: String,
+        mime: String,
+        size: u64,
+        ticket: String,
+    },
     Done {
         metadata: Option<Box<ResponseMetadata>>,
     },
@@ -675,6 +780,76 @@ fn response_type(record: &serde_json::Map<String, Value>) -> Option<UiResponseTy
     UiResponseType::for_mode(mode)
 }
 
+/// `file_ref` frames share the protocol's ordinary 64 KiB JSON-line cap.
+pub const MAX_FILE_REF_BYTES: usize = 64 * 1024;
+const FILE_REF_ID_MAX_CHARS: usize = 64;
+const FILE_REF_TOOL_CALL_ID_MAX_CHARS: usize = 256;
+const FILE_REF_NAME_MAX_CHARS: usize = 255;
+const FILE_REF_MIME_MAX_CHARS: usize = 255;
+
+fn contains_control_characters(value: &str) -> bool {
+    value.chars().any(char::is_control)
+}
+
+fn valid_file_ref_id(value: &str) -> bool {
+    (1..=FILE_REF_ID_MAX_CHARS).contains(&value.len())
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn valid_file_ref_name(value: &str) -> bool {
+    let length = value.chars().count();
+    (1..=FILE_REF_NAME_MAX_CHARS).contains(&length)
+        && value != "."
+        && value != ".."
+        && !value.contains(['/', '\\'])
+        && !contains_control_characters(value)
+}
+
+/// Validates a `file_ref` against the spec field table; invalid frames are ignored
+/// so a malformed reference never breaks the turn.
+fn parse_file_ref(record: &serde_json::Map<String, Value>) -> Option<ServerFrame> {
+    let id = record.get("id").and_then(Value::as_str)?;
+    if !valid_file_ref_id(id) {
+        return None;
+    }
+    let tool_call_id = record.get("tool_call_id").and_then(Value::as_str)?;
+    if tool_call_id.is_empty()
+        || tool_call_id.chars().count() > FILE_REF_TOOL_CALL_ID_MAX_CHARS
+        || contains_control_characters(tool_call_id)
+    {
+        return None;
+    }
+    let name = record.get("name").and_then(Value::as_str)?;
+    if !valid_file_ref_name(name) {
+        return None;
+    }
+    let mime = record.get("mime").and_then(Value::as_str)?;
+    if mime.is_empty()
+        || mime.chars().count() > FILE_REF_MIME_MAX_CHARS
+        || contains_control_characters(mime)
+    {
+        return None;
+    }
+    let size = record.get("size").and_then(Value::as_u64)?;
+    if size == 0 {
+        return None;
+    }
+    let ticket = record.get("ticket").and_then(Value::as_str)?;
+    if ticket.is_empty() {
+        return None;
+    }
+    Some(ServerFrame::FileRef {
+        id: id.to_owned(),
+        tool_call_id: tool_call_id.to_owned(),
+        name: name.to_owned(),
+        mime: mime.to_owned(),
+        size,
+        ticket: ticket.to_owned(),
+    })
+}
+
 pub fn parse_server_frame(line: &str) -> Result<Option<ServerFrame>, crate::errors::AppError> {
     use crate::errors::AppError;
     use crate::metadata::normalize_response_metadata;
@@ -768,6 +943,12 @@ pub fn parse_server_frame(line: &str) -> Result<Option<ServerFrame>, crate::erro
                     .cloned(),
             }))
         }
+        "file_ref" => {
+            if line.len() > MAX_FILE_REF_BYTES {
+                return Ok(None);
+            }
+            Ok(parse_file_ref(record))
+        }
         "done" => {
             let metadata = record
                 .get("metadata")
@@ -797,6 +978,7 @@ pub struct PromptStateMachine<'a> {
     started: bool,
     terminal: bool,
     pending_tools: Vec<PendingTool>,
+    file_ref_ids: HashSet<String>,
     line_count: usize,
     at_line_start: bool,
 }
@@ -823,6 +1005,7 @@ impl<'a> PromptStateMachine<'a> {
             started: false,
             terminal: false,
             pending_tools: Vec::new(),
+            file_ref_ids: HashSet::new(),
             line_count: 0,
             at_line_start: true,
         }
@@ -946,6 +1129,32 @@ impl<'a> PromptStateMachine<'a> {
                     result,
                 });
             }
+            ServerFrame::FileRef {
+                id,
+                tool_call_id,
+                name,
+                mime,
+                size,
+                ticket,
+            } => {
+                if !self.started {
+                    return;
+                }
+                // `id` is unique per stream; a repeat is ignored rather than fatal.
+                if !self.file_ref_ids.insert(id.clone()) {
+                    return;
+                }
+                (self.emit)(PromptEvent::FileRef {
+                    request_id: self.request_id.clone(),
+                    session_id: self.expected_session_id.clone(),
+                    id,
+                    tool_call_id,
+                    name,
+                    mime,
+                    size,
+                    ticket,
+                });
+            }
             ServerFrame::Done { metadata } => {
                 if !self.started {
                     self.fail(
@@ -1063,6 +1272,15 @@ mod tests {
         assert_eq!(
             with_rtt,
             serde_json::json!({ "state": "connected", "rttMs": 42 })
+        );
+    }
+
+    #[test]
+    fn info_notice_serializes_with_the_info_level() {
+        let value = serde_json::to_value(AppNotice::info("Downloaded file.bin")).expect("notice");
+        assert_eq!(
+            value,
+            serde_json::json!({ "level": "info", "message": "Downloaded file.bin" })
         );
     }
 
@@ -1446,6 +1664,7 @@ mod tests {
                 PromptEvent::Tool { .. } => "tool",
                 PromptEvent::ToolWait { .. } => "tool_wait",
                 PromptEvent::ToolResult { .. } => "tool_result",
+                PromptEvent::FileRef { .. } => "file_ref",
                 PromptEvent::Done { .. } => "done",
                 PromptEvent::Cancelled { .. } => "cancelled",
                 PromptEvent::Error { .. } => "error",
@@ -2002,13 +2221,109 @@ mod tests {
         assert_eq!(ALPN_PROTOCOL, b"iroh-channel/2".as_slice());
         assert_eq!(HELLO_PROTOCOL_VERSION, 3);
         assert_eq!(
-            serde_json::to_value(HelloFrame {
-                kind: HelloFrame::KIND,
-                protocol: HELLO_PROTOCOL_VERSION,
+            serde_json::to_value(HelloFrame::current()).expect("serialize"),
+            serde_json::json!({
+                "type": "hello",
+                "protocol": 3,
+                "features": ["attachments", "generative-ui", "ui-control", "blobs-out"]
             })
-            .expect("serialize"),
-            serde_json::json!({ "type": "hello", "protocol": 3 })
         );
+    }
+
+    #[test]
+    fn parses_a_valid_file_ref_and_skips_invalid_ones() {
+        let valid = r#"{"type":"file_ref","id":"file-1","tool_call_id":"call-1","name":"backup.tar","mime":"application/x-tar","size":4096,"ticket":"blob-ticket"}"#;
+        assert_eq!(
+            parse_server_frame(valid).expect("file ref").expect("frame"),
+            ServerFrame::FileRef {
+                id: "file-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                name: "backup.tar".to_owned(),
+                mime: "application/x-tar".to_owned(),
+                size: 4096,
+                ticket: "blob-ticket".to_owned(),
+            }
+        );
+
+        for line in [
+            r#"{"type":"file_ref","id":"bad id","tool_call_id":"c","name":"a","mime":"text/plain","size":1,"ticket":"t"}"#,
+            r#"{"type":"file_ref","id":"a","tool_call_id":"","name":"a","mime":"text/plain","size":1,"ticket":"t"}"#,
+            r#"{"type":"file_ref","id":"a","tool_call_id":"c","name":"..","mime":"text/plain","size":1,"ticket":"t"}"#,
+            r#"{"type":"file_ref","id":"a","tool_call_id":"c","name":"a/b","mime":"text/plain","size":1,"ticket":"t"}"#,
+            r#"{"type":"file_ref","id":"a","tool_call_id":"c","name":"a","mime":"","size":1,"ticket":"t"}"#,
+            r#"{"type":"file_ref","id":"a","tool_call_id":"c","name":"a","mime":"text/plain","size":0,"ticket":"t"}"#,
+            r#"{"type":"file_ref","id":"a","tool_call_id":"c","name":"a","mime":"text/plain","size":1,"ticket":""}"#,
+            r#"{"type":"file_ref","id":"a","tool_call_id":"c","name":"a","mime":"text/plain","size":1,"ticket":5}"#,
+        ] {
+            assert!(
+                parse_server_frame(line).expect("valid JSON").is_none(),
+                "expected invalid file_ref to be ignored: {line}"
+            );
+        }
+
+        let oversized = format!(
+            r#"{{"type":"file_ref","id":"a","tool_call_id":"c","name":"a","mime":"text/plain","size":1,"ticket":"{}"}}"#,
+            "x".repeat(MAX_FILE_REF_BYTES)
+        );
+        assert!(parse_server_frame(&oversized)
+            .expect("valid JSON")
+            .is_none());
+    }
+
+    #[test]
+    fn file_ref_event_serializes_without_the_ticket() {
+        let event = PromptEvent::FileRef {
+            request_id: "request-1".to_owned(),
+            session_id: "session-1".to_owned(),
+            id: "file-1".to_owned(),
+            tool_call_id: "call-1".to_owned(),
+            name: "backup.tar".to_owned(),
+            mime: "application/x-tar".to_owned(),
+            size: 4096,
+            ticket: "secret-ticket".to_owned(),
+        };
+        let value = serde_json::to_value(event).expect("serialize");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "file_ref",
+                "requestId": "request-1",
+                "sessionId": "session-1",
+                "id": "file-1",
+                "toolCallId": "call-1",
+                "name": "backup.tar",
+                "mime": "application/x-tar",
+                "size": 4096
+            })
+        );
+        assert!(!value.to_string().contains("secret-ticket"));
+    }
+
+    #[test]
+    fn emits_each_file_ref_once_before_done() {
+        let (events, settled) = run(|machine| {
+            start(machine);
+            machine.handle_frame(ServerFrame::FileRef {
+                id: "file-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                name: "backup.tar".to_owned(),
+                mime: "application/x-tar".to_owned(),
+                size: 4096,
+                ticket: "ticket".to_owned(),
+            });
+            machine.handle_frame(ServerFrame::FileRef {
+                id: "file-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                name: "backup.tar".to_owned(),
+                mime: "application/x-tar".to_owned(),
+                size: 4096,
+                ticket: "ticket".to_owned(),
+            });
+            machine.handle_frame(ServerFrame::Done { metadata: None });
+        });
+
+        assert_eq!(event_types(&events), vec!["start", "file_ref", "done"]);
+        assert!(settled);
     }
 
     #[test]

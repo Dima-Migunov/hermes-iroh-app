@@ -47,6 +47,22 @@ describe('toThreadMessages', () => {
     ])
   })
 
+  it('round-trips served file refs through message metadata', () => {
+    const files = [
+      {
+        id: 'file-1',
+        toolCallId: 'call-1',
+        name: 'backup.tar',
+        mime: 'application/x-tar',
+        size: 4096,
+      },
+    ]
+    const thread = toThreadMessages([message({ files })])
+
+    expect(thread[0]?.metadata?.custom).toMatchObject({ hermesFiles: files })
+    expect(fromThreadMessages(thread)[0]?.files).toEqual(files)
+  })
+
   it('inserts tool parts by line index and preserves tool metadata', () => {
     const result = toThreadMessages([
       message({

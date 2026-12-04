@@ -63,11 +63,20 @@ const api = vi.hoisted(() => ({
   getSession: vi.fn(),
   getActiveSession: vi.fn(),
   getNotices: vi.fn(),
+  listDownloads: vi.fn(),
+  attachmentSupported: vi.fn(),
+  attachmentRead: vi.fn(),
+  pauseDownload: vi.fn(),
+  resumeDownload: vi.fn(),
+  cancelDownload: vi.fn(),
+  openDownload: vi.fn(),
+  saveDownloadAs: vi.fn(),
   copyText: vi.fn(),
   onPromptEvent: vi.fn(),
   onConnectionStatus: vi.fn(),
   onHistoryChanged: vi.fn(),
   onNotice: vi.fn(),
+  onDownloadState: vi.fn(),
 }))
 
 vi.mock('@renderer/bridge', () => ({ bridge: api }))
@@ -105,6 +114,8 @@ beforeEach(() => {
     noticeHandlers.push(handler)
     return () => undefined
   })
+  api.listDownloads.mockResolvedValue([])
+  api.onDownloadState.mockReturnValue(() => undefined)
 })
 
 let root: Root | null = null

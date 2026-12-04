@@ -5,12 +5,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
 use crate::attachments::{
     is_safe_attachment_name, is_valid_attachment_count, is_valid_attachment_id,
     is_valid_attachment_mime, is_valid_attachment_size, is_valid_total_attachment_size,
     MAX_ATTACHMENT_BYTES,
 };
+use crate::downloads::DownloadState;
 use crate::errors::{AppError, ErrorCode};
 use crate::prompt::PromptSubmission;
 use crate::protocol::{
@@ -46,6 +49,27 @@ pub struct PromptPayload {
 pub struct PromptCancelPayload {
     #[serde(default)]
     session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DownloadTargetPayload {
+    file_id: String,
+}
+
+fn parse_file_id(payload: DownloadTargetPayload) -> Result<String, AppError> {
+    let valid = !payload.file_id.is_empty()
+        && payload.file_id.len() <= 64
+        && payload
+            .file_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    if !valid {
+        return Err(AppError::configuration(
+            "Invalid request: the file id is invalid.",
+        ));
+    }
+    Ok(payload.file_id)
 }
 
 #[derive(Debug, Deserialize)]
@@ -621,6 +645,94 @@ pub async fn attachment_read(
 }
 
 #[tauri::command]
+pub async fn downloads_list(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<DownloadState>, AppError> {
+    ensure_main_window(&window)?;
+    Ok(state.downloads.list())
+}
+
+#[tauri::command]
+pub async fn download_pause(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<DownloadState, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    state.downloads.pause(&file_id)
+}
+
+#[tauri::command]
+pub async fn download_resume(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<DownloadState, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    state.downloads.resume(&file_id)
+}
+
+#[tauri::command]
+pub async fn download_cancel(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<DownloadState, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    state.downloads.cancel(&file_id)
+}
+
+#[tauri::command]
+pub async fn download_open(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<(), AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    let path = state.downloads.completed_path(&file_id)?;
+    state
+        .app
+        .opener()
+        .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|_| AppError::internal("The downloaded file could not be opened."))
+}
+
+#[tauri::command]
+pub async fn download_save_as(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<bool, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    let path = state.downloads.completed_path(&file_id)?;
+    let name = path
+        .file_name()
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "download".to_owned());
+    let Some(target) = state
+        .app
+        .dialog()
+        .file()
+        .set_file_name(name)
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let target = target
+        .into_path()
+        .map_err(|_| AppError::configuration("The selected save location is invalid."))?;
+    std::fs::copy(&path, &target)
+        .map_err(|_| AppError::internal("The downloaded file could not be saved."))?;
+    Ok(true)
+}
+
+#[tauri::command]
 pub async fn clipboard_read_image(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -853,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn wires_attachment_commands_cancellation_and_busy_target_deletion() {
+    fn wires_attachment_download_commands_cancellation_and_busy_target_deletion() {
         let handlers = include_str!("lib.rs");
         let source = include_str!("commands.rs");
 
@@ -862,12 +974,18 @@ mod tests {
         assert!(handlers.contains("commands::sessions_delete"));
         assert!(handlers.contains("commands::attachment_supported"));
         assert!(handlers.contains("commands::attachment_read"));
+        assert!(handlers.contains("commands::downloads_list"));
+        assert!(handlers.contains("commands::download_pause"));
+        assert!(handlers.contains("commands::download_resume"));
+        assert!(handlers.contains("commands::download_cancel"));
+        assert!(handlers.contains("commands::download_open"));
+        assert!(handlers.contains("commands::download_save_as"));
         assert!(handlers.contains("commands::clipboard_read_image"));
         assert!(handlers.contains("commands::updater_check"));
         assert!(handlers.contains("commands::updater_install"));
         assert!(handlers.contains("commands::updater_restart"));
         assert!(handlers.contains("commands::updater_open_release_page"));
-        assert_eq!(handlers.matches("commands::").count(), 25);
+        assert_eq!(handlers.matches("commands::").count(), 31);
         assert!(source.contains("is_session_busy(&session_id)"));
         assert!(source.contains("cancel_prompt(session_id.as_deref())"));
     }

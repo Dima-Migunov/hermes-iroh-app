@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react'
-import type { ClientConfig, SessionDeletionResult } from '@shared/protocol'
+import type { ClientConfig, DownloadState, SessionDeletionResult } from '@shared/protocol'
 import { bridge } from './bridge'
 import { chatReducer, initialChatState, type ChatState } from './state/chatReducer'
 
@@ -18,6 +18,11 @@ export interface ChatController {
   copyText(text: string): Promise<void>
   dismissNotice(id: string): void
   trackPromptSend(sessionId: string, text: string): void
+  pauseDownload(fileId: string): Promise<void>
+  resumeDownload(fileId: string): Promise<void>
+  cancelDownload(fileId: string): Promise<void>
+  openDownload(fileId: string): Promise<void>
+  saveDownloadAs(fileId: string): Promise<void>
 }
 
 export function useChatController(): ChatController {
@@ -53,9 +58,12 @@ export function useChatController(): ChatController {
     const unsubscribePrompt = api.onPromptEvent((event) =>
       dispatch({ type: 'preview/prompt-event', event }),
     )
+    const unsubscribeDownloads = api.onDownloadState((download) =>
+      dispatch({ type: 'download/state', download }),
+    )
 
     void (async () => {
-      const [identity, config, connection, sessions, snapshot, notices] =
+      const [identity, config, connection, sessions, snapshot, notices, downloads] =
         await Promise.allSettled([
           api.getIdentity(),
           api.getConfig(),
@@ -63,6 +71,7 @@ export function useChatController(): ChatController {
           api.listSessions(),
           api.getActiveSession(),
           api.getNotices(),
+          api.listDownloads(),
         ])
       if (cancelled) return
 
@@ -76,6 +85,9 @@ export function useChatController(): ChatController {
 
       if (snapshot.status === 'rejected') return
 
+      if (downloads.status === 'fulfilled') {
+        dispatch({ type: 'downloads/set', downloads: downloads.value })
+      }
       dispatch({
         type: 'bootstrap',
         identityNodeId: identity.status === 'fulfilled' ? identity.value.nodeId : null,
@@ -96,6 +108,7 @@ export function useChatController(): ChatController {
       unsubscribeHistory()
       unsubscribeNotice()
       unsubscribePrompt()
+      unsubscribeDownloads()
     }
   }, [])
 
@@ -181,6 +194,42 @@ export function useChatController(): ChatController {
     [],
   )
 
+  const applyDownloadState = useCallback(async (work: Promise<DownloadState>): Promise<void> => {
+    try {
+      const download = await work
+      dispatch({ type: 'download/state', download })
+    } catch (error) {
+      dispatch({ type: 'notice/add', notice: { level: 'warning', message: messageOf(error) } })
+    }
+  }, [])
+
+  const pauseDownload = useCallback(
+    (fileId: string) => applyDownloadState(bridge.pauseDownload(fileId)),
+    [applyDownloadState],
+  )
+  const resumeDownload = useCallback(
+    (fileId: string) => applyDownloadState(bridge.resumeDownload(fileId)),
+    [applyDownloadState],
+  )
+  const cancelDownload = useCallback(
+    (fileId: string) => applyDownloadState(bridge.cancelDownload(fileId)),
+    [applyDownloadState],
+  )
+  const openDownload = useCallback(async (fileId: string): Promise<void> => {
+    try {
+      await bridge.openDownload(fileId)
+    } catch (error) {
+      dispatch({ type: 'notice/add', notice: { level: 'warning', message: messageOf(error) } })
+    }
+  }, [])
+  const saveDownloadAs = useCallback(async (fileId: string): Promise<void> => {
+    try {
+      await bridge.saveDownloadAs(fileId)
+    } catch (error) {
+      dispatch({ type: 'notice/add', notice: { level: 'warning', message: messageOf(error) } })
+    }
+  }, [])
+
   return {
     state,
     createSession,
@@ -191,5 +240,10 @@ export function useChatController(): ChatController {
     copyText,
     dismissNotice,
     trackPromptSend,
+    pauseDownload,
+    resumeDownload,
+    cancelDownload,
+    openDownload,
+    saveDownloadAs,
   }
 }

@@ -9,8 +9,9 @@ import {
   type RefObject,
 } from 'react'
 import { AssistantRuntimeProvider, AuiConfig, Tools, useLocalRuntime } from '@assistant-ui/react'
-import type { StoredMessage } from '@shared/protocol'
+import type { ConnectionState, StoredMessage } from '@shared/protocol'
 import type { PendingAttachment } from '../attachments'
+import type { DownloadMap, FileActions } from '../fileDownloads'
 import { bridge } from '../bridge'
 import { createChatModelAdapter } from '../chatModelAdapter'
 import { createGenerativeToolkit } from '../generativeUi'
@@ -24,10 +25,13 @@ import { Button } from '@/components/ui/button'
 interface SessionWorkspaceProps {
   sessionId: string
   active: boolean
+  connection: ConnectionState
   history: StoredMessage[]
   inputRef?: RefObject<HTMLTextAreaElement | null>
   onWorkingChange: (sessionId: string, working: boolean) => void
   onPromptSend?: (sessionId: string, text: string) => void
+  downloads?: DownloadMap
+  fileActions?: FileActions
   onCopy: (text: string) => Promise<void>
 }
 
@@ -66,10 +70,13 @@ function draftContent(text: string, attachments: PendingAttachment[]) {
 export function SessionWorkspace({
   sessionId,
   active,
+  connection,
   history,
   inputRef,
   onWorkingChange,
   onPromptSend,
+  downloads,
+  fileActions,
   onCopy,
 }: SessionWorkspaceProps) {
   const pendingUiRef = useRef(new Map<string, { requestId: string; runId: string }>())
@@ -147,7 +154,7 @@ export function SessionWorkspace({
   )
   const [dismissedErrorId, setDismissedErrorId] = useState<string | null>(null)
   const errorMessage =
-    failedMessage && failedMessage.id !== dismissedErrorId
+    failedMessage && connection !== 'connected' && failedMessage.id !== dismissedErrorId
       ? failedMessage.error?.message ?? 'The request failed.'
       : null
 
@@ -267,6 +274,8 @@ export function SessionWorkspace({
           attachmentRead={bridge.attachmentRead}
           toolkit={toolkit}
           registerTools={false}
+          downloads={downloads}
+          fileActions={fileActions}
           onCopy={onCopy}
           onSuggestion={fillDraft}
         />

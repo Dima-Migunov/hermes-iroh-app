@@ -3,6 +3,7 @@ use std::sync::{Arc, RwLock};
 
 use tauri::AppHandle;
 
+use crate::downloads::DownloadManager;
 use crate::events::EventSink;
 use crate::iroh::client::IrohClient;
 use crate::iroh::supervisor::ConnectionSupervisor;
@@ -19,6 +20,7 @@ pub struct AppState {
     pub supervisor: Arc<ConnectionSupervisor>,
     pub sessions: SessionStore,
     pub coordinator: Arc<PromptCoordinator>,
+    pub downloads: Arc<DownloadManager>,
     pub events: Arc<dyn EventSink>,
     pub updater: Arc<UpdaterController>,
     pub notices: Vec<String>,

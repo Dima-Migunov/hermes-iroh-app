@@ -15,7 +15,13 @@ import rehypeHighlight from 'rehype-highlight'
 import rehypeSanitize from 'rehype-sanitize'
 import remarkBreaks from 'remark-breaks'
 import remarkGfm from 'remark-gfm'
-import type { StoredAttachment, StoredMessage, ToolCall } from '@shared/protocol'
+import type {
+  DownloadState,
+  StoredAttachment,
+  StoredFileRef,
+  StoredMessage,
+  ToolCall,
+} from '@shared/protocol'
 import type { IpcApi } from '@shared/ipc'
 import {
   AuiConfig,
@@ -32,6 +38,12 @@ import {
 } from '@assistant-ui/react'
 import { answerMessageSummary } from '../answerMessage'
 import { formatAttachmentSize } from '../attachments'
+import {
+  downloadPercent,
+  servedFileCaption,
+  type DownloadMap,
+  type FileActions,
+} from '../fileDownloads'
 import {
   TOOLTIP_MARGIN_PX,
   TOOLTIP_MAX_WIDTH_PX,
@@ -57,10 +69,13 @@ interface MessageItemProps {
   pendingUiIds?: ReadonlySet<string>
   toolkit?: Record<string, ToolDefinition>
   registerTools?: boolean
+  downloads?: DownloadMap
+  fileActions?: FileActions
   onCopy: (text: string) => Promise<void>
 }
 
 const EMPTY_PENDING_UI_IDS: ReadonlySet<string> = new Set()
+const EMPTY_DOWNLOADS: DownloadMap = {}
 
 const REMARK_PLUGINS: MarkdownOptions['remarkPlugins'] = [remarkGfm, remarkBreaks]
 const REHYPE_PLUGINS: MarkdownOptions['rehypePlugins'] = [rehypeSanitize, rehypeHighlight]
@@ -311,6 +326,144 @@ function MessageAttachments({
   )
 }
 
+function downloadStatusLabel(
+  file: StoredFileRef,
+  download: DownloadState | undefined,
+): string {
+  switch (download?.status) {
+    case undefined:
+      return 'Preparing download…'
+    case 'queued':
+      return 'Queued'
+    case 'downloading':
+      return `Downloading ${downloadPercent(file, download)}%`
+    case 'paused':
+      return 'Paused'
+    case 'interrupted':
+      return 'Interrupted'
+    case 'complete':
+      return 'Downloaded'
+    case 'failed':
+      return download.error ?? 'Download failed'
+    case 'cancelled':
+      return 'Download cancelled'
+  }
+}
+
+function ServedFiles({
+  files,
+  toolCalls,
+  downloads,
+  actions,
+}: {
+  files: StoredFileRef[]
+  toolCalls: ToolCall[] | undefined
+  downloads: DownloadMap
+  actions?: FileActions
+}) {
+  return (
+    <ul className="served-files">
+      {files.map((file) => {
+        const download = downloads[file.id]
+        const status = download?.status
+        const percent = downloadPercent(file, download)
+        const busy = status === 'queued' || status === 'downloading'
+        const resumable = status === 'paused' || status === 'interrupted' || status === 'failed'
+        const caption = servedFileCaption(toolCalls, file.toolCallId)
+        return (
+          <li
+            key={file.id}
+            className={`served-file served-file--${status ?? 'pending'}`}
+            data-file-id={file.id}
+            data-download-status={status ?? 'pending'}
+          >
+            <div className="served-file-header">
+              <span className="served-file-name" title={file.name}>
+                {file.name}
+              </span>
+              <span className="served-file-size">{formatAttachmentSize(file.size)}</span>
+            </div>
+            {caption ? <p className="served-file-caption">{caption}</p> : null}
+            {status !== 'complete' && status !== 'cancelled' ? (
+              <div
+                className="served-file-progress"
+                role="progressbar"
+                aria-label={`Download progress for ${file.name}`}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={percent}
+              >
+                <span style={{ width: `${percent}%` }} />
+              </div>
+            ) : null}
+            <div className="served-file-meta">
+              <span className="served-file-mime">{file.mime}</span>
+              <span>{downloadStatusLabel(file, download)}</span>
+              {download?.path ? (
+                <span>{download.path === 'direct' ? 'Direct' : 'Relay'}</span>
+              ) : null}
+              {download && status !== 'complete' && status !== 'cancelled' ? (
+                <span>
+                  {formatAttachmentSize(download.bytes)} of {formatAttachmentSize(file.size)}
+                </span>
+              ) : null}
+            </div>
+            {actions ? (
+              <div className="served-file-actions">
+                {busy ? (
+                  <button
+                    type="button"
+                    className="served-file-action"
+                    onClick={() => actions.pause(file.id)}
+                  >
+                    Pause
+                  </button>
+                ) : null}
+                {resumable ? (
+                  <button
+                    type="button"
+                    className="served-file-action"
+                    onClick={() => actions.resume(file.id)}
+                  >
+                    Resume
+                  </button>
+                ) : null}
+                {status !== 'complete' && status !== 'cancelled' ? (
+                  <button
+                    type="button"
+                    className="served-file-action"
+                    onClick={() => actions.cancel(file.id)}
+                  >
+                    Cancel
+                  </button>
+                ) : null}
+                {status === 'complete' ? (
+                  <>
+                    <button
+                      type="button"
+                      className="served-file-action"
+                      onClick={() => actions.open(file.id)}
+                    >
+                      Open
+                    </button>
+                    <button
+                      type="button"
+                      className="served-file-action"
+                      onClick={() => actions.saveAs(file.id)}
+                    >
+                      Save As
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
 function MarkdownView({ text }: { text: string }) {
   return (
     <div className="markdown">
@@ -381,6 +534,8 @@ export const MessageItem = memo(function MessageItem({
   pendingUiIds = EMPTY_PENDING_UI_IDS,
   toolkit,
   registerTools = true,
+  downloads = EMPTY_DOWNLOADS,
+  fileActions,
   onCopy,
 }: MessageItemProps) {
   const isUser = message.role === 'user'
@@ -463,6 +618,7 @@ export const MessageItem = memo(function MessageItem({
       {!isUser &&
       message.content.length === 0 &&
       (message.toolCalls?.length ?? 0) === 0 &&
+      (message.files?.length ?? 0) === 0 &&
       message.status === 'streaming' &&
       !pendingUi ? (
         <p className="thinking">Assistant is responding…</p>
@@ -492,6 +648,15 @@ export const MessageItem = memo(function MessageItem({
           })()}
         </div>
       )}
+
+      {!isUser && (message.files?.length ?? 0) > 0 ? (
+        <ServedFiles
+          files={message.files ?? []}
+          toolCalls={message.toolCalls}
+          downloads={downloads}
+          actions={fileActions}
+        />
+      ) : null}
 
       {message.status === 'streaming' ? (
         <span className="streaming-caret" aria-hidden="true" />

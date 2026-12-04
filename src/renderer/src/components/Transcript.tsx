@@ -1,6 +1,7 @@
 import { useMemo, type WheelEvent } from 'react'
 import type { StoredMessage } from '@shared/protocol'
 import type { IpcApi } from '@shared/ipc'
+import type { DownloadMap, FileActions } from '../fileDownloads'
 import { useTranscriptScroll } from '../useTranscriptScroll'
 import { useUserMessageRail } from '../useUserMessageRail'
 import type { ToolDefinition } from '@assistant-ui/react'
@@ -18,6 +19,8 @@ interface TranscriptProps {
   attachmentRead?: IpcApi['attachmentRead']
   toolkit?: Record<string, ToolDefinition>
   registerTools?: boolean
+  downloads?: DownloadMap
+  fileActions?: FileActions
   onCopy: (text: string) => Promise<void>
   onSuggestion?: (text: string) => void
 }
@@ -37,6 +40,8 @@ export function Transcript({
   attachmentRead,
   toolkit,
   registerTools,
+  downloads,
+  fileActions,
   onCopy,
   onSuggestion,
 }: TranscriptProps) {
@@ -47,7 +52,8 @@ export function Transcript({
           message.role !== 'assistant' ||
           message.status === 'streaming' ||
           message.content.length > 0 ||
-          (message.toolCalls?.length ?? 0) > 0,
+          (message.toolCalls?.length ?? 0) > 0 ||
+          (message.files?.length ?? 0) > 0,
       ),
     [messages],
   )
@@ -130,6 +136,8 @@ export function Transcript({
                   pendingUiIds={pendingUiIds}
                   toolkit={toolkit}
                   registerTools={registerTools}
+                  downloads={downloads}
+                  fileActions={fileActions}
                   onCopy={onCopy}
                 />
               ))}

@@ -87,6 +87,18 @@ pub fn history_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("history")
 }
 
+pub fn downloads_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("downloads")
+}
+
+pub fn downloads_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("downloads.json")
+}
+
+pub fn blob_store_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("blobs")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

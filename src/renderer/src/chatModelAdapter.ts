@@ -1,6 +1,6 @@
 import type { ChatModelRunOptions, ChatModelRunResult } from '@assistant-ui/react'
 import type { IpcApi } from '@shared/ipc'
-import type { AttachmentPayload, PromptEvent, ToolCall } from '@shared/protocol'
+import type { AttachmentPayload, PromptEvent, StoredFileRef, ToolCall } from '@shared/protocol'
 import { buildAssistantContent } from './threadMessageContent'
 import { runtimeAttachmentPayloads } from './threadMessages'
 
@@ -213,6 +213,7 @@ export function createChatModelAdapter(
 
         let content = ''
         const toolCalls: ToolCall[] = []
+        const files: StoredFileRef[] = []
         adapterCalls = toolCalls
         refreshRun = () => enqueue(REFRESH)
         let waitingOnUi = false
@@ -261,6 +262,24 @@ export function createChatModelAdapter(
                 })
               }
               yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING }
+              break
+            case 'file_ref':
+              if (!files.some((file) => file.id === event.id)) {
+                files.push({
+                  id: event.id,
+                  toolCallId: event.toolCallId,
+                  name: event.name,
+                  mime: event.mime,
+                  size: event.size,
+                })
+              }
+              yield {
+                content: buildAssistantContent(content, toolCalls, runId),
+                status: RUNNING,
+                metadata: {
+                  custom: { hermesFiles: [...files] } as RunMetadata['custom'],
+                },
+              }
               break
             case 'tool_wait':
               hooks.onToolWait?.(event)
