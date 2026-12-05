@@ -1,5 +1,5 @@
 # The Node.js pin is single-sourced in `.nvmrc`; keep this ARG in sync with it.
-ARG NODE_VERSION=26.13.1
+ARG NODE_VERSION=26.14.0
 FROM node:${NODE_VERSION}-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive

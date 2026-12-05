@@ -57,11 +57,11 @@ describe('toolchain version policy', () => {
 
   it('pins the latest stable iroh in the manifest and lockfile', async () => {
     const manifest = await text('src-tauri/Cargo.toml')
-    expect(manifest).toContain('iroh = "=1.5.0"')
+    expect(manifest).toContain('iroh = "=1.6.0"')
 
     const lock = await text('src-tauri/Cargo.lock')
     const iroh = lock.match(/\[\[package\]\]\nname = "iroh"\nversion = "([^"]+)"/)
-    expect(iroh?.[1]).toBe('1.5.0')
+    expect(iroh?.[1]).toBe('1.6.0')
   })
 
   it('keeps the documented Node.js prerequisite in sync', async () => {
