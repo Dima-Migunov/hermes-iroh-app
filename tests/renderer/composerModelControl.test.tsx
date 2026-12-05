@@ -49,7 +49,7 @@ describe('Composer model control', () => {
     expect(html).toContain('>qwen</span>')
   })
 
-  it('sits in the right-side metadata instead of the action bar', () => {
+  it('sits after the plus control in the field footer', () => {
     const html = render({
       model: 'hy4-flash',
       modelProvider: 'opencode-go',
@@ -61,10 +61,12 @@ describe('Composer model control', () => {
         provider: 'opencode-go',
       },
     })
-    const attach = html.lastIndexOf('composer-attach-button')
+    const footer = html.indexOf('composer-field-footer')
+    const attach = html.indexOf('composer-attach-button')
     const metadata = html.indexOf('composer-metadata')
     const control = html.indexOf('composer-model-button')
 
+    expect(attach).toBeGreaterThan(footer)
     expect(metadata).toBeGreaterThan(attach)
     expect(control).toBeGreaterThan(metadata)
   })

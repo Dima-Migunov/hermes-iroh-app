@@ -13,14 +13,15 @@ function render(generating = false, disabled = false): string {
 
 function fieldContainsButton(html: string): boolean {
   const fieldStart = html.indexOf('class="composer-field"')
-  const fieldEnd = html.indexOf('</div>', fieldStart)
-  const buttonStart = html.indexOf('<button', fieldStart)
-  return fieldStart !== -1 && buttonStart !== -1 && buttonStart < fieldEnd
+  const actionsStart = html.indexOf('class="composer-actions"', fieldStart)
+  const buttonStart = html.indexOf('composer-send-button')
+  return fieldStart !== -1 && actionsStart !== -1 && buttonStart > fieldStart && buttonStart < actionsStart
 }
 
 function buttonMarkup(html: string): string {
-  const buttonStart = html.indexOf('<button')
-  const buttonEnd = html.indexOf('</button>', buttonStart)
+  const start = html.indexOf('composer-send-button')
+  const buttonStart = html.lastIndexOf('<button', start)
+  const buttonEnd = html.indexOf('</button>', start)
   return html.slice(buttonStart, buttonEnd)
 }
 

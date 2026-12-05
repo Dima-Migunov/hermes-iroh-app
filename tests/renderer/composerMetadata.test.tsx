@@ -362,20 +362,24 @@ describe('selectLatestResponseMetadata', () => {
 })
 
 describe('Composer metadata placement', () => {
-  it('renders the status after the hint below the message field', () => {
+  it('renders the status inside the field footer and the hint below the field', () => {
     const html = renderToStaticMarkup(
       <Composer disabled={false} generating={false} metadata={fullMetadata} onSend={send} onStop={stop} />,
     )
 
     const field = html.indexOf('composer-field')
+    const footer = html.indexOf('composer-field-footer')
+    const status = html.indexOf('composer-metadata')
+    const sendButton = html.indexOf('composer-send-button')
     const actions = html.indexOf('composer-actions')
     const hint = html.indexOf('composer-hint')
-    const status = html.indexOf('composer-metadata')
 
     expect(field).toBeGreaterThan(-1)
-    expect(actions).toBeGreaterThan(field)
+    expect(footer).toBeGreaterThan(field)
+    expect(status).toBeGreaterThan(footer)
+    expect(sendButton).toBeGreaterThan(status)
+    expect(actions).toBeGreaterThan(sendButton)
     expect(hint).toBeGreaterThan(actions)
-    expect(status).toBeGreaterThan(hint)
     expect(textContent(html)).toContain(
       'Qwen/Qwen3.7-Flash · 103.4 tok/s · 217.4K / 1M (22%) · $0.00',
     )

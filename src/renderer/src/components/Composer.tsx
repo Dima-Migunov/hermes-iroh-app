@@ -426,6 +426,44 @@ export function Composer({
           rows={3}
           disabled={disabled}
         />
+        <div className="composer-field-footer">
+          <Button
+            type="button"
+            className="composer-attach-button"
+            aria-label="Attach files"
+            title="Attach files"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={disabled}
+          >
+            <svg
+              viewBox="0 0 14 14"
+              width="14"
+              height="14"
+              aria-hidden="true"
+              focusable="false"
+            >
+              <path
+                d="M7 2v10M2 7h10"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+              />
+            </svg>
+          </Button>
+          <ComposerMetadata
+            metadata={metadata}
+            modelControl={
+              onOpenModelPicker && modelSupported !== false
+                ? {
+                    model: model ?? '',
+                    provider: modelProvider ?? '',
+                    disabled: disabled || Boolean(modelDisabled),
+                    onOpen: onOpenModelPicker,
+                  }
+                : undefined
+            }
+          />
+        </div>
         <button
           type={generating ? 'button' : 'submit'}
           className={
@@ -455,34 +493,11 @@ export function Composer({
         </button>
       </div>
       <div className="composer-actions">
-        <Button
-          type="button"
-          className="secondary-button composer-attach-button"
-          aria-label="Attach files"
-          title="Attach files"
-          onClick={() => fileInputRef.current?.click()}
-          disabled={disabled}
-        >
-          Attach
-        </Button>
         <span className="composer-hint">
           {generating
             ? 'Escape to stop the response'
             : 'Enter to send · Shift+Enter for a new line'}
         </span>
-        <ComposerMetadata
-          metadata={metadata}
-          modelControl={
-            onOpenModelPicker && modelSupported !== false
-              ? {
-                  model: model ?? '',
-                  provider: modelProvider ?? '',
-                  disabled: disabled || Boolean(modelDisabled),
-                  onOpen: onOpenModelPicker,
-                }
-              : undefined
-          }
-        />
       </div>
     </form>
   )

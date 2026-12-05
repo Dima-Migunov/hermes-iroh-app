@@ -138,7 +138,13 @@ describe('compact composer, settings, and notices', () => {
       /\.app--compact \.composer-hint,\s*\.app--compact \.composer-metadata\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere/,
     )
     expect(block).toMatch(
-      /\.app--compact \.composer-metadata\s*\{[^}]*margin-left:\s*0;[^}]*text-align:\s*left/,
+      /\.app--compact \.composer-metadata\s*\{[^}]*text-align:\s*right/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.composer-field-footer\s*\{[^}]*padding-right:\s*60px/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.composer-attach-button\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px/,
     )
   })
 
@@ -403,6 +409,26 @@ describe('composer send button focus', () => {
   })
 })
 
+describe('composer field footer', () => {
+  it('reserves a gutter that clears the absolute send button', () => {
+    const footer = cssRule('.composer-field-footer')
+
+    expect(footer).toMatch(/display:\s*flex/)
+    expect(footer).toMatch(/padding:\s*0 48px 8px 8px/)
+    expect(cssRule('.composer-attach-button')).toMatch(/width:\s*32px/)
+  })
+})
+
+describe('composer surface', () => {
+  it('merges with the chat instead of drawing its own border and background', () => {
+    const composer = cssRule('.composer')
+
+    expect(composer).not.toMatch(/border-top:/)
+    expect(composer).not.toMatch(/background:/)
+    expect(composer).not.toMatch(/backdrop-filter:/)
+  })
+})
+
 describe('user message rail', () => {
   it('overlays the transcript gutter without taking pointer events from the chat', () => {
     const rail = cssRule('.user-message-rail')
@@ -483,6 +509,14 @@ describe('sidebar session scrolling', () => {
     expect(rule).toMatch(/min-height:\s*0/)
   })
 
+  it('keeps the session scrollbar flush with the sidebar border', () => {
+    const rule = cssRule('.session-list')
+
+    expect(rule).toMatch(/margin-right:\s*calc\(-1 \* var\(--sidebar-pad-right\)\)/)
+    expect(rule).toMatch(/padding-right:\s*var\(--sidebar-pad-right\)/)
+    expect(cssRule('.sidebar')).toMatch(/--sidebar-pad-right:\s*16px/)
+  })
+
   it('preserves the collapsing grid row and hidden rail state', () => {
     const wrapper = cssRule('.sidebar-sessions')
     const rail = cssRule('.sidebar--rail .sidebar-sessions')
@@ -496,7 +530,7 @@ describe('sidebar session scrolling', () => {
 
 describe('glass policy', () => {
   it('blurs only the allowed surfaces', () => {
-    const allowed = ['.composer', '.sidebar-backdrop']
+    const allowed = ['.sidebar-backdrop']
     const blurred = [...css.matchAll(/^\.([\w-]+(?:--[\w-]+)?)\s*\{[^}]*backdrop-filter:/gm)].map(
       (match) => `.${match[1]}`,
     )
@@ -509,7 +543,6 @@ describe('glass policy', () => {
     expect(start, 'missing glass fallback block').toBeGreaterThan(-1)
     const body = css.slice(css.indexOf('{', start) + 1, css.indexOf('\n}', start))
     expect(body).not.toContain('backdrop-filter')
-    expect(body).toMatch(/\.composer\s*\{[^}]*background:\s*var\(--composer-bg\)/)
     expect(body).toMatch(/\.sidebar-backdrop\s*\{[^}]*background:\s*var\(--backdrop\)/)
   })
 

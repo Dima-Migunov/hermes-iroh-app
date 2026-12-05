@@ -85,6 +85,9 @@ describe('Composer attach control', () => {
       'button[aria-label="Attach files"]',
     ) as HTMLButtonElement
     expect(button.title).toBe('Attach files')
+    expect(container!.querySelector('.composer-field .composer-attach-button')).toBe(button)
+    expect(button.textContent?.trim()).toBe('')
+    expect(button.querySelector('svg')).not.toBeNull()
 
     const click = vi.spyOn(input, 'click').mockImplementation(() => undefined)
     act(() => button.click())
