@@ -35,10 +35,12 @@ const INTERRUPTED_AFTER_RESTART: &str =
     "The app closed before this download finished. Ask the assistant to send the file again.";
 const RESUMED_WITHOUT_TICKET: &str =
     "This download cannot be resumed after a restart. Ask the assistant to send the file again.";
+const EXPIRED_OFFER: &str = "This offer expired. Ask the assistant to send the file again.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DownloadStatus {
+    Offered,
     Queued,
     Downloading,
     Paused,
@@ -46,6 +48,7 @@ pub enum DownloadStatus {
     Complete,
     Failed,
     Cancelled,
+    Expired,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +79,7 @@ pub struct DownloadState {
 pub struct FileOffer {
     pub id: String,
     pub tool_call_id: String,
+    pub request_id: String,
     pub name: String,
     pub mime: String,
     pub size: u64,
@@ -88,6 +92,7 @@ impl std::fmt::Debug for FileOffer {
             .debug_struct("FileOffer")
             .field("id", &self.id)
             .field("tool_call_id", &self.tool_call_id)
+            .field("request_id", &self.request_id)
             .field("name", &self.name)
             .field("mime", &self.mime)
             .field("size", &self.size)
@@ -131,6 +136,7 @@ struct Record {
     state: DownloadState,
     saved_path: Option<PathBuf>,
     attempt: u64,
+    request_id: String,
 }
 
 #[derive(Default)]
@@ -175,6 +181,10 @@ impl DownloadManager {
                     };
                     let saved_path = entry.saved_path.map(PathBuf::from);
                     match state.status {
+                        DownloadStatus::Offered => {
+                            state.status = DownloadStatus::Expired;
+                            state.error = Some(EXPIRED_OFFER.to_owned());
+                        }
                         DownloadStatus::Queued
                         | DownloadStatus::Downloading
                         | DownloadStatus::Paused => {
@@ -195,6 +205,7 @@ impl DownloadManager {
                         state,
                         saved_path,
                         attempt: 0,
+                        request_id: String::new(),
                     });
                 }
             }
@@ -230,9 +241,9 @@ impl DownloadManager {
             .map(|record| record.state.clone())
     }
 
-    /// Queues one offered file and starts it when a slot is free. A repeated id is
-    /// idempotent so duplicate `file_ref` frames never start two transfers.
-    pub fn enqueue(self: &Arc<Self>, offer: FileOffer) -> DownloadState {
+    /// Records one offered file without starting a transfer. A repeated id is
+    /// idempotent so duplicate `file_ref` frames never create two offers.
+    pub fn offer(self: &Arc<Self>, offer: FileOffer) -> DownloadState {
         let mut invalid = None;
         if offer.size == 0 || offer.size > MAX_DOWNLOAD_BYTES {
             invalid = Some("The offered file size is outside the supported range.");
@@ -249,9 +260,9 @@ impl DownloadManager {
             }
 
             let status = if invalid.is_some() {
-                DownloadStatus::Failed
+                DownloadStatus::Expired
             } else {
-                DownloadStatus::Queued
+                DownloadStatus::Offered
             };
             let state = DownloadState {
                 id: offer.id.clone(),
@@ -271,6 +282,7 @@ impl DownloadManager {
                 state: state.clone(),
                 saved_path: None,
                 attempt: 0,
+                request_id: offer.request_id,
             });
             trim_records(&mut inner);
             (state, true)
@@ -279,9 +291,91 @@ impl DownloadManager {
         if is_new {
             self.persist();
             self.emit(&state);
-            self.schedule();
         }
         state
+    }
+
+    /// Starts a previously offered download. Nothing is fetched before this.
+    pub fn start(self: &Arc<Self>, id: &str) -> Result<DownloadState, AppError> {
+        let state = {
+            let mut inner = self.lock();
+            let Some(index) = inner
+                .records
+                .iter()
+                .position(|record| record.state.id == id)
+            else {
+                return Err(AppError::not_found("That download no longer exists."));
+            };
+            let status = inner.records[index].state.status;
+            if matches!(
+                status,
+                DownloadStatus::Queued | DownloadStatus::Downloading | DownloadStatus::Complete
+            ) {
+                return Ok(inner.records[index].state.clone());
+            }
+            if !inner.tickets.contains_key(id) {
+                return Err(AppError::configuration(EXPIRED_OFFER));
+            }
+            let record = &mut inner.records[index];
+            record.state.status = DownloadStatus::Queued;
+            record.state.error = None;
+            record.state.clone()
+        };
+        self.persist();
+        self.emit(&state);
+        self.schedule();
+        Ok(state)
+    }
+
+    /// Cancels every offer or transfer belonging to one prompt request.
+    pub fn cancel_by_request(self: &Arc<Self>, request_id: &str) {
+        let (states, cancels, targets) = {
+            let mut inner = self.lock();
+            let Inner {
+                records,
+                tickets,
+                cancels,
+            } = &mut *inner;
+            let mut states = Vec::new();
+            let mut cancelled = Vec::new();
+            let mut targets = Vec::new();
+            for record in records.iter_mut() {
+                if record.request_id != request_id
+                    || !matches!(
+                        record.state.status,
+                        DownloadStatus::Offered
+                            | DownloadStatus::Queued
+                            | DownloadStatus::Downloading
+                            | DownloadStatus::Paused
+                    )
+                {
+                    continue;
+                }
+                if let Some(cancel) = cancels.remove(&record.state.id) {
+                    cancelled.push(cancel);
+                }
+                tickets.remove(&record.state.id);
+                record.state.status = DownloadStatus::Cancelled;
+                record.state.error = None;
+                record.saved_path = None;
+                states.push(record.state.clone());
+                targets.push(self.target_path(&record.state.id, &record.state.name));
+            }
+            (states, cancelled, targets)
+        };
+        for cancel in cancels {
+            cancel.cancel();
+        }
+        for target in &targets {
+            remove_exported(target);
+        }
+        if !states.is_empty() {
+            self.persist();
+            for state in states {
+                self.emit(&state);
+            }
+            self.schedule();
+        }
     }
 
     pub fn pause(self: &Arc<Self>, id: &str) -> Result<DownloadState, AppError> {
@@ -517,6 +611,7 @@ impl DownloadManager {
         let offer = FileOffer {
             id: record.state.id.clone(),
             tool_call_id: record.state.tool_call_id.clone(),
+            request_id: record.request_id.clone(),
             name: record.state.name.clone(),
             mime: record.state.mime.clone(),
             size: record.state.size,
@@ -640,6 +735,8 @@ fn trim_records(inner: &mut Inner) {
                     | DownloadStatus::Failed
                     | DownloadStatus::Cancelled
                     | DownloadStatus::Interrupted
+                    | DownloadStatus::Expired
+                    | DownloadStatus::Offered
             )
         }) else {
             break;
@@ -905,6 +1002,13 @@ mod tests {
         manager: Arc<DownloadManager>,
     }
 
+    impl Harness {
+        fn start(&self, id: &str) {
+            self.manager.offer(offer(id));
+            self.manager.start(id).expect("start download");
+        }
+    }
+
     fn harness_with(behavior: Behavior, available: u64) -> Harness {
         let directory = tempfile::tempdir().expect("temp dir").keep();
         let state_path = directory.join("downloads.json");
@@ -940,6 +1044,7 @@ mod tests {
         FileOffer {
             id: id.to_owned(),
             tool_call_id: "call-1".to_owned(),
+            request_id: "request-1".to_owned(),
             name: "backup.tar".to_owned(),
             mime: "application/x-tar".to_owned(),
             size: 4,
@@ -968,8 +1073,9 @@ mod tests {
     #[tokio::test]
     async fn downloads_and_verifies_a_file() {
         let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
-        let state = harness.manager.enqueue(offer("file-1"));
-        assert_eq!(state.status, DownloadStatus::Queued);
+        let state = harness.manager.offer(offer("file-1"));
+        assert_eq!(state.status, DownloadStatus::Offered);
+        harness.manager.start("file-1").expect("start download");
 
         let complete = wait_for(&harness, |state| state.status == DownloadStatus::Complete).await;
         assert_eq!(complete.bytes, 4);
@@ -979,9 +1085,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offers_do_not_start_until_requested() {
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        let state = harness.manager.offer(offer("file-1"));
+        assert_eq!(state.status, DownloadStatus::Offered);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(harness.started.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            harness.manager.state("file-1").expect("state").status,
+            DownloadStatus::Offered
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_request_stops_its_offered_and_active_downloads() {
+        let harness = harness_with(Behavior::WaitForCancel, u64::MAX);
+        harness.manager.offer(offer("file-1"));
+        harness.manager.offer(offer("file-2"));
+        harness.manager.start("file-2").expect("start");
+        wait_for(&harness, |state| {
+            state.id == "file-2" && state.status == DownloadStatus::Downloading
+        })
+        .await;
+
+        harness.manager.cancel_by_request("request-1");
+
+        assert_eq!(
+            harness.manager.state("file-1").expect("offered").status,
+            DownloadStatus::Cancelled
+        );
+        assert_eq!(
+            harness.manager.state("file-2").expect("active").status,
+            DownloadStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restored_offer_expires_without_a_ticket() {
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        harness.manager.offer(offer("file-1"));
+        let state_path = harness.state_path.clone();
+        let directory = harness.directory.clone();
+        let reloaded = Arc::new(DownloadManager::load(
+            directory,
+            state_path,
+            Arc::new(FakeFetcher {
+                started: Arc::new(AtomicUsize::new(0)),
+                max_active: Arc::new(AtomicUsize::new(0)),
+                active: Arc::new(AtomicUsize::new(0)),
+                behavior: Behavior::WriteAndFinish,
+            }),
+            Arc::new(|_| {}),
+            Arc::new(|_| Ok(u64::MAX)),
+        ));
+        let state = reloaded.state("file-1").expect("restored offer");
+        assert_eq!(state.status, DownloadStatus::Expired);
+        assert!(reloaded.start("file-1").is_err());
+    }
+
+    #[tokio::test]
     async fn pauses_and_resumes_from_the_cached_ticket() {
         let harness = harness_with(Behavior::WaitForCancel, u64::MAX);
-        harness.manager.enqueue(offer("file-1"));
+        harness.start("file-1");
         wait_for(&harness, |state| {
             state.status == DownloadStatus::Downloading
         })
@@ -997,7 +1163,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_removes_the_exported_file_and_ticket() {
         let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
-        harness.manager.enqueue(offer("file-1"));
+        harness.start("file-1");
         wait_for(&harness, |state| state.status == DownloadStatus::Complete).await;
         let cancelled = harness.manager.cancel("file-1").expect("cancel");
         assert_eq!(cancelled.status, DownloadStatus::Cancelled);
@@ -1009,7 +1175,7 @@ mod tests {
     async fn enforces_the_two_download_cap() {
         let harness = harness_with(Behavior::WaitForCancel, u64::MAX);
         for id in ["file-1", "file-2", "file-3"] {
-            harness.manager.enqueue(offer(id));
+            harness.start(id);
         }
         wait_for(&harness, |state| {
             state.status == DownloadStatus::Downloading
@@ -1040,7 +1206,7 @@ mod tests {
     #[tokio::test]
     async fn fails_before_fetching_without_disk_space() {
         let harness = harness_with(Behavior::WriteAndFinish, 1);
-        harness.manager.enqueue(offer("file-1"));
+        harness.start("file-1");
         let failed = wait_for(&harness, |state| state.status == DownloadStatus::Failed).await;
         assert_eq!(
             failed.error.as_deref(),
@@ -1052,7 +1218,7 @@ mod tests {
     #[tokio::test]
     async fn deletes_the_file_when_verification_fails() {
         let harness = harness_with(Behavior::WriteThenFail, u64::MAX);
-        harness.manager.enqueue(offer("file-1"));
+        harness.start("file-1");
         wait_for(&harness, |state| state.status == DownloadStatus::Failed).await;
         assert!(!harness.directory.join("file-1-backup.tar").is_file());
     }
@@ -1060,7 +1226,7 @@ mod tests {
     #[tokio::test]
     async fn persisted_state_never_contains_the_ticket() {
         let harness = harness_with(Behavior::WaitForCancel, u64::MAX);
-        harness.manager.enqueue(offer("file-1"));
+        harness.start("file-1");
         let raw = std::fs::read(&harness.state_path).expect("state file");
         let text = String::from_utf8(raw).expect("utf8");
         assert!(!text.contains("secret-ticket"));
@@ -1110,6 +1276,7 @@ mod tests {
         let offer = FileOffer {
             id: "file-1".to_owned(),
             tool_call_id: "call-1".to_owned(),
+            request_id: "request-1".to_owned(),
             name: "backup.tar".to_owned(),
             mime: "application/x-tar".to_owned(),
             size: content.len() as u64,

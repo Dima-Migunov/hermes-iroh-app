@@ -3,6 +3,7 @@ import type { DownloadState, StoredFileRef, ToolCall } from '@shared/protocol'
 export type DownloadMap = Record<string, DownloadState>
 
 export interface FileActions {
+  download(fileId: string): void
   pause(fileId: string): void
   resume(fileId: string): void
   cancel(fileId: string): void

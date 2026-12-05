@@ -51,6 +51,18 @@ describe('compact touch targets', () => {
   })
 })
 
+describe('composer command menu', () => {
+  it('scrolls internally and keeps compact rows touch-sized', () => {
+    const menu = cssRule('.composer-command-menu')
+
+    expect(menu).toMatch(/max-height:\s*280px/)
+    expect(menu).toMatch(/overflow-y:\s*auto/)
+    expect(compactBlock()).toMatch(
+      /\.app--compact \.composer-command-option\s*\{[^}]*min-height:\s*44px/,
+    )
+  })
+})
+
 describe('compact session rows', () => {
   it('reserves enough room for two touch-sized row actions', () => {
     const block = compactBlock()

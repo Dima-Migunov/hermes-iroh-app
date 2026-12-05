@@ -310,7 +310,7 @@ impl PromptCoordinator {
 
         let mut cancelled = false;
         for request in requests {
-            cancelled |= self.cancel_request(request).await;
+            cancelled |= self.cancel_request(request, true).await;
         }
         cancelled
     }
@@ -367,13 +367,18 @@ impl PromptCoordinator {
         Ok(true)
     }
 
-    async fn cancel_request(&self, request: Arc<TrackedRequest>) -> bool {
+    async fn cancel_request(&self, request: Arc<TrackedRequest>, cancel_downloads: bool) -> bool {
         let won = request.cancel();
         if !won {
             return false;
         }
         request.lock_state().pending_ui.clear();
         request.cancellation().cancel();
+        if cancel_downloads {
+            if let Some(downloads) = self.downloads.as_ref() {
+                downloads.cancel_by_request(&request.request_id);
+            }
+        }
         self.events.prompt_event(PromptEvent::Cancelled {
             request_id: request.request_id.clone(),
             session_id: request.session_id.clone(),
@@ -410,7 +415,14 @@ impl PromptCoordinator {
     }
 
     pub async fn shutdown(&self) -> Result<(), AppError> {
-        let _ = self.cancel_prompt(None).await;
+        let requests: Vec<Arc<TrackedRequest>> = {
+            let mut active = self.active.lock().await;
+            active.drain().map(|(_, request)| request).collect()
+        };
+        for request in requests {
+            // Downloads stay resumable across an app restart: only a user Stop cancels them.
+            let _ = self.cancel_request(request, false).await;
+        }
         // Let every run task persist its final state before the last flush.
         let tasks: Vec<_> = self
             .run_tasks
@@ -840,10 +852,14 @@ async fn run_prompt(
                 sessions
                     .append_file_ref(&request.session_id, message_id, stored)
                     .await;
+                if request.is_cancelled() {
+                    continue;
+                }
                 if let Some(downloads) = downloads.as_ref() {
-                    downloads.enqueue(FileOffer {
+                    downloads.offer(FileOffer {
                         id: id.clone(),
                         tool_call_id: tool_call_id.clone(),
+                        request_id: request.request_id.clone(),
                         name: name.clone(),
                         mime: mime.clone(),
                         size,
@@ -1055,6 +1071,7 @@ pub mod tests {
                 Ok(ServerFeatures {
                     attachments,
                     blobs_out: attachments,
+                    commands: Vec::new(),
                 })
             })
         }
@@ -2345,7 +2362,7 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn persists_a_file_ref_and_enqueues_a_download_without_leaking_the_ticket() {
+    async fn persists_a_file_ref_and_offers_a_download_without_leaking_the_ticket() {
         let handler: TransportFn = Arc::new(move |request| {
             Box::pin(async move {
                 (request.emit)(PromptEvent::Start {
@@ -2433,12 +2450,101 @@ pub mod tests {
         assert!(value.get("ticket").is_none());
         assert!(!value.to_string().contains("secret-ticket"));
 
-        let state = downloads.state("file-1").expect("download queued");
+        let state = downloads.state("file-1").expect("download offered");
+        assert_eq!(state.status, crate::downloads::DownloadStatus::Offered);
+
+        downloads.start("file-1").expect("start download");
+        let state = downloads.state("file-1").expect("download started");
         assert!(matches!(
             state.status,
             crate::downloads::DownloadStatus::Downloading
                 | crate::downloads::DownloadStatus::Queued
         ));
+        downloads.cancel("file-1").expect("cancel download");
+
+        let _ = std::fs::remove_dir_all(&harness.directory);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[tokio::test]
+    async fn stopping_a_prompt_cancels_its_offered_download_and_marks_interrupted() {
+        let handler: TransportFn = Arc::new(move |request| {
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::FileRef {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    id: "file-1".to_owned(),
+                    tool_call_id: "call-1".to_owned(),
+                    name: "backup.tar".to_owned(),
+                    mime: "application/x-tar".to_owned(),
+                    size: 4096,
+                    ticket: "secret-ticket".to_owned(),
+                });
+                request.cancel.cancelled().await;
+            })
+        });
+
+        let directory = tempfile::tempdir().expect("temp dir").keep();
+        let downloads = Arc::new(DownloadManager::load(
+            directory.join("downloads"),
+            directory.join("downloads.json"),
+            Arc::new(PendingFetcher),
+            Arc::new(|_| {}),
+            Arc::new(|_| Ok(u64::MAX)),
+        ));
+        let harness = Harness::new_with_downloads(handler, Arc::clone(&downloads)).await;
+
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: "find a file".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("prompt");
+        for _ in 0..200 {
+            if downloads.state("file-1").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            downloads.state("file-1").expect("offered").status,
+            crate::downloads::DownloadStatus::Offered
+        );
+
+        assert!(
+            harness
+                .coordinator
+                .cancel_prompt(Some(&harness.session_id))
+                .await
+        );
+        harness.wait_until_idle().await;
+
+        assert_eq!(
+            downloads.state("file-1").expect("cancelled").status,
+            crate::downloads::DownloadStatus::Cancelled
+        );
+        let snapshot = harness
+            .sessions
+            .get_snapshot(&harness.session_id)
+            .await
+            .expect("snapshot");
+        let assistant = snapshot
+            .messages
+            .iter()
+            .rev()
+            .find(|entry| entry.role == crate::protocol::MessageRole::Assistant)
+            .expect("assistant");
+        assert_eq!(
+            assistant.status,
+            crate::protocol::MessageStatus::Interrupted
+        );
 
         let _ = std::fs::remove_dir_all(&harness.directory);
         let _ = std::fs::remove_dir_all(&directory);

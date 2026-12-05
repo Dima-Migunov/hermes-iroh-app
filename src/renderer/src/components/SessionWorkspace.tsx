@@ -289,6 +289,7 @@ export function SessionWorkspace({
           onSend={sendPrompt}
           onStop={() => runtime.thread.cancelRun()}
           attachmentSupported={bridge.attachmentSupported}
+          serverCommands={bridge.serverCommands}
           readClipboardImage={bridge.clipboardReadImage}
           inputRef={inputRef}
           inputId={active ? 'composer-input' : `composer-input-${sessionId}`}

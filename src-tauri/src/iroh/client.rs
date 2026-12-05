@@ -15,7 +15,8 @@ use crate::line_decoder::LineDecoder;
 use crate::protocol::{
     parse_server_frame, serialize_attachment_frames, serialize_prompt, serialize_ui_response,
     AttachmentPayload, ClientConfig, ConnectionState, ConnectionStatus, HelloFrame, PromptEvent,
-    PromptStateMachine, ServerFeatures, UiResponseFrame, HELLO_PROTOCOL_VERSION,
+    PromptStateMachine, ServerFeatures, SlashCommand, SlashCommandArgumentMode, UiResponseFrame,
+    HELLO_PROTOCOL_VERSION,
 };
 use crate::targets::resolve_address;
 
@@ -25,9 +26,94 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PROMPT_IDLE_TIMEOUT: Duration = Duration::from_secs(660);
 pub const ATTACHMENT_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 pub const ATTACHMENT_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+// Keeps the QUIC connection alive while a long tool call produces no server frames.
+pub const PROMPT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const READ_CHUNK_BYTES: usize = 64 * 1024;
 
 const RETRY_SENTENCE: &str = "Retrying automatically in ";
+
+const MAX_COMMAND_CATALOG: usize = 200;
+const MAX_COMMAND_NAME_CHARS: usize = 64;
+const MAX_COMMAND_DESCRIPTION_CHARS: usize = 300;
+const MAX_COMMAND_CATEGORY_CHARS: usize = 64;
+const MAX_COMMAND_ARGS_HINT_CHARS: usize = 512;
+const MAX_COMMAND_ALIASES: usize = 16;
+const MAX_COMMAND_SUBCOMMANDS: usize = 64;
+
+fn bounded_text_field(
+    record: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    maximum_chars: usize,
+) -> Option<String> {
+    match record.get(field) {
+        None | Some(serde_json::Value::Null) => Some(String::new()),
+        Some(value) => {
+            let text = value.as_str()?;
+            (text.chars().count() <= maximum_chars).then(|| text.to_owned())
+        }
+    }
+}
+
+fn bounded_command_name(value: &serde_json::Value) -> Option<String> {
+    let name = value.as_str()?;
+    (1..=MAX_COMMAND_NAME_CHARS)
+        .contains(&name.chars().count())
+        .then(|| name.to_owned())
+}
+
+fn bounded_command_names(
+    record: &serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    limit: usize,
+) -> Vec<String> {
+    record
+        .get(field)
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(bounded_command_name)
+                .take(limit)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_command_entry(value: &serde_json::Value) -> Option<SlashCommand> {
+    let record = value.as_object()?;
+    let name = bounded_command_name(record.get("name")?)?;
+    let description = bounded_text_field(record, "description", MAX_COMMAND_DESCRIPTION_CHARS)?;
+    let category = bounded_text_field(record, "category", MAX_COMMAND_CATEGORY_CHARS)?;
+    let args_hint = bounded_text_field(record, "args_hint", MAX_COMMAND_ARGS_HINT_CHARS)?;
+    let argument_mode = match record.get("argument_mode") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            Some(serde_json::from_value::<SlashCommandArgumentMode>(value.clone()).ok()?)
+        }
+    };
+    Some(SlashCommand {
+        name,
+        description,
+        category,
+        argument_mode,
+        args_hint,
+        aliases: bounded_command_names(record, "aliases", MAX_COMMAND_ALIASES),
+        subcommands: bounded_command_names(record, "subcommands", MAX_COMMAND_SUBCOMMANDS),
+    })
+}
+
+/// Bounds and validates a catalog sent by the gateway; malformed entries are
+/// dropped so the renderer only ever sees usable commands.
+fn parse_command_catalog(value: Option<&serde_json::Value>) -> Vec<SlashCommand> {
+    let Some(entries) = value.and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(parse_command_entry)
+        .take(MAX_COMMAND_CATALOG)
+        .collect()
+}
 
 fn duration_to_rtt_ms(rtt: Duration) -> Option<u64> {
     if rtt.is_zero() {
@@ -91,6 +177,7 @@ fn parse_server_features_response(line: &str) -> Result<ServerFeatures, AppError
             Ok(ServerFeatures {
                 attachments: has("attachments"),
                 blobs_out: has("blobs-out"),
+                commands: parse_command_catalog(response.get("commands")),
             })
         }
         Some("error") => {
@@ -156,6 +243,7 @@ pub struct IrohClient {
     attachment_chunk_idle_timeout: Duration,
     endpoint: Mutex<Option<Endpoint>>,
     capability: Mutex<Option<(ClientConfig, Option<bool>)>>,
+    command_catalog: Mutex<Option<(ClientConfig, Vec<SlashCommand>)>>,
     shared: Arc<Shared>,
     shutting_down: AtomicBool,
     connecting: Mutex<Option<CancellationToken>>,
@@ -185,6 +273,7 @@ impl IrohClient {
             attachment_chunk_idle_timeout: ATTACHMENT_CHUNK_IDLE_TIMEOUT,
             endpoint: Mutex::new(None),
             capability: Mutex::new(None),
+            command_catalog: Mutex::new(None),
             shared: Arc::new(Shared {
                 status: std::sync::Mutex::new(ConnectionStatus::disconnected()),
                 status_tx,
@@ -268,6 +357,7 @@ impl IrohClient {
     pub async fn restart(&self) -> ConnectionStatus {
         self.shutting_down.store(false, Ordering::SeqCst);
         self.capability.lock().await.take();
+        self.command_catalog.lock().await.take();
         self.connect().await
     }
 
@@ -287,11 +377,33 @@ impl IrohClient {
         }
 
         let result = self
-            .probe_server_features()
+            .probe_server_features(HelloFrame::current())
             .await
             .map(|features| features.attachments);
         *capability = Some((config, result.as_ref().ok().copied()));
         result
+    }
+
+    /// Returns the gateway command catalog, probing the dedicated `commands` hello once
+    /// per configured target. A failed probe is not cached so the next open retries.
+    pub async fn server_commands(&self) -> Result<Vec<SlashCommand>, AppError> {
+        let mut catalog = self.command_catalog.lock().await;
+        let config = (self.get_config)();
+
+        if let Some((cached_config, commands)) = catalog.as_ref() {
+            if cached_config == &config {
+                return Ok(commands.clone());
+            }
+            catalog.take();
+            self.disconnect().await;
+        }
+
+        let commands = self
+            .probe_server_features(HelloFrame::requesting_commands())
+            .await
+            .map(|features| features.commands)?;
+        *catalog = Some((config, commands.clone()));
+        Ok(commands)
     }
 
     /// Sends this client's protocol-3 hello and returns the server's features.
@@ -300,10 +412,13 @@ impl IrohClient {
     /// must run on the current connection before a prompt can receive `file_ref`
     /// frames. Nothing is cached: a gateway restart must be re-negotiated.
     pub async fn negotiate_features(&self) -> Result<ServerFeatures, AppError> {
-        self.probe_server_features().await
+        self.probe_server_features(HelloFrame::current()).await
     }
 
-    async fn probe_server_features(&self) -> Result<ServerFeatures, AppError> {
+    async fn probe_server_features(
+        &self,
+        hello_frame: HelloFrame,
+    ) -> Result<ServerFeatures, AppError> {
         let cancel = CancellationToken::new();
         let (mut send, mut recv) = match self.open_with_reconnect(&cancel).await {
             Ok(streams) => streams,
@@ -313,7 +428,7 @@ impl IrohClient {
             Err(OpenError::Failed(error)) => return Err(error),
         };
 
-        let hello = serde_json::to_vec(&HelloFrame::current()).expect("static hello frame");
+        let hello = serde_json::to_vec(&hello_frame).expect("static hello frame");
         if let Err(error) = send.write_all(&[hello.as_slice(), b"\n"].concat()).await {
             let _ = recv.stop(0u32.into());
             return Err(map_iroh_error_with(&error, true));
@@ -527,6 +642,11 @@ impl IrohClient {
 
         let mut decoder = LineDecoder::new();
         let mut buffer = vec![0u8; READ_CHUNK_BYTES];
+        let mut heartbeat = tokio::time::interval_at(
+            tokio::time::Instant::now() + PROMPT_HEARTBEAT_INTERVAL,
+            PROMPT_HEARTBEAT_INTERVAL,
+        );
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             if machine.is_settled() || cancel.is_cancelled() {
@@ -534,6 +654,17 @@ impl IrohClient {
             }
 
             let read = tokio::select! {
+                _ = heartbeat.tick() => {
+                    // The server ignores unknown control frames; the write keeps the
+                    // QUIC connection from idling out during long tool calls.
+                    if let Err(error) = send.write_all(b"{\"type\":\"ping\"}\n").await {
+                        if !cancel.is_cancelled() {
+                            machine.handle_transport_error(&error);
+                        }
+                        break;
+                    }
+                    continue;
+                }
                 _ = cancel.cancelled() => {
                     let _ = send.finish();
                     let _ = recv.stop(0u32.into());
@@ -1185,6 +1316,130 @@ mod tests {
         server.close().await;
     }
 
+    #[test]
+    fn parses_and_bounds_the_command_catalog() {
+        let catalog = serde_json::json!([
+            {
+                "name": "model",
+                "description": "Switch the active model",
+                "category": "core",
+                "argument_mode": "options",
+                "args_hint": "<model>",
+                "aliases": ["m", "", 5, "mdl"],
+                "subcommands": ["list"]
+            },
+            { "name": "", "description": "empty" },
+            { "name": "bad-mode", "argument_mode": "grid" },
+            { "name": "too-long", "description": "x".repeat(301) },
+            { "name": 42 },
+            "not an object"
+        ]);
+
+        assert_eq!(
+            parse_command_catalog(Some(&catalog)),
+            vec![SlashCommand {
+                name: "model".to_owned(),
+                description: "Switch the active model".to_owned(),
+                category: "core".to_owned(),
+                argument_mode: Some(SlashCommandArgumentMode::Options),
+                args_hint: "<model>".to_owned(),
+                aliases: vec!["m".to_owned(), "mdl".to_owned()],
+                subcommands: vec!["list".to_owned()],
+            }]
+        );
+
+        assert!(parse_command_catalog(None).is_empty());
+        assert!(parse_command_catalog(Some(&serde_json::json!({ "commands": [] }))).is_empty());
+        assert!(parse_command_catalog(Some(&serde_json::json!(null))).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetches_and_caches_the_command_catalog_once_per_configured_target() {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let server_probes = Arc::clone(&probes);
+        let (server, ticket) =
+            start_mock_server(move |_connection, mut send, mut recv| async move {
+                assert_eq!(
+                    read_prompt_line(&mut recv).await,
+                    "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"],\"commands\":true}\n"
+                );
+                server_probes.fetch_add(1, Ordering::SeqCst);
+                write_line(
+                    &mut send,
+                    serde_json::json!({
+                        "type": "hello",
+                        "protocol": 3,
+                        "features": ["attachments"],
+                        "commands": [{
+                            "name": "model",
+                            "description": "Switch the active model",
+                            "category": "core",
+                            "argument_mode": "options",
+                            "args_hint": "<model>",
+                            "aliases": ["m"]
+                        }]
+                    }),
+                )
+                .await;
+                let _ = send.finish();
+            })
+            .await;
+
+        let client = create_client(ticket, None);
+        let commands = client.server_commands().await.expect("catalog");
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].name, "model");
+        assert_eq!(commands[0].aliases, vec!["m".to_owned()]);
+        assert_eq!(
+            client.server_commands().await.expect("cached catalog"),
+            commands
+        );
+        assert_eq!(probes.load(Ordering::SeqCst), 1);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clears_the_command_catalog_cache_on_restart() {
+        let (server, ticket) =
+            start_mock_server_with_rounds(2, |round, _connection, mut send, mut recv| async move {
+                let _ = read_prompt_line(&mut recv).await;
+                write_line(
+                    &mut send,
+                    serde_json::json!({
+                        "type": "hello",
+                        "protocol": 3,
+                        "features": ["attachments"],
+                        "commands": [{
+                            "name": format!("command-{round}"),
+                            "description": "",
+                            "category": "",
+                            "argument_mode": null
+                        }]
+                    }),
+                )
+                .await;
+                let _ = send.finish();
+            })
+            .await;
+
+        let client = create_client(ticket, None);
+        assert_eq!(
+            client.server_commands().await.expect("before restart")[0].name,
+            "command-0"
+        );
+        client.close().await;
+        client.restart().await;
+        assert_eq!(
+            client.server_commands().await.expect("after restart")[0].name,
+            "command-1"
+        );
+
+        client.close().await;
+        server.close().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn negotiates_blobs_out_and_repeats_the_hello_after_a_reconnect() {
         let probes = Arc::new(AtomicUsize::new(0));
@@ -1706,6 +1961,45 @@ mod tests {
             states,
             vec![ConnectionState::Connecting, ConnectionState::Connected]
         );
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sends_a_heartbeat_while_the_server_is_silent() {
+        let (ping_tx, ping_rx) = tokio::sync::oneshot::channel();
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let _prompt = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({ "type": "start", "session_id": "session-1" }),
+            )
+            .await;
+            let ping = tokio::time::timeout(Duration::from_secs(8), read_prompt_line(&mut recv))
+                .await
+                .expect("heartbeat line");
+            let _ = ping_tx.send(ping);
+            write_line(&mut send, serde_json::json!({ "type": "done" })).await;
+            let _ = send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        let events = collect_prompt(
+            &client,
+            "request-1",
+            "session-1",
+            "hello",
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(
+            ping_rx.await.expect("heartbeat received"),
+            "{\"type\":\"ping\"}\n"
+        );
+        assert_eq!(event_types(&events), vec!["start", "done"]);
 
         client.close().await;
         server.close().await;

@@ -49,6 +49,8 @@ const DOCUMENTED_MEMBERS = [
   'saveConfig',
   'saveDownloadAs',
   'sendPrompt',
+  'serverCommands',
+  'startDownload',
 ]
 
 describe('renderer bridge', () => {
@@ -424,6 +426,17 @@ describe('renderer bridge', () => {
         payload: 'nope' as unknown as Record<string, unknown>,
       }),
     ).rejects.toThrow(TypeError)
+  })
+
+  it('starts a download by file id', async () => {
+    vi.mocked(invoke).mockClear()
+    vi.mocked(invoke).mockResolvedValue({})
+
+    await bridge.startDownload('file-1')
+
+    expect(invoke).toHaveBeenCalledWith('download_start', {
+      payload: { fileId: 'file-1' },
+    })
   })
 
   it('forwards protocol-3 tool_wait and tool_result events unchanged', async () => {

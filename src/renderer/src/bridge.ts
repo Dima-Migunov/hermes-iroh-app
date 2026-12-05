@@ -11,6 +11,7 @@ import type {
   SessionDeletionResult,
   SessionSnapshot,
   SessionSummary,
+  SlashCommand,
   UpdaterState,
 } from '@shared/protocol'
 import {
@@ -136,6 +137,7 @@ function requireAttachments(value: unknown): AttachmentPayload[] {
 }
 
 const DOWNLOAD_STATUSES = new Set([
+  'offered',
   'queued',
   'downloading',
   'paused',
@@ -143,6 +145,7 @@ const DOWNLOAD_STATUSES = new Set([
   'complete',
   'failed',
   'cancelled',
+  'expired',
 ])
 
 function requireFileId(value: unknown, name: string): string {
@@ -345,6 +348,8 @@ const api: IpcApi = {
 
   attachmentSupported: async () => call<boolean>('attachment_supported'),
 
+  serverCommands: async () => call<SlashCommand[]>('commands_catalog'),
+
   attachmentRead: async (sessionId: string, attachmentId: string) => {
     const session = requireNonEmptyString(sessionId, 'session id')
     const attachment = requireNonEmptyString(attachmentId, 'attachment id')
@@ -353,6 +358,11 @@ const api: IpcApi = {
   },
 
   listDownloads: async () => call<DownloadState[]>('downloads_list'),
+
+  startDownload: async (fileId: string) =>
+    call<DownloadState>('download_start', {
+      payload: { fileId: requireFileId(fileId, 'file id') },
+    }),
 
   pauseDownload: async (fileId: string) =>
     call<DownloadState>('download_pause', {

@@ -36,6 +36,28 @@ export const HELLO_PROTOCOL_VERSION = 3
 export interface HelloFrame {
   type: 'hello'
   protocol: typeof HELLO_PROTOCOL_VERSION
+  commands?: true
+}
+
+/** How a slash command consumes its arguments, as advertised by the gateway. */
+export type SlashCommandArgumentMode = 'options' | 'text' | 'mixed'
+
+/** One entry of the gateway command catalog returned by the `commands` hello probe. */
+export interface SlashCommand {
+  name: string
+  description: string
+  category: string
+  argumentMode: SlashCommandArgumentMode | null
+  argsHint: string
+  aliases: string[]
+  subcommands: string[]
+}
+
+export interface HelloResponseFrame {
+  type: 'hello'
+  protocol: number
+  features: string[]
+  commands?: SlashCommand[]
 }
 
 /** Generative-UI tool modes a `tool` frame may advertise. */
@@ -154,6 +176,7 @@ export interface StoredFileRef {
 }
 
 export type DownloadStatus =
+  | 'offered'
   | 'queued'
   | 'downloading'
   | 'paused'
@@ -161,6 +184,7 @@ export type DownloadStatus =
   | 'complete'
   | 'failed'
   | 'cancelled'
+  | 'expired'
 
 export interface DownloadState {
   id: string

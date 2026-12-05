@@ -24,6 +24,7 @@ export default function App() {
   const chat = useChatController()
   const { state } = chat
   const {
+    startDownload,
     pauseDownload,
     resumeDownload,
     cancelDownload,
@@ -51,6 +52,9 @@ export default function App() {
 
   const fileActions = useMemo<FileActions>(
     () => ({
+      download: (fileId) => {
+        void startDownload(fileId)
+      },
       pause: (fileId) => {
         void pauseDownload(fileId)
       },
@@ -67,7 +71,7 @@ export default function App() {
         void saveDownloadAs(fileId)
       },
     }),
-    [cancelDownload, openDownload, pauseDownload, resumeDownload, saveDownloadAs],
+    [cancelDownload, openDownload, pauseDownload, resumeDownload, saveDownloadAs, startDownload],
   )
 
   const handleWorkingChange = useCallback((sessionId: string, working: boolean): void => {

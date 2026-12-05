@@ -332,7 +332,9 @@ function downloadStatusLabel(
 ): string {
   switch (download?.status) {
     case undefined:
-      return 'Preparing download…'
+      return 'Available'
+    case 'offered':
+      return 'Available'
     case 'queued':
       return 'Queued'
     case 'downloading':
@@ -347,6 +349,8 @@ function downloadStatusLabel(
       return download.error ?? 'Download failed'
     case 'cancelled':
       return 'Download cancelled'
+    case 'expired':
+      return download.error ?? 'Offer expired'
   }
 }
 
@@ -367,8 +371,15 @@ function ServedFiles({
         const download = downloads[file.id]
         const status = download?.status
         const percent = downloadPercent(file, download)
+        const downloadable = status === undefined || status === 'offered'
         const busy = status === 'queued' || status === 'downloading'
         const resumable = status === 'paused' || status === 'interrupted' || status === 'failed'
+        const showProgress =
+          status === 'queued' ||
+          status === 'downloading' ||
+          status === 'paused' ||
+          status === 'interrupted' ||
+          status === 'failed'
         const caption = servedFileCaption(toolCalls, file.toolCallId)
         return (
           <li
@@ -384,7 +395,7 @@ function ServedFiles({
               <span className="served-file-size">{formatAttachmentSize(file.size)}</span>
             </div>
             {caption ? <p className="served-file-caption">{caption}</p> : null}
-            {status !== 'complete' && status !== 'cancelled' ? (
+            {showProgress ? (
               <div
                 className="served-file-progress"
                 role="progressbar"
@@ -402,7 +413,7 @@ function ServedFiles({
               {download?.path ? (
                 <span>{download.path === 'direct' ? 'Direct' : 'Relay'}</span>
               ) : null}
-              {download && status !== 'complete' && status !== 'cancelled' ? (
+              {download && showProgress ? (
                 <span>
                   {formatAttachmentSize(download.bytes)} of {formatAttachmentSize(file.size)}
                 </span>
@@ -410,6 +421,15 @@ function ServedFiles({
             </div>
             {actions ? (
               <div className="served-file-actions">
+                {downloadable ? (
+                  <button
+                    type="button"
+                    className="served-file-action"
+                    onClick={() => actions.download(file.id)}
+                  >
+                    Download
+                  </button>
+                ) : null}
                 {busy ? (
                   <button
                     type="button"
@@ -428,7 +448,7 @@ function ServedFiles({
                     Resume
                   </button>
                 ) : null}
-                {status !== 'complete' && status !== 'cancelled' ? (
+                {busy || resumable ? (
                   <button
                     type="button"
                     className="served-file-action"

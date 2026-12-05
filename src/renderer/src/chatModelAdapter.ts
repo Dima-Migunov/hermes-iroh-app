@@ -217,6 +217,17 @@ export function createChatModelAdapter(
         adapterCalls = toolCalls
         refreshRun = () => enqueue(REFRESH)
         let waitingOnUi = false
+        // The runtime replaces message metadata on every yield; keep the served
+        // files on later updates or the card disappears after the next token.
+        const servedFilesMetadata = (
+          extra?: RunMetadata['custom'],
+        ): { metadata?: { custom: RunMetadata['custom'] } } => {
+          const custom: Record<string, unknown> = { ...(extra ?? {}) }
+          if (files.length > 0) custom.hermesFiles = [...files]
+          return Object.keys(custom).length > 0
+            ? { metadata: { custom: custom as RunMetadata['custom'] } }
+            : {}
+        }
         while (true) {
           const event = await nextEvent()
           if (event === ABORT) {
@@ -225,24 +236,26 @@ export function createChatModelAdapter(
             yield {
               content: buildAssistantContent(content, toolCalls, runId),
               status: { type: 'incomplete', reason: 'cancelled' },
+              ...servedFilesMetadata(),
             }
             return
           }
           if (event === REFRESH) {
             // The user answered a prompt; show it now, not after the server's next frame.
             waitingOnUi = false
-            yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING }
+            yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING, ...servedFilesMetadata() }
             continue
           }
           switch (event.type) {
             case 'start':
-              yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING }
+              yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING, ...servedFilesMetadata() }
               break
             case 'delta':
               content += event.content
               yield {
                 content: buildAssistantContent(content, toolCalls, runId),
                 status: waitingOnUi ? WAITING_ON_UI : RUNNING,
+                ...servedFilesMetadata(),
               }
               break
             case 'tool':
@@ -261,7 +274,7 @@ export function createChatModelAdapter(
                   ...(event.display ? { display: event.display } : {}),
                 })
               }
-              yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING }
+              yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING, ...servedFilesMetadata() }
               break
             case 'file_ref':
               if (!files.some((file) => file.id === event.id)) {
@@ -276,9 +289,7 @@ export function createChatModelAdapter(
               yield {
                 content: buildAssistantContent(content, toolCalls, runId),
                 status: RUNNING,
-                metadata: {
-                  custom: { hermesFiles: [...files] } as RunMetadata['custom'],
-                },
+                ...servedFilesMetadata(),
               }
               break
             case 'tool_wait':
@@ -287,6 +298,7 @@ export function createChatModelAdapter(
               yield {
                 content: buildAssistantContent(content, toolCalls, runId),
                 status: WAITING_ON_UI,
+                ...servedFilesMetadata(),
               }
               break
             case 'tool_result': {
@@ -294,26 +306,28 @@ export function createChatModelAdapter(
               const call = toolCalls.find((entry) => entry.id === event.toolCallId)
               if (call && event.result !== undefined) call.result = event.result
               waitingOnUi = false
-              yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING }
+              yield { content: buildAssistantContent(content, toolCalls, runId), status: RUNNING, ...servedFilesMetadata() }
               break
             }
-            case 'done':
+            case 'done': {
+              const custom = {
+                ...(event.metadata ?? {}),
+                ...(files.length > 0 ? { hermesFiles: [...files] } : {}),
+              } as RunMetadata['custom']
               yield {
                 content: buildAssistantContent(content, toolCalls, runId),
                 status: { type: 'complete', reason: 'stop' },
-                ...(event.metadata
-                  ? {
-                      metadata: {
-                        custom: { ...event.metadata } as RunMetadata['custom'],
-                      },
-                    }
+                ...(Object.keys(custom as object).length > 0
+                  ? { metadata: { custom } }
                   : {}),
               }
               return
+            }
             case 'cancelled':
               yield {
                 content: buildAssistantContent(content, toolCalls, runId),
                 status: { type: 'incomplete', reason: 'cancelled' },
+                ...servedFilesMetadata(),
               }
               return
             case 'error':

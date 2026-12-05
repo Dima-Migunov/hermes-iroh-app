@@ -1,14 +1,20 @@
 import {
   useEffect,
+  useId,
   useRef,
   useState,
   type ClipboardEvent,
   type DragEvent,
   type RefObject,
 } from 'react'
-import type { ResponseMetadata } from '@shared/protocol'
+import type { ResponseMetadata, SlashCommand } from '@shared/protocol'
 import type { IpcApi } from '@shared/ipc'
-import { composerAction, isSubmittable } from '../composer'
+import {
+  composerAction,
+  isSubmittable,
+  matchesSlashCommand,
+  slashCommandQuery,
+} from '../composer'
 import {
   MAX_ATTACHMENT_COUNT,
   fileToAttachment,
@@ -35,6 +41,7 @@ interface ComposerProps {
   onSend: (text: string, attachments: PendingAttachment[]) => Promise<boolean>
   onStop: () => void
   attachmentSupported?: IpcApi['attachmentSupported']
+  serverCommands?: IpcApi['serverCommands']
   readClipboardImage?: IpcApi['clipboardReadImage']
   inputRef?: RefObject<HTMLTextAreaElement | null>
   inputId?: string
@@ -48,6 +55,7 @@ export function Composer({
   onSend,
   onStop,
   attachmentSupported,
+  serverCommands,
   readClipboardImage,
   inputRef,
   inputId = 'composer-input',
@@ -58,6 +66,11 @@ export function Composer({
   const [attachments, setAttachments] = useState<PendingAttachment[]>([])
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
+  const [commands, setCommands] = useState<SlashCommand[] | null>(null)
+  const [commandIndex, setCommandIndex] = useState(0)
+  const [commandMenuDismissed, setCommandMenuDismissed] = useState(false)
+  const commandsRequested = useRef(false)
+  const commandMenuId = useId()
   const fileInputRef = useRef<HTMLInputElement>(null)
   const dragDepth = useRef(0)
 
@@ -67,6 +80,34 @@ export function Composer({
     if (!draftFill) return
     setText(draftFill.text)
   }, [draftFill])
+
+  const commandQuery = slashCommandQuery(text)
+  const commandMatches =
+    commands === null || commandQuery === null
+      ? []
+      : commands.filter((command) => matchesSlashCommand(command, commandQuery))
+  const commandMenuOpen = !commandMenuDismissed && commandMatches.length > 0
+  const activeCommandIndex = commandMenuOpen
+    ? Math.min(commandIndex, commandMatches.length - 1)
+    : -1
+
+  // The catalog is fetched on the first `/` only; a failed probe leaves slash
+  // text as ordinary input until the next run.
+  useEffect(() => {
+    if (commandQuery === null || commands !== null || commandsRequested.current) return
+    commandsRequested.current = true
+    if (!serverCommands) {
+      setCommands([])
+      return
+    }
+    void serverCommands()
+      .then(setCommands)
+      .catch(() => setCommands([]))
+  }, [commandQuery, commands, serverCommands])
+
+  useEffect(() => {
+    setCommandIndex(0)
+  }, [commandQuery])
 
   const addFiles = async (files: File[]): Promise<void> => {
     let next = attachments
@@ -171,6 +212,13 @@ export function Composer({
     }
   }
 
+  const insertCommand = (command: SlashCommand): void => {
+    // Insertion never sends; the trailing space closes the menu and leaves the
+    // caret at the end of the command token.
+    setText(`/${command.name} `)
+    document.getElementById(inputId)?.focus()
+  }
+
   return (
     <form
       className={`composer${dragging ? ' composer--dragging' : ''}${
@@ -264,13 +312,85 @@ export function Composer({
         </div>
       ) : null}
       <div className="composer-field">
+        {commandMenuOpen ? (
+          <ul
+            className="composer-command-menu"
+            id={commandMenuId}
+            role="listbox"
+            aria-label="Slash commands"
+          >
+            {commandMatches.map((command, index) => (
+              <li
+                key={command.name}
+                id={`${commandMenuId}-${index}`}
+                role="option"
+                aria-selected={index === activeCommandIndex}
+                className={
+                  index === activeCommandIndex
+                    ? 'composer-command-option composer-command-option--active'
+                    : 'composer-command-option'
+                }
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => insertCommand(command)}
+              >
+                <span className="composer-command-name">/{command.name}</span>
+                {command.argsHint ? (
+                  <span className="composer-command-args">{command.argsHint}</span>
+                ) : null}
+                {command.description ? (
+                  <span className="composer-command-description">{command.description}</span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+        ) : null}
         <textarea
           ref={inputRef}
           id={inputId}
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={commandMenuOpen}
+          aria-controls={commandMenuOpen ? commandMenuId : undefined}
+          aria-activedescendant={
+            commandMenuOpen ? `${commandMenuId}-${activeCommandIndex}` : undefined
+          }
+          onChange={(event) => {
+            setText(event.target.value)
+            setCommandMenuDismissed(false)
+          }}
           onPaste={paste}
           onKeyDown={(event) => {
+            if (commandMenuOpen) {
+              const active = commandMatches[activeCommandIndex]
+              if (event.key === 'ArrowDown') {
+                event.preventDefault()
+                setCommandIndex((activeCommandIndex + 1) % commandMatches.length)
+                return
+              }
+              if (event.key === 'ArrowUp') {
+                event.preventDefault()
+                setCommandIndex(
+                  (activeCommandIndex - 1 + commandMatches.length) %
+                    commandMatches.length,
+                )
+                return
+              }
+              if ((event.key === 'Enter' && !event.shiftKey) || event.key === 'Tab') {
+                if (active) {
+                  event.preventDefault()
+                  insertCommand(active)
+                }
+                return
+              }
+              if (event.key === 'Escape') {
+                // The workspace's global cancel handler must not stop the run.
+                event.preventDefault()
+                event.stopPropagation()
+                setCommandMenuDismissed(true)
+                return
+              }
+            }
             const action = composerAction({
               key: event.key,
               shiftKey: event.shiftKey,

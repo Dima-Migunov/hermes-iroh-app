@@ -2611,6 +2611,62 @@ textarea:disabled {
   outline: none;
 }
 
+.composer-command-menu {
+  position: absolute;
+  right: -1px;
+  bottom: calc(100% + 8px);
+  left: -1px;
+  z-index: 10;
+  max-height: 280px;
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--panel-raised);
+  box-shadow: var(--shadow-popover);
+}
+
+.composer-command-option {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 10px;
+  align-items: baseline;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.composer-command-option--active {
+  background: var(--accent-soft);
+  outline: 1px solid var(--accent);
+}
+
+.composer-command-name {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--text);
+}
+
+.composer-command-args {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.composer-command-description {
+  grid-column: 1 / -1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  overflow-wrap: anywhere;
+}
+
 .composer-send-button {
   position: absolute;
   right: 8px;
@@ -2873,6 +2929,11 @@ textarea:disabled {
   .app--compact textarea {
     min-height: 44px;
     font-size: 16px;
+  }
+
+  .app--compact .composer-command-option {
+    min-height: 44px;
+    align-items: center;
   }
 
   .app--compact .composer-hint,

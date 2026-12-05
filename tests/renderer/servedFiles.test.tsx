@@ -62,6 +62,7 @@ function render(
 
 function actions(): FileActions {
   return {
+    download: vi.fn(),
     pause: vi.fn(),
     resume: vi.fn(),
     cancel: vi.fn(),
@@ -123,12 +124,40 @@ describe('MessageItem served files', () => {
     expect(html).toContain('>Resume<')
   })
 
-  it('renders a stored reference before download state arrives', () => {
+  it('renders a stored reference before download state arrives as available', () => {
     const html = render({ status: 'streaming' })
 
     expect(html).toContain('backup.tar')
-    expect(html).toContain('Preparing download…')
+    expect(html).toContain('Available')
+    expect(html).not.toContain('Preparing download')
     expect(html).toContain('served-file--pending')
+  })
+
+  it('offers a Download action until the user starts the transfer', () => {
+    const html = render({}, { 'file-1': download({ status: 'offered' }) }, actions())
+
+    expect(html).toContain('Available')
+    expect(html).toContain('>Download<')
+    expect(html).not.toContain('>Pause<')
+    expect(html).not.toContain('>Cancel<')
+    expect(html).not.toContain('progressbar')
+  })
+
+  it('shows an expired offer without download actions', () => {
+    const html = render(
+      {},
+      {
+        'file-1': download({
+          status: 'expired',
+          error: 'This offer expired. Ask the assistant to send the file again.',
+        }),
+      },
+      actions(),
+    )
+
+    expect(html).toContain('This offer expired.')
+    expect(html).not.toContain('>Download<')
+    expect(html).not.toContain('>Resume<')
   })
 
   it('renders nothing for messages without served files', () => {

@@ -18,6 +18,7 @@ export interface ChatController {
   copyText(text: string): Promise<void>
   dismissNotice(id: string): void
   trackPromptSend(sessionId: string, text: string): void
+  startDownload(fileId: string): Promise<void>
   pauseDownload(fileId: string): Promise<void>
   resumeDownload(fileId: string): Promise<void>
   cancelDownload(fileId: string): Promise<void>
@@ -203,6 +204,10 @@ export function useChatController(): ChatController {
     }
   }, [])
 
+  const startDownload = useCallback(
+    (fileId: string) => applyDownloadState(bridge.startDownload(fileId)),
+    [applyDownloadState],
+  )
   const pauseDownload = useCallback(
     (fileId: string) => applyDownloadState(bridge.pauseDownload(fileId)),
     [applyDownloadState],
@@ -240,6 +245,7 @@ export function useChatController(): ChatController {
     copyText,
     dismissNotice,
     trackPromptSend,
+    startDownload,
     pauseDownload,
     resumeDownload,
     cancelDownload,

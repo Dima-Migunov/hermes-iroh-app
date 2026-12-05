@@ -6,6 +6,7 @@ import type {
   DownloadState,
   PromptEvent,
   SessionDeletionResult,
+  SlashCommand,
   UpdaterState,
   SessionSnapshot,
   SessionSummary,
@@ -52,8 +53,10 @@ export interface IpcApi {
   respondToPrompt(input: PromptResponse): Promise<boolean>
   copyText(text: string): Promise<void>
   attachmentSupported(): Promise<boolean>
+  serverCommands(): Promise<SlashCommand[]>
   attachmentRead(sessionId: string, attachmentId: string): Promise<string>
   listDownloads(): Promise<DownloadState[]>
+  startDownload(fileId: string): Promise<DownloadState>
   pauseDownload(fileId: string): Promise<DownloadState>
   resumeDownload(fileId: string): Promise<DownloadState>
   cancelDownload(fileId: string): Promise<DownloadState>

@@ -21,6 +21,8 @@ pub struct HelloFrame {
     pub kind: &'static str,
     pub protocol: u32,
     pub features: &'static [&'static str],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<bool>,
 }
 
 impl HelloFrame {
@@ -31,15 +33,47 @@ impl HelloFrame {
             kind: Self::KIND,
             protocol: HELLO_PROTOCOL_VERSION,
             features: HELLO_FEATURES,
+            commands: None,
+        }
+    }
+
+    /// The dedicated probe that opts in to the bounded gateway command catalog.
+    pub fn requesting_commands() -> Self {
+        Self {
+            commands: Some(true),
+            ..Self::current()
         }
     }
 }
 
+/// How a slash command consumes its arguments, as advertised by the gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SlashCommandArgumentMode {
+    Options,
+    Text,
+    Mixed,
+}
+
+/// One validated entry of the gateway command catalog, exposed to the renderer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+    pub category: String,
+    pub argument_mode: Option<SlashCommandArgumentMode>,
+    pub args_hint: String,
+    pub aliases: Vec<String>,
+    pub subcommands: Vec<String>,
+}
+
 /// Capabilities the server advertises in its hello response.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerFeatures {
     pub attachments: bool,
     pub blobs_out: bool,
+    pub commands: Vec<SlashCommand>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -2226,6 +2260,15 @@ mod tests {
                 "type": "hello",
                 "protocol": 3,
                 "features": ["attachments", "generative-ui", "ui-control", "blobs-out"]
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(HelloFrame::requesting_commands()).expect("serialize"),
+            serde_json::json!({
+                "type": "hello",
+                "protocol": 3,
+                "features": ["attachments", "generative-ui", "ui-control", "blobs-out"],
+                "commands": true
             })
         );
     }

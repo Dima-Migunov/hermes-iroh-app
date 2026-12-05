@@ -95,6 +95,7 @@ const api = vi.hoisted(() => ({
   attachmentSupported: vi.fn(),
   attachmentRead: vi.fn(),
   listDownloads: vi.fn(),
+  startDownload: vi.fn(),
   pauseDownload: vi.fn(),
   resumeDownload: vi.fn(),
   cancelDownload: vi.fn(),
@@ -274,6 +275,15 @@ beforeEach(() => {
   api.onHistoryChanged.mockReturnValue(() => undefined)
   api.onNotice.mockReturnValue(() => undefined)
   api.listDownloads.mockResolvedValue([])
+  api.startDownload.mockResolvedValue({
+    id: 'file-1',
+    toolCallId: 'serve_files',
+    name: 'backup.tar',
+    mime: 'application/x-tar',
+    size: 1024,
+    bytes: 0,
+    status: 'offered',
+  })
   api.onDownloadState.mockReturnValue(() => undefined)
   api.checkForUpdate.mockResolvedValue({
     phase: 'idle',
@@ -750,6 +760,42 @@ describe('responsive app state', () => {
     expect(document.body.querySelector('[data-slot="dialog-content"]')).toBeNull()
     expect(runtimeCancelRun).not.toHaveBeenCalled()
     expect(api.cancelPrompt).not.toHaveBeenCalled()
+  })
+
+  it('waits for a Download click before starting a served file', async () => {
+    const element = await mount()
+    type(element, 'send me the backup')
+    await pressEnter(element)
+    await flushRuntime()
+
+    await act(async () => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+      promptListener?.({
+        type: 'file_ref',
+        requestId: 'request-a',
+        sessionId: session.id,
+        id: 'file-1',
+        toolCallId: 'serve_files',
+        name: 'backup.tar',
+        mime: 'application/x-tar',
+        size: 1024,
+      })
+    })
+    await flushRuntime()
+
+    const download = [...element.querySelectorAll<HTMLButtonElement>('button')].find(
+      (button) => button.textContent === 'Download',
+    )
+    expect(download).toBeDefined()
+    expect(element.textContent).toContain('Available')
+    expect(api.startDownload).not.toHaveBeenCalled()
+    expect(api.cancelPrompt).not.toHaveBeenCalled()
+
+    await act(async () => {
+      download?.click()
+      await Promise.resolve()
+    })
+    expect(api.startDownload).toHaveBeenCalledWith('file-1')
   })
 
   it('shows a rejected submission banner only while the connection is down', async () => {

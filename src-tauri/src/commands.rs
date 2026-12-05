@@ -18,7 +18,7 @@ use crate::errors::{AppError, ErrorCode};
 use crate::prompt::PromptSubmission;
 use crate::protocol::{
     AppNotice, AttachmentPayload, ClientConfig, ConnectionStatus, PromptSubmissionResult,
-    SessionDeletionResult, SessionSnapshot, SessionSummary, UiResponseType,
+    SessionDeletionResult, SessionSnapshot, SessionSummary, SlashCommand, UiResponseType,
 };
 use crate::state::AppState;
 use crate::storage::config::normalize_config;
@@ -628,6 +628,15 @@ pub async fn attachment_supported(
 }
 
 #[tauri::command]
+pub async fn commands_catalog(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<SlashCommand>, AppError> {
+    ensure_main_window(&window)?;
+    state.client.server_commands().await
+}
+
+#[tauri::command]
 pub async fn attachment_read(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -651,6 +660,17 @@ pub async fn downloads_list(
 ) -> Result<Vec<DownloadState>, AppError> {
     ensure_main_window(&window)?;
     Ok(state.downloads.list())
+}
+
+#[tauri::command]
+pub async fn download_start(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<DownloadState, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    state.downloads.start(&file_id)
 }
 
 #[tauri::command]
@@ -973,8 +993,10 @@ mod tests {
         assert!(handlers.contains("commands::prompt_respond"));
         assert!(handlers.contains("commands::sessions_delete"));
         assert!(handlers.contains("commands::attachment_supported"));
+        assert!(handlers.contains("commands::commands_catalog"));
         assert!(handlers.contains("commands::attachment_read"));
         assert!(handlers.contains("commands::downloads_list"));
+        assert!(handlers.contains("commands::download_start"));
         assert!(handlers.contains("commands::download_pause"));
         assert!(handlers.contains("commands::download_resume"));
         assert!(handlers.contains("commands::download_cancel"));
@@ -985,7 +1007,7 @@ mod tests {
         assert!(handlers.contains("commands::updater_install"));
         assert!(handlers.contains("commands::updater_restart"));
         assert!(handlers.contains("commands::updater_open_release_page"));
-        assert_eq!(handlers.matches("commands::").count(), 31);
+        assert_eq!(handlers.matches("commands::").count(), 33);
         assert!(source.contains("is_session_busy(&session_id)"));
         assert!(source.contains("cancel_prompt(session_id.as_deref())"));
     }

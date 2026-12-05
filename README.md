@@ -278,7 +278,7 @@ src-tauri/src/       Rust backend:
   sessions.rs        session and transcript store
   attachments.rs     shared attachment limits, payload validation, and clipboard PNG encoding
   storage/           atomic files, key, config, history, attachment sidecar and byte stores
-  commands.rs        the 25 registered commands and their validation
+  commands.rs        the 33 registered commands and their validation
   events.rs          prompt, connection, history, and notice events
   state.rs, lib.rs   application wiring, window, menu, and shutdown
 src-tauri/gen/android/
@@ -286,13 +286,16 @@ src-tauri/gen/android/
 src-tauri/tests/     Rust unit and integration tests, plus the legacy data fixture
 ```
 
-The 25 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
+The 33 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
 `connection_connect`, `connection_disconnect`, `sessions_list`, `sessions_create`,
 `sessions_activate`, `sessions_get`, `sessions_get_active`, `sessions_rename`, `sessions_delete`,
 `prompt_send`, `prompt_cancel`, `prompt_respond`, `clipboard_write`, `attachment_supported`,
-`attachment_read`, `clipboard_read_image`, `notices_get`, `updater_check`, `updater_install`,
-`updater_restart`, and `updater_open_release_page`. The attachment commands only probe capability, read a
-stored image, or read a PNG clipboard image; none accepts a filesystem path.
+`commands_catalog`, `attachment_read`, `downloads_list`, `download_start`, `download_pause`,
+`download_resume`, `download_cancel`, `download_open`, `download_save_as`, `clipboard_read_image`,
+`notices_get`, `updater_check`, `updater_install`, `updater_restart`, and
+`updater_open_release_page`. The attachment commands only probe capability, read a stored image,
+or read a PNG clipboard image; none accepts a filesystem path. `commands_catalog` returns the
+bounded slash-command catalog; it never carries filesystem paths or tickets.
 
 On desktop, the window is 1180×780 with a 360×600 minimum and the background `#101418`. It
 stays hidden until the page finishes loading. The native title follows the connection state,
@@ -553,7 +556,7 @@ previous in-memory state and leaves the transcript intact.
 - The only bridge is one frozen typed object (`src/renderer/src/bridge.ts`) over Tauri
   `invoke`/`listen`. It contains only the documented operations; there is no generic command
   surface, and `window.__TAURI__` is not exposed (`withGlobalTauri: false`).
-- The backend registers exactly 25 commands, checks that the caller is the `main` window, and
+- The backend registers exactly 33 commands, checks that the caller is the `main` window, and
   validates every payload and its length before touching keys, configuration, storage, or the
   network. Invalid requests fail without side effects.
 - Only locally packaged renderer content is loaded. The production CSP disallows remote scripts
@@ -594,8 +597,18 @@ line and finishes its write side; a protocol-3 server replies with the second li
 
 ```json
 {"type":"hello","protocol":3}
-{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"]}
+{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","blobs-out"]}
+{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","blobs-out"],"commands":true}
+{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"model","description":"Switch the active model","category":"core","argument_mode":"options","args_hint":"<model>","aliases":["m"]}]}
 ```
+
+Adding `"commands":true` requests the bounded gateway command catalog on a dedicated probe; the
+composer sends it lazily on the first `/`, so text-only prompts and non-slash drafts never ask for
+a catalog. The response caps the list at 200 entries and may omit `commands` entirely; an absent
+or empty array means no catalog, and the composer leaves slash text as ordinary input. The
+client drops invalid entries and caches the catalog per configured target until the configuration
+changes or the app restarts. A failed catalog probe leaves the menu unavailable without affecting
+prompts or reports of an old server.
 
 Only an `error` with `invalid_prompt` means “server too old”. `unauthorized`, `rate_limited`,
 timeouts, and transport failures surface as those failures. The result is cached for the

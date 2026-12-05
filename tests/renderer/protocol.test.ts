@@ -15,7 +15,11 @@ describe('shared protocol types', () => {
   it('exposes the ALPN-2 and hello protocol-3 constants', () => {
     expect(ALPN_PROTOCOL).toBe('iroh-channel/2')
     expect(HELLO_PROTOCOL_VERSION).toBe(3)
-    expectTypeOf<HelloFrame>().toEqualTypeOf<{ type: 'hello'; protocol: 3 }>()
+    expectTypeOf<HelloFrame>().toEqualTypeOf<{
+      type: 'hello'
+      protocol: 3
+      commands?: true
+    }>()
   })
 
   it('models optional UI tool metadata', () => {

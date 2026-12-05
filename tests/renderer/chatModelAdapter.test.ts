@@ -120,6 +120,7 @@ describe('createChatModelAdapter', () => {
       mime: 'application/x-tar',
       size: 4096,
     })
+    bridge.emit({ requestId: 'request-1', type: 'delta', content: 'sent' })
     bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
 
     const updates = await updatesPromise
@@ -127,6 +128,18 @@ describe('createChatModelAdapter', () => {
       (update) => update.metadata?.custom?.hermesFiles !== undefined,
     )
     expect(fileUpdate?.metadata?.custom).toEqual({
+      hermesFiles: [
+        {
+          id: 'file-1',
+          toolCallId: 'call-1',
+          name: 'backup.tar',
+          mime: 'application/x-tar',
+          size: 4096,
+        },
+      ],
+    })
+    // Later text and the terminal frame must keep the card, not clear it.
+    expect(updates[updates.length - 1].metadata?.custom).toEqual({
       hermesFiles: [
         {
           id: 'file-1',
