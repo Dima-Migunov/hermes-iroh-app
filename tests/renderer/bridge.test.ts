@@ -34,6 +34,7 @@ const DOCUMENTED_MEMBERS = [
   'installUpdate',
   'listDownloads',
   'listSessions',
+  'modelsCatalog',
   'onConnectionStatus',
   'onDownloadState',
   'onHistoryChanged',
@@ -50,6 +51,7 @@ const DOCUMENTED_MEMBERS = [
   'resumeDownload',
   'saveConfig',
   'saveDownloadAs',
+  'selectModel',
   'sendPrompt',
   'serverCommands',
   'startDownload',
@@ -97,6 +99,32 @@ describe('renderer bridge', () => {
     await expect(bridge.renameSession('', 'Title')).rejects.toBeInstanceOf(TypeError)
     await expect(bridge.renameSession('session-1', '   ')).rejects.toBeInstanceOf(TypeError)
     await expect(bridge.deleteSession('')).rejects.toBeInstanceOf(TypeError)
+    expect(vi.mocked(invoke)).not.toHaveBeenCalled()
+  })
+
+  it('dispatches model catalog reads and selections with validated arguments', async () => {
+    vi.mocked(invoke).mockResolvedValue({})
+
+    await bridge.modelsCatalog('session-1')
+    await bridge.selectModel('session-1', 'gpt-5.1', 'openai')
+
+    expect(vi.mocked(invoke)).toHaveBeenNthCalledWith(1, 'models_catalog', {
+      sessionId: 'session-1',
+    })
+    expect(vi.mocked(invoke)).toHaveBeenNthCalledWith(2, 'model_select', {
+      sessionId: 'session-1',
+      model: 'gpt-5.1',
+      provider: 'openai',
+    })
+  })
+
+  it('rejects empty model catalog and selection arguments before dispatch', async () => {
+    vi.mocked(invoke).mockClear()
+
+    await expect(bridge.modelsCatalog('')).rejects.toBeInstanceOf(TypeError)
+    await expect(bridge.selectModel('', 'gpt-5.1', 'openai')).rejects.toBeInstanceOf(TypeError)
+    await expect(bridge.selectModel('session-1', '', 'openai')).rejects.toBeInstanceOf(TypeError)
+    await expect(bridge.selectModel('session-1', 'gpt-5.1', '')).rejects.toBeInstanceOf(TypeError)
     expect(vi.mocked(invoke)).not.toHaveBeenCalled()
   })
 

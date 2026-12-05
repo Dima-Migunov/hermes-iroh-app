@@ -68,11 +68,42 @@ pub struct SlashCommand {
     pub subcommands: Vec<String>,
 }
 
+/// Model catalog bounds mirrored from the channel contract.
+pub const MAX_MODEL_PROVIDERS: usize = 100;
+pub const MAX_MODELS_PER_PROVIDER: usize = 500;
+pub const MAX_MODEL_IDS: usize = 5000;
+pub const MAX_MODEL_PROVIDER_SLUG_CHARS: usize = 128;
+pub const MAX_MODEL_PROVIDER_NAME_CHARS: usize = 200;
+pub const MAX_MODEL_ID_CHARS: usize = 256;
+pub const MAX_MODEL_CURRENT_CHARS: usize = 256;
+pub const MAX_MODEL_TOTAL: u64 = 1_000_000;
+
+/// One provider row of the gateway model catalog, exposed to the renderer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProvider {
+    pub slug: String,
+    pub name: String,
+    pub models: Vec<String>,
+    pub total_models: u64,
+    pub is_current: bool,
+}
+
+/// The gateway's bounded model catalog for one session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalog {
+    pub providers: Vec<ModelProvider>,
+    pub current_model: String,
+    pub current_provider: String,
+}
+
 /// Capabilities the server advertises in its hello response.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerFeatures {
     pub attachments: bool,
     pub blobs_out: bool,
+    pub models: bool,
     pub commands: Vec<SlashCommand>,
 }
 
@@ -794,6 +825,119 @@ pub fn serialize_attachment_frames(attachments: &[AttachmentPayload]) -> String 
     }
 
     frames
+}
+
+#[derive(Serialize)]
+struct ClientModelsFrame<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    session_id: &'a str,
+}
+
+/// One read-only model catalog request line for the active session.
+pub fn serialize_models_request(session_id: &str) -> String {
+    let frame = ClientModelsFrame {
+        kind: "models",
+        session_id,
+    };
+    format!(
+        "{}\n",
+        serde_json::to_string(&frame).expect("the models frame is serializable")
+    )
+}
+
+fn bounded_model_current(value: Option<&Value>) -> String {
+    value
+        .and_then(Value::as_str)
+        .map(|text| text.chars().take(MAX_MODEL_CURRENT_CHARS).collect())
+        .unwrap_or_default()
+}
+
+fn parse_model_provider(value: &Value) -> Option<ModelProvider> {
+    let record = value.as_object()?;
+    let slug = record.get("slug")?.as_str()?;
+    let slug_length = slug.chars().count();
+    if slug_length == 0 || slug_length > MAX_MODEL_PROVIDER_SLUG_CHARS {
+        return None;
+    }
+    let name = record.get("name")?.as_str()?;
+    if name.chars().count() > MAX_MODEL_PROVIDER_NAME_CHARS {
+        return None;
+    }
+    let models = record.get("models")?.as_array()?;
+    let total_models = record.get("total_models")?.as_u64()?;
+    if total_models > MAX_MODEL_TOTAL {
+        return None;
+    }
+    let is_current = record.get("is_current")?.as_bool()?;
+    let models = models
+        .iter()
+        .filter_map(|model| {
+            let id = model.as_str()?;
+            let length = id.chars().count();
+            (1..=MAX_MODEL_ID_CHARS)
+                .contains(&length)
+                .then(|| id.to_owned())
+        })
+        .collect();
+    Some(ModelProvider {
+        slug: slug.to_owned(),
+        name: name.to_owned(),
+        models,
+        total_models,
+        is_current,
+    })
+}
+
+/// Validates a `models` response line, dropping invalid providers and trimming
+/// counts so a malformed or hostile server cannot force unbounded allocation.
+pub fn parse_model_catalog(line: &str) -> Result<ModelCatalog, crate::errors::AppError> {
+    use crate::errors::AppError;
+    use crate::errors::ErrorCode;
+
+    let response: Value = serde_json::from_str(line)
+        .map_err(|_| AppError::protocol("The server returned an invalid model catalog."))?;
+    match response.get("type").and_then(Value::as_str) {
+        Some("models") => {}
+        Some("error") => {
+            let message = response
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("The server could not provide a model catalog.");
+            return Err(AppError::new(ErrorCode::Server, message));
+        }
+        _ => {
+            return Err(AppError::protocol(
+                "The server returned an invalid model catalog.",
+            ))
+        }
+    }
+    let rows = response
+        .get("providers")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AppError::protocol("The server returned an invalid model catalog."))?;
+
+    let mut providers = Vec::new();
+    let mut remaining = MAX_MODEL_IDS;
+    for row in rows {
+        if providers.len() >= MAX_MODEL_PROVIDERS || remaining == 0 {
+            break;
+        }
+        let Some(mut provider) = parse_model_provider(row) else {
+            continue;
+        };
+        provider
+            .models
+            .truncate(MAX_MODELS_PER_PROVIDER.min(remaining));
+        remaining -= provider.models.len();
+        providers.push(provider);
+    }
+
+    Ok(ModelCatalog {
+        providers,
+        current_model: bounded_model_current(response.get("current_model")),
+        current_provider: bounded_model_current(response.get("current_provider")),
+    })
 }
 
 fn tool_call_id(record: &serde_json::Map<String, Value>) -> Option<String> {
@@ -2302,6 +2446,128 @@ mod tests {
                 "commands": true
             })
         );
+    }
+
+    #[test]
+    fn serializes_the_models_request_as_one_bounded_frame() {
+        assert_eq!(
+            serialize_models_request("session-1"),
+            "{\"type\":\"models\",\"session_id\":\"session-1\"}\n"
+        );
+    }
+
+    #[test]
+    fn parses_and_bounds_the_model_catalog() {
+        let line = serde_json::json!({
+            "type": "models",
+            "providers": [
+                {
+                    "slug": "openai",
+                    "name": "OpenAI",
+                    "models": ["gpt-5.1", "", "x".repeat(MAX_MODEL_ID_CHARS + 1)],
+                    "total_models": 2,
+                    "is_current": true,
+                    "base_url": "https://secret.example",
+                    "api_key": "secret"
+                },
+                {
+                    "slug": "",
+                    "name": "Empty slug",
+                    "models": [],
+                    "total_models": 0,
+                    "is_current": false
+                },
+                {
+                    "slug": "anthropic",
+                    "name": "Anthropic",
+                    "models": ["claude-sonnet"],
+                    "total_models": 1,
+                    "is_current": false
+                }
+            ],
+            "current_model": "gpt-5.1",
+            "current_provider": "openai",
+            "unknown": true
+        })
+        .to_string();
+
+        let catalog = parse_model_catalog(&line).expect("catalog");
+        assert_eq!(catalog.providers.len(), 2);
+        assert_eq!(catalog.providers[0].slug, "openai");
+        assert_eq!(catalog.providers[0].models, vec!["gpt-5.1".to_owned()]);
+        assert_eq!(catalog.providers[0].total_models, 2);
+        assert!(catalog.providers[0].is_current);
+        assert_eq!(catalog.current_model, "gpt-5.1");
+        assert_eq!(catalog.current_provider, "openai");
+        assert_eq!(
+            serde_json::to_value(&catalog).expect("serialize")["providers"][0].get("base_url"),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_a_wrong_model_catalog_type_and_surfaces_server_errors() {
+        assert_eq!(
+            parse_model_catalog(r#"{"type":"start","session_id":"s"}"#)
+                .expect_err("wrong type")
+                .code,
+            ErrorCode::Protocol
+        );
+        assert_eq!(
+            parse_model_catalog(r#"{"type":"models"}"#)
+                .expect_err("missing providers")
+                .code,
+            ErrorCode::Protocol
+        );
+        let error = parse_model_catalog(
+            r#"{"type":"error","code":"model_catalog_unavailable","message":"no catalog"}"#,
+        )
+        .expect_err("server error");
+        assert_eq!(error.code, ErrorCode::Server);
+        assert_eq!(error.message, "no catalog");
+    }
+
+    #[test]
+    fn trims_oversized_model_catalogs_in_provider_order() {
+        let providers: Vec<Value> = (0..MAX_MODEL_PROVIDERS + 2)
+            .map(|index| {
+                serde_json::json!({
+                    "slug": format!("provider-{index}"),
+                    "name": "",
+                    "models": vec!["model"; MAX_MODELS_PER_PROVIDER + 1],
+                    "total_models": MAX_MODEL_TOTAL,
+                    "is_current": false
+                })
+            })
+            .collect();
+        let line = serde_json::json!({
+            "type": "models",
+            "providers": providers,
+            "current_model": "x".repeat(MAX_MODEL_CURRENT_CHARS + 1),
+            "current_provider": ""
+        })
+        .to_string();
+
+        let catalog = parse_model_catalog(&line).expect("bounded catalog");
+        // The total model cap is reached before the provider cap.
+        assert_eq!(
+            catalog.providers.len(),
+            MAX_MODEL_IDS / MAX_MODELS_PER_PROVIDER
+        );
+        assert_eq!(catalog.providers[0].models.len(), MAX_MODELS_PER_PROVIDER);
+        assert_eq!(
+            catalog
+                .providers
+                .iter()
+                .map(|provider| provider.models.len())
+                .sum::<usize>(),
+            MAX_MODEL_IDS
+        );
+        assert_eq!(
+            catalog.current_model.chars().count(),
+            MAX_MODEL_CURRENT_CHARS
+        );
+        assert_eq!(catalog.providers[0].slug, "provider-0");
     }
 
     #[test]

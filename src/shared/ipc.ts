@@ -4,6 +4,7 @@ import type {
   ClientConfig,
   ConnectionStatus,
   DownloadState,
+  ModelCatalog,
   PromptEvent,
   SessionDeletionResult,
   SlashCommand,
@@ -54,6 +55,8 @@ export interface IpcApi {
   copyText(text: string): Promise<void>
   attachmentSupported(): Promise<boolean>
   serverCommands(): Promise<SlashCommand[]>
+  modelsCatalog(sessionId: string): Promise<ModelCatalog>
+  selectModel(sessionId: string, model: string, provider: string): Promise<string>
   attachmentRead(sessionId: string, attachmentId: string): Promise<string>
   listDownloads(): Promise<DownloadState[]>
   startDownload(fileId: string): Promise<DownloadState>

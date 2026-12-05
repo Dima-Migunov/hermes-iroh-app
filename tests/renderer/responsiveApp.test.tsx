@@ -94,6 +94,8 @@ const api = vi.hoisted(() => ({
   respondToPrompt: vi.fn(),
   attachmentSupported: vi.fn(),
   attachmentRead: vi.fn(),
+  modelsCatalog: vi.fn(),
+  selectModel: vi.fn(),
   listDownloads: vi.fn(),
   startDownload: vi.fn(),
   pauseDownload: vi.fn(),
@@ -249,6 +251,20 @@ beforeEach(() => {
   api.listSessions.mockResolvedValue([session, secondSession])
   api.getActiveSession.mockResolvedValue(snapshot())
   api.getNotices.mockResolvedValue([])
+  api.modelsCatalog.mockResolvedValue({
+    providers: [
+      {
+        slug: 'test',
+        name: 'Test',
+        models: ['hermes-test'],
+        totalModels: 1,
+        isCurrent: true,
+      },
+    ],
+    currentModel: 'hermes-test',
+    currentProvider: 'test',
+  })
+  api.selectModel.mockResolvedValue('')
   api.sendPrompt.mockResolvedValue({ requestId: 'request-a' })
   api.respondToPrompt.mockResolvedValue(true)
   api.attachmentSupported.mockResolvedValue(true)

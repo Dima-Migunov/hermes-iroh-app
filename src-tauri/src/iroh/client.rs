@@ -13,10 +13,10 @@ use crate::errors::{map_iroh_error_with, AppError, ErrorCode};
 use crate::iroh::bindings::endpoint_builder;
 use crate::line_decoder::LineDecoder;
 use crate::protocol::{
-    parse_server_frame, serialize_attachment_frames, serialize_prompt, serialize_ui_response,
-    AttachmentPayload, ClientConfig, ConnectionState, ConnectionStatus, HelloFrame, PromptEvent,
-    PromptStateMachine, ServerFeatures, SlashCommand, SlashCommandArgumentMode, UiResponseFrame,
-    HELLO_PROTOCOL_VERSION,
+    parse_model_catalog, parse_server_frame, serialize_attachment_frames, serialize_models_request,
+    serialize_prompt, serialize_ui_response, AttachmentPayload, ClientConfig, ConnectionState,
+    ConnectionStatus, HelloFrame, ModelCatalog, PromptEvent, PromptStateMachine, ServerFeatures,
+    SlashCommand, SlashCommandArgumentMode, UiResponseFrame, HELLO_PROTOCOL_VERSION,
 };
 use crate::targets::resolve_address;
 
@@ -177,6 +177,7 @@ fn parse_server_features_response(line: &str) -> Result<ServerFeatures, AppError
             Ok(ServerFeatures {
                 attachments: has("attachments"),
                 blobs_out: has("blobs-out"),
+                models: has("models"),
                 commands: parse_command_catalog(response.get("commands")),
             })
         }
@@ -404,6 +405,67 @@ impl IrohClient {
             .map(|features| features.commands)?;
         *catalog = Some((config, commands.clone()));
         Ok(commands)
+    }
+
+    /// Reads the gateway's model catalog for one session. The catalog is only
+    /// requested when the fresh hello advertises `models`, so an old server never
+    /// receives an unknown frame and the renderer can hide the control.
+    pub async fn server_models(&self, session_id: &str) -> Result<ModelCatalog, AppError> {
+        let features = self.negotiate_features().await?;
+        if !features.models {
+            return Err(AppError::not_found(
+                "The server does not provide a model catalog.",
+            ));
+        }
+
+        let cancel = CancellationToken::new();
+        let (mut send, mut recv) = match self.open_with_reconnect(&cancel).await {
+            Ok(streams) => streams,
+            Err(OpenError::Cancelled) => {
+                return Err(AppError::internal(
+                    "The model catalog request was cancelled.",
+                ));
+            }
+            Err(OpenError::Failed(error)) => return Err(error),
+        };
+
+        let request = serialize_models_request(session_id);
+        if let Err(error) = send.write_all(request.as_bytes()).await {
+            let _ = recv.stop(0u32.into());
+            return Err(map_iroh_error_with(&error, true));
+        }
+        let _ = send.finish();
+
+        let mut decoder = LineDecoder::new();
+        let mut buffer = [0u8; READ_CHUNK_BYTES];
+        let result = loop {
+            match tokio::time::timeout(self.connect_timeout, recv.read(&mut buffer)).await {
+                Ok(Ok(Some(size))) => {
+                    let lines = match decoder.push(&buffer[..size]) {
+                        Ok(lines) => lines,
+                        Err(error) => break Err(error),
+                    };
+                    if let Some(line) = lines.into_iter().next() {
+                        break parse_model_catalog(&line);
+                    }
+                }
+                Ok(Ok(None)) => {
+                    break Err(AppError::new(
+                        ErrorCode::ConnectionClosed,
+                        "The server closed the connection during the model catalog request.",
+                    ));
+                }
+                Ok(Err(error)) => break Err(map_iroh_error_with(&error, true)),
+                Err(_) => {
+                    break Err(AppError::new(
+                        ErrorCode::Timeout,
+                        "The server did not return the model catalog in time.",
+                    ));
+                }
+            }
+        };
+        let _ = recv.stop(0u32.into());
+        result
     }
 
     /// Sends this client's protocol-3 hello and returns the server's features.
@@ -1438,6 +1500,155 @@ mod tests {
 
         client.close().await;
         server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetches_the_model_catalog_for_a_session() {
+        let (server, ticket) = start_mock_server(|connection, mut send, mut recv| async move {
+            assert_eq!(
+                read_prompt_line(&mut recv).await,
+                "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
+            );
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "hello",
+                    "protocol": 3,
+                    "features": ["attachments", "models"]
+                }),
+            )
+            .await;
+            let _ = send.finish();
+
+            let Ok((mut catalog_send, mut catalog_recv)) = connection.accept_bi().await else {
+                return;
+            };
+            assert_eq!(
+                read_prompt_line(&mut catalog_recv).await,
+                "{\"type\":\"models\",\"session_id\":\"session-1\"}\n"
+            );
+            write_line(
+                &mut catalog_send,
+                serde_json::json!({
+                    "type": "models",
+                    "providers": [{
+                        "slug": "openai",
+                        "name": "OpenAI",
+                        "models": ["gpt-5.1", "gpt-5.1-mini"],
+                        "total_models": 2,
+                        "is_current": true
+                    }],
+                    "current_model": "gpt-5.1",
+                    "current_provider": "openai"
+                }),
+            )
+            .await;
+            let _ = catalog_send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        let catalog = client.server_models("session-1").await.expect("catalog");
+        assert_eq!(catalog.providers.len(), 1);
+        assert_eq!(catalog.providers[0].slug, "openai");
+        assert_eq!(catalog.providers[0].models, vec!["gpt-5.1", "gpt-5.1-mini"]);
+        assert_eq!(catalog.current_model, "gpt-5.1");
+        assert_eq!(catalog.current_provider, "openai");
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leaves_the_model_catalog_unavailable_on_an_old_server() {
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "hello",
+                    "protocol": 3,
+                    "features": ["attachments"]
+                }),
+            )
+            .await;
+            let _ = send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        let error = client
+            .server_models("session-1")
+            .await
+            .expect_err("old server");
+        assert_eq!(error.code, ErrorCode::NotFound);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_a_malformed_model_catalog_line() {
+        let (server, ticket) = start_mock_server(|connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "hello",
+                    "protocol": 3,
+                    "features": ["models"]
+                }),
+            )
+            .await;
+            let _ = send.finish();
+
+            let Ok((mut catalog_send, mut catalog_recv)) = connection.accept_bi().await else {
+                return;
+            };
+            let _ = read_prompt_line(&mut catalog_recv).await;
+            catalog_send.write_all(b"not-json\n").await.expect("write");
+            let _ = catalog_send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        let error = client
+            .server_models("session-1")
+            .await
+            .expect_err("malformed catalog");
+        assert_eq!(error.code, ErrorCode::Protocol);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reports_a_connection_failure_for_the_model_catalog() {
+        let unreachable =
+            EndpointTicket::new(iroh::EndpointAddr::new(SecretKey::generate().public()))
+                .to_string();
+        let config = ClientConfig {
+            server_ticket: Some(unreachable),
+            server_node_id: None,
+            relay_url: None,
+        };
+        let client = IrohClient::new(
+            SecretKey::generate(),
+            Arc::new(move || config.clone()),
+            None,
+            Some(Duration::from_millis(200)),
+        );
+
+        let error = client
+            .server_models("session-1")
+            .await
+            .expect_err("unreachable server");
+        assert!(matches!(
+            error.code,
+            ErrorCode::Network | ErrorCode::Timeout | ErrorCode::ConnectionRefused
+        ));
+
+        client.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

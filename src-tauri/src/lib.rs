@@ -80,6 +80,8 @@ pub fn run() {
             commands::clipboard_write,
             commands::attachment_supported,
             commands::commands_catalog,
+            commands::models_catalog,
+            commands::model_select,
             commands::attachment_read,
             commands::downloads_list,
             commands::download_start,

@@ -297,6 +297,73 @@ impl PromptCoordinator {
         Ok(result)
     }
 
+    /// Runs `/model <model> --provider <slug>` through the normal prompt stream
+    /// without touching the transcript or prompt events, and returns the
+    /// gateway's reply text only when the turn completes successfully.
+    pub async fn select_model(
+        &self,
+        session_id: &str,
+        model: &str,
+        provider: &str,
+    ) -> Result<String, AppError> {
+        if session_id.is_empty() {
+            return Err(AppError::configuration(
+                "A session must be selected before switching models.",
+            ));
+        }
+        if self.is_session_busy(session_id).await {
+            return Err(AppError::new(
+                ErrorCode::Busy,
+                "A response is already in progress for this session.",
+            ));
+        }
+
+        #[derive(Default)]
+        struct ControlReply {
+            text: String,
+            error: Option<AppError>,
+            done: bool,
+        }
+
+        let reply = Arc::new(std::sync::Mutex::new(ControlReply::default()));
+        let emit_reply = Arc::clone(&reply);
+        let request = PromptStreamRequest {
+            request_id: (self.id_factory)(),
+            session_id: session_id.to_owned(),
+            text: format!("/model {model} --provider {provider}"),
+            attachments: Vec::new(),
+            emit: Arc::new(move |event| {
+                let mut reply = emit_reply
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match event {
+                    PromptEvent::Delta { content, .. } => reply.text.push_str(&content),
+                    PromptEvent::Done { .. } => reply.done = true,
+                    PromptEvent::Error { code, message, .. } => {
+                        reply.error = Some(AppError::new(code, message));
+                    }
+                    _ => {}
+                }
+            }),
+            cancel: CancellationToken::new(),
+            control: tokio::sync::mpsc::unbounded_channel().1,
+        };
+        self.client.stream_prompt(request).await;
+
+        let reply = reply
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(error) = reply.error.clone() {
+            return Err(error);
+        }
+        if !reply.done {
+            return Err(AppError::internal(
+                "The model switch ended without a terminal response from the server.",
+            ));
+        }
+        Ok(reply.text.clone())
+    }
+
     /// Cancels the request for `session_id`, or every request when no target is given.
     /// Each cancelled session slot is released before its run task finishes winding down.
     pub async fn cancel_prompt(&self, session_id: Option<&str>) -> bool {
@@ -1071,6 +1138,7 @@ pub mod tests {
                 Ok(ServerFeatures {
                     attachments,
                     blobs_out: attachments,
+                    models: false,
                     commands: Vec::new(),
                 })
             })
@@ -1226,6 +1294,83 @@ pub mod tests {
 
         harness.coordinator.cancel_prompt(None).await;
         harness.wait_until_idle().await;
+        let _ = std::fs::remove_dir_all(&harness.directory);
+    }
+
+    #[tokio::test]
+    async fn runs_a_model_switch_without_touching_the_transcript_or_events() {
+        let handler: TransportFn = Arc::new(|request| {
+            assert_eq!(request.text, "/model gpt-5.1 --provider openai");
+            assert!(request.attachments.is_empty());
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::Delta {
+                    request_id: request.request_id.clone(),
+                    content: "Model switched to gpt-5.1.".to_owned(),
+                });
+                (request.emit)(PromptEvent::Done {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    metadata: None,
+                });
+            })
+        });
+        let harness = Harness::new(handler).await;
+
+        let reply = harness
+            .coordinator
+            .select_model(&harness.session_id, "gpt-5.1", "openai")
+            .await
+            .expect("model switch");
+        assert_eq!(reply, "Model switched to gpt-5.1.");
+        assert!(harness.sink.events().is_empty());
+        let snapshot = harness
+            .sessions
+            .get_snapshot(&harness.session_id)
+            .await
+            .expect("snapshot");
+        assert!(snapshot.messages.is_empty());
+        assert!(!harness.coordinator.is_busy().await);
+
+        let _ = std::fs::remove_dir_all(&harness.directory);
+    }
+
+    #[tokio::test]
+    async fn returns_a_model_switch_terminal_error_without_persisting() {
+        let handler: TransportFn = Arc::new(|request| {
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::Error {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    code: ErrorCode::Server,
+                    message: "Unknown model.".to_owned(),
+                });
+            })
+        });
+        let harness = Harness::new(handler).await;
+
+        let error = harness
+            .coordinator
+            .select_model(&harness.session_id, "unknown", "openai")
+            .await
+            .expect_err("rejected switch");
+        assert_eq!(error.code, ErrorCode::Server);
+        assert_eq!(error.message, "Unknown model.");
+        assert!(harness.sink.events().is_empty());
+        let snapshot = harness
+            .sessions
+            .get_snapshot(&harness.session_id)
+            .await
+            .expect("snapshot");
+        assert!(snapshot.messages.is_empty());
+
         let _ = std::fs::remove_dir_all(&harness.directory);
     }
 

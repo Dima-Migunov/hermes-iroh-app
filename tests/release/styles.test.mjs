@@ -61,6 +61,49 @@ describe('composer command menu', () => {
       /\.app--compact \.composer-command-option\s*\{[^}]*min-height:\s*44px/,
     )
   })
+
+  it('keeps name, argument hint, and description on one horizontally scrolling line', () => {
+    const menu = cssRule('.composer-command-menu')
+    expect(menu).toMatch(/overflow-x:\s*auto/)
+
+    const option = cssRule('.composer-command-option')
+    expect(option).toMatch(/display:\s*flex/)
+    expect(option).not.toContain('grid')
+
+    const description = cssRule('.composer-command-description')
+    expect(description).toMatch(/flex:\s*1 1 auto/)
+    expect(description).toMatch(/white-space:\s*nowrap/)
+    expect(description).not.toMatch(/text-overflow|overflow-wrap|overflow:\s*hidden/)
+  })
+})
+
+describe('model picker', () => {
+  it('styles the composer model control and picker states', () => {
+    const button = cssRule('.composer-model-button')
+    expect(button).toMatch(/border:\s*0/)
+    expect(button).toMatch(/background:\s*transparent/)
+    expect(button).toMatch(/font:\s*inherit/)
+
+    const dialog = cssRule('.model-picker-dialog')
+    expect(dialog).toMatch(/max-width:\s*min\(560px/)
+
+    expect(cssRule('.model-picker-error')).toMatch(/var\(--danger\)/)
+    expect(cssRule('.model-picker-empty')).toMatch(/color:\s*var\(--text-muted\)/)
+  })
+
+  it('uses a full-surface compact picker with touch-sized rows', () => {
+    const block = compactBlock()
+
+    expect(block).toMatch(
+      /\.model-picker-dialog\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%/,
+    )
+    expect(block).toMatch(
+      /\.model-picker-dialog \[data-slot='command-item'\]\s*\{[^}]*min-height:\s*44px/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.composer-model-button\s*\{[^}]*min-height:\s*44px/,
+    )
+  })
 })
 
 describe('compact session rows', () => {

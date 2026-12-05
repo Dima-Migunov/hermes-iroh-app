@@ -60,6 +60,22 @@ export interface HelloResponseFrame {
   commands?: SlashCommand[]
 }
 
+/** One provider row of the gateway model catalog. */
+export interface ModelProvider {
+  slug: string
+  name: string
+  models: string[]
+  totalModels: number
+  isCurrent: boolean
+}
+
+/** The gateway's bounded model catalog for one session. */
+export interface ModelCatalog {
+  providers: ModelProvider[]
+  currentModel: string
+  currentProvider: string
+}
+
 /** Generative-UI tool modes a `tool` frame may advertise. */
 export type UiToolMode = 'present' | 'prompt_user' | 'render_spec'
 

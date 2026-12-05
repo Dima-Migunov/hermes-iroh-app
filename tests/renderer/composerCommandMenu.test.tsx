@@ -1,6 +1,6 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SlashCommand } from '@shared/protocol'
 import { Composer } from '@renderer/components/Composer'
 
@@ -90,11 +90,17 @@ function mountComposer(
   return onSend
 }
 
+beforeEach(() => {
+  // jsdom has no scrollIntoView; the menu calls it whenever the selection changes.
+  HTMLElement.prototype.scrollIntoView = vi.fn()
+})
+
 afterEach(() => {
   act(() => root?.unmount())
   container?.remove()
   root = null
   container = null
+  delete (HTMLElement.prototype as { scrollIntoView?: unknown }).scrollIntoView
 })
 
 describe('Composer slash-command menu', () => {
@@ -118,6 +124,34 @@ describe('Composer slash-command menu', () => {
     expect(textarea().getAttribute('aria-controls')).toBe(menu()!.id)
     expect(textarea().getAttribute('aria-activedescendant')).toBe(first.id)
     expect(document.activeElement).toBe(textarea())
+  })
+
+  it('renders a long description in full on the command row', async () => {
+    const description =
+      'Switch the active model to a configured provider without starting a new session'
+    mountComposer(async () => [{ ...COMMANDS[0]!, description }])
+
+    await type('/')
+
+    expect(options()[0]!.textContent).toBe(`/model<model>${description}`)
+  })
+
+  it('scrolls the active option into view on arrow moves', async () => {
+    const scrolled: Element[] = []
+    HTMLElement.prototype.scrollIntoView = vi.fn(function (this: HTMLElement) {
+      scrolled.push(this)
+    })
+
+    mountComposer(async () => COMMANDS)
+    await type('/')
+    scrolled.length = 0
+
+    await press('ArrowDown')
+    expect(scrolled.at(-1)).toBe(options()[1])
+    expect(scrolled).toHaveLength(1)
+
+    await press('ArrowUp')
+    expect(scrolled.at(-1)).toBe(options()[0])
   })
 
   it('filters by name without repeating the probe', async () => {

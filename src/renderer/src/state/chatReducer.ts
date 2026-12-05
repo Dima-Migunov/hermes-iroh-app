@@ -4,6 +4,7 @@ import type {
   ConnectionStatus,
   DownloadState,
   ErrorCode,
+  ModelCatalog,
   PromptEvent,
   ResponseMetadata,
   SessionDeletionResult,
@@ -16,6 +17,20 @@ import type {
 
 export interface NoticeEntry extends AppNotice {
   id: string
+}
+
+export interface ModelPickerState {
+  sessionId: string | null
+  loading: boolean
+  error: string | null
+  selecting: boolean
+}
+
+const CLOSED_MODEL_PICKER: ModelPickerState = {
+  sessionId: null,
+  loading: false,
+  error: null,
+  selecting: false,
 }
 
 export interface ChatState {
@@ -35,6 +50,9 @@ export interface ChatState {
   activeAssistantId: string | null
   generating: boolean
   downloads: Record<string, DownloadState>
+  modelCatalogs: Record<string, ModelCatalog>
+  modelCatalogUnsupported: Record<string, boolean>
+  modelPicker: ModelPickerState
   error: { code: ErrorCode; message: string } | null
   notices: NoticeEntry[]
 }
@@ -61,6 +79,9 @@ export const initialChatState: ChatState = {
   activeAssistantId: null,
   generating: false,
   downloads: {},
+  modelCatalogs: {},
+  modelCatalogUnsupported: {},
+  modelPicker: CLOSED_MODEL_PICKER,
   error: null,
   notices: [],
 }
@@ -120,6 +141,14 @@ export type ChatAction =
     }
   | { type: 'downloads/set'; downloads: DownloadState[] }
   | { type: 'download/state'; download: DownloadState }
+  | { type: 'model/catalog-loaded'; sessionId: string; catalog: ModelCatalog }
+  | { type: 'model/catalog-unsupported'; sessionId: string }
+  | { type: 'model/picker-open'; sessionId: string }
+  | { type: 'model/picker-loaded'; sessionId: string; catalog: ModelCatalog }
+  | { type: 'model/picker-error'; sessionId: string; message: string }
+  | { type: 'model/picker-close' }
+  | { type: 'model/selecting'; selecting: boolean }
+  | { type: 'model/selected'; sessionId: string; catalog: ModelCatalog }
   | {
       type: 'prompt/done'
       requestId: string
@@ -169,7 +198,13 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return { ...state, connection: action.status }
 
     case 'config/saved':
-      return { ...state, config: action.config }
+      return {
+        ...state,
+        config: action.config,
+        modelCatalogs: {},
+        modelCatalogUnsupported: {},
+        modelPicker: CLOSED_MODEL_PICKER,
+      }
 
     case 'sessions/set':
       return { ...state, sessions: action.sessions }
@@ -241,6 +276,16 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       for (const id of Object.keys(cleaned)) {
         if (!remaining.has(id)) delete cleaned[id]
       }
+      const modelCatalogs: Record<string, ModelCatalog> = {}
+      for (const [id, catalog] of Object.entries(state.modelCatalogs)) {
+        if (remaining.has(id)) modelCatalogs[id] = catalog
+      }
+      const modelCatalogUnsupported: Record<string, boolean> = {}
+      for (const [id, unsupported] of Object.entries(state.modelCatalogUnsupported)) {
+        if (remaining.has(id)) modelCatalogUnsupported[id] = unsupported
+      }
+      const pickerRemoved =
+        state.modelPicker.sessionId !== null && !remaining.has(state.modelPicker.sessionId)
       return {
         ...state,
         sessions: action.result.sessions,
@@ -249,6 +294,9 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         transcripts: cached.transcripts,
         transcriptOrder: cached.transcriptOrder,
         sessionPreviews: cleaned,
+        modelCatalogs,
+        modelCatalogUnsupported,
+        modelPicker: pickerRemoved ? CLOSED_MODEL_PICKER : state.modelPicker,
         error: null,
       }
     }
@@ -465,6 +513,99 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       return {
         ...state,
         downloads: { ...state.downloads, [action.download.id]: action.download },
+      }
+
+    case 'model/catalog-loaded': {
+      const { [action.sessionId]: _unsupported, ...modelCatalogUnsupported } =
+        state.modelCatalogUnsupported
+      void _unsupported
+      return {
+        ...state,
+        modelCatalogs: {
+          ...state.modelCatalogs,
+          [action.sessionId]: action.catalog,
+        },
+        modelCatalogUnsupported,
+      }
+    }
+
+    case 'model/catalog-unsupported': {
+      const pickerRemoved = state.modelPicker.sessionId === action.sessionId
+      return {
+        ...state,
+        modelCatalogUnsupported: {
+          ...state.modelCatalogUnsupported,
+          [action.sessionId]: true,
+        },
+        modelPicker: pickerRemoved ? CLOSED_MODEL_PICKER : state.modelPicker,
+      }
+    }
+
+    case 'model/picker-open':
+      return {
+        ...state,
+        modelPicker: {
+          sessionId: action.sessionId,
+          loading: true,
+          error: null,
+          selecting: false,
+        },
+      }
+
+    case 'model/picker-loaded': {
+      if (state.modelPicker.sessionId !== action.sessionId) return state
+      const { [action.sessionId]: _unsupported, ...modelCatalogUnsupported } =
+        state.modelCatalogUnsupported
+      void _unsupported
+      return {
+        ...state,
+        modelCatalogs: {
+          ...state.modelCatalogs,
+          [action.sessionId]: action.catalog,
+        },
+        modelCatalogUnsupported,
+        modelPicker: {
+          ...state.modelPicker,
+          loading: false,
+          error: null,
+        },
+      }
+    }
+
+    case 'model/picker-error':
+      if (state.modelPicker.sessionId !== action.sessionId) return state
+      return {
+        ...state,
+        modelPicker: {
+          ...state.modelPicker,
+          loading: false,
+          selecting: false,
+          error: action.message,
+        },
+      }
+
+    case 'model/picker-close':
+      return { ...state, modelPicker: CLOSED_MODEL_PICKER }
+
+    case 'model/selecting':
+      if (state.modelPicker.sessionId === null) return state
+      return {
+        ...state,
+        modelPicker: {
+          ...state.modelPicker,
+          selecting: action.selecting,
+          ...(action.selecting ? { error: null } : {}),
+        },
+      }
+
+    case 'model/selected':
+      return {
+        ...state,
+        modelCatalogs: {
+          ...state.modelCatalogs,
+          [action.sessionId]: action.catalog,
+        },
+        modelPicker: CLOSED_MODEL_PICKER,
       }
 
     case 'prompt/done': {

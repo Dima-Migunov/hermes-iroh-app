@@ -43,6 +43,11 @@ interface ComposerProps {
   attachmentSupported?: IpcApi['attachmentSupported']
   serverCommands?: IpcApi['serverCommands']
   readClipboardImage?: IpcApi['clipboardReadImage']
+  model?: string | null
+  modelProvider?: string | null
+  modelSupported?: boolean
+  modelDisabled?: boolean
+  onOpenModelPicker?: () => void
   inputRef?: RefObject<HTMLTextAreaElement | null>
   inputId?: string
   draftFill?: { text: string; nonce: number } | null
@@ -57,6 +62,11 @@ export function Composer({
   attachmentSupported,
   serverCommands,
   readClipboardImage,
+  model,
+  modelProvider,
+  modelSupported,
+  modelDisabled,
+  onOpenModelPicker,
   inputRef,
   inputId = 'composer-input',
   draftFill,
@@ -71,6 +81,7 @@ export function Composer({
   const [commandMenuDismissed, setCommandMenuDismissed] = useState(false)
   const commandsRequested = useRef(false)
   const commandMenuId = useId()
+  const commandMenuRef = useRef<HTMLUListElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const dragDepth = useRef(0)
 
@@ -108,6 +119,15 @@ export function Composer({
   useEffect(() => {
     setCommandIndex(0)
   }, [commandQuery])
+
+  // Focus stays in the textarea, so the browser does not reveal the active
+  // option on its own; scroll only as far as needed to keep it visible.
+  useEffect(() => {
+    if (activeCommandIndex < 0) return
+    commandMenuRef.current
+      ?.querySelector('[aria-selected="true"]')
+      ?.scrollIntoView({ block: 'nearest' })
+  }, [activeCommandIndex])
 
   const addFiles = async (files: File[]): Promise<void> => {
     let next = attachments
@@ -314,6 +334,7 @@ export function Composer({
       <div className="composer-field">
         {commandMenuOpen ? (
           <ul
+            ref={commandMenuRef}
             className="composer-command-menu"
             id={commandMenuId}
             role="listbox"
@@ -449,7 +470,19 @@ export function Composer({
             ? 'Escape to stop the response'
             : 'Enter to send · Shift+Enter for a new line'}
         </span>
-        <ComposerMetadata metadata={metadata} />
+        <ComposerMetadata
+          metadata={metadata}
+          modelControl={
+            onOpenModelPicker && modelSupported !== false
+              ? {
+                  model: model ?? '',
+                  provider: modelProvider ?? '',
+                  disabled: disabled || Boolean(modelDisabled),
+                  onOpen: onOpenModelPicker,
+                }
+              : undefined
+          }
+        />
       </div>
     </form>
   )

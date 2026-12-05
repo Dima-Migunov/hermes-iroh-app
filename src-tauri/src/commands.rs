@@ -18,14 +18,17 @@ use crate::downloads::DownloadState;
 use crate::errors::{AppError, ErrorCode};
 use crate::prompt::PromptSubmission;
 use crate::protocol::{
-    AppNotice, AttachmentPayload, ClientConfig, ConnectionStatus, PromptSubmissionResult,
-    SessionDeletionResult, SessionSnapshot, SessionSummary, SlashCommand, UiResponseType,
+    AppNotice, AttachmentPayload, ClientConfig, ConnectionStatus, ModelCatalog,
+    PromptSubmissionResult, SessionDeletionResult, SessionSnapshot, SessionSummary, SlashCommand,
+    UiResponseType,
 };
 use crate::state::AppState;
 use crate::storage::config::normalize_config;
 use crate::updater::UpdaterState;
 
 const SESSION_ID_LIMIT: usize = 128;
+const MODEL_ID_LIMIT: usize = 256;
+const MODEL_PROVIDER_LIMIT: usize = 128;
 const PROMPT_TEXT_LIMIT: usize = 200_000;
 const CONFIG_FIELD_LIMIT: usize = 4_096;
 const CLIPBOARD_TEXT_LIMIT: usize = 2_000_000;
@@ -229,6 +232,40 @@ pub fn validate_session_id(session_id: &str) -> Result<(), AppError> {
         ));
     }
     Ok(())
+}
+
+fn parse_model_id(value: Value) -> Result<String, AppError> {
+    let model = value.as_str().ok_or_else(|| {
+        AppError::configuration("Invalid request: the model id must be a string.")
+    })?;
+    let length = model.chars().count();
+    if length == 0
+        || length > MODEL_ID_LIMIT
+        || model.trim().is_empty()
+        || model.chars().any(char::is_control)
+    {
+        return Err(AppError::configuration(
+            "Invalid request: the model id is invalid.",
+        ));
+    }
+    Ok(model.to_owned())
+}
+
+fn parse_model_provider(value: Value) -> Result<String, AppError> {
+    let provider = value.as_str().ok_or_else(|| {
+        AppError::configuration("Invalid request: the provider must be a string.")
+    })?;
+    let valid = !provider.is_empty()
+        && provider.chars().count() <= MODEL_PROVIDER_LIMIT
+        && !provider
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace());
+    if !valid {
+        return Err(AppError::configuration(
+            "Invalid request: the provider slug is invalid.",
+        ));
+    }
+    Ok(provider.to_owned())
 }
 
 fn parse_session_title(value: Value) -> Result<String, AppError> {
@@ -642,6 +679,35 @@ pub async fn commands_catalog(
 }
 
 #[tauri::command]
+pub async fn models_catalog(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: Value,
+) -> Result<ModelCatalog, AppError> {
+    ensure_main_window(&window)?;
+    let session_id = parse_session_id(session_id)?;
+    state.client.server_models(&session_id).await
+}
+
+#[tauri::command]
+pub async fn model_select(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    session_id: Value,
+    model: Value,
+    provider: Value,
+) -> Result<String, AppError> {
+    ensure_main_window(&window)?;
+    let session_id = parse_session_id(session_id)?;
+    let model = parse_model_id(model)?;
+    let provider = parse_model_provider(provider)?;
+    state
+        .coordinator
+        .select_model(&session_id, &model, &provider)
+        .await
+}
+
+#[tauri::command]
 pub async fn attachment_read(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -1028,6 +1094,8 @@ mod tests {
         assert!(handlers.contains("commands::sessions_delete"));
         assert!(handlers.contains("commands::attachment_supported"));
         assert!(handlers.contains("commands::commands_catalog"));
+        assert!(handlers.contains("commands::models_catalog"));
+        assert!(handlers.contains("commands::model_select"));
         assert!(handlers.contains("commands::attachment_read"));
         assert!(handlers.contains("commands::downloads_list"));
         assert!(handlers.contains("commands::download_start"));
@@ -1043,9 +1111,47 @@ mod tests {
         assert!(handlers.contains("commands::updater_install"));
         assert!(handlers.contains("commands::updater_restart"));
         assert!(handlers.contains("commands::updater_open_release_page"));
-        assert_eq!(handlers.matches("commands::").count(), 35);
+        assert_eq!(handlers.matches("commands::").count(), 37);
         assert!(source.contains("is_session_busy(&session_id)"));
         assert!(source.contains("cancel_prompt(session_id.as_deref())"));
+    }
+
+    #[test]
+    fn validates_model_selection_fields() {
+        assert_eq!(
+            parse_model_id(json!("Qwen/Qwen3.7-Flash")).expect("model"),
+            "Qwen/Qwen3.7-Flash"
+        );
+        for value in [
+            json!(42),
+            json!(""),
+            json!("   "),
+            json!("bad\nmodel"),
+            json!("x".repeat(MODEL_ID_LIMIT + 1)),
+        ] {
+            assert_eq!(
+                parse_model_id(value).expect_err("invalid model").code,
+                ErrorCode::Configuration
+            );
+        }
+
+        assert_eq!(
+            parse_model_provider(json!("openai")).expect("provider"),
+            "openai"
+        );
+        for value in [
+            json!(42),
+            json!(""),
+            json!("with space"),
+            json!("x".repeat(MODEL_PROVIDER_LIMIT + 1)),
+        ] {
+            assert_eq!(
+                parse_model_provider(value)
+                    .expect_err("invalid provider")
+                    .code,
+                ErrorCode::Configuration
+            );
+        }
     }
 
     #[test]

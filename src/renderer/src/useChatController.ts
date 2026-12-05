@@ -1,5 +1,9 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react'
-import type { ClientConfig, DownloadState, SessionDeletionResult } from '@shared/protocol'
+import type {
+  ClientConfig,
+  DownloadState,
+  SessionDeletionResult,
+} from '@shared/protocol'
 import { bridge } from './bridge'
 import { chatReducer, initialChatState, type ChatState } from './state/chatReducer'
 
@@ -18,6 +22,9 @@ export interface ChatController {
   copyText(text: string): Promise<void>
   dismissNotice(id: string): void
   trackPromptSend(sessionId: string, text: string): void
+  openModelPicker(sessionId: string): Promise<void>
+  closeModelPicker(): void
+  selectModel(sessionId: string, model: string, provider: string): Promise<void>
   startDownload(fileId: string): Promise<void>
   pauseDownload(fileId: string): Promise<void>
   resumeDownload(fileId: string): Promise<void>
@@ -35,6 +42,31 @@ export function useChatController(): ChatController {
   const selectionSeq = useRef(0)
   const listSeq = useRef(0)
   const noticeTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>())
+  const modelFetchSeq = useRef(new Map<string, number>())
+  const pickerSeq = useRef(0)
+
+  const nextModelFetch = (sessionId: string): number => {
+    const sequence = (modelFetchSeq.current.get(sessionId) ?? 0) + 1
+    modelFetchSeq.current.set(sessionId, sequence)
+    return sequence
+  }
+
+  const refreshModelCatalog = useCallback(async (sessionId: string): Promise<void> => {
+    const sequence = nextModelFetch(sessionId)
+    try {
+      const catalog = await bridge.modelsCatalog(sessionId)
+      if (sequence !== modelFetchSeq.current.get(sessionId)) return
+      dispatch({ type: 'model/catalog-loaded', sessionId, catalog })
+    } catch (error) {
+      if (sequence !== modelFetchSeq.current.get(sessionId)) return
+      if (
+        error instanceof Error &&
+        (error as Error & { code?: string }).code === 'not-found'
+      ) {
+        dispatch({ type: 'model/catalog-unsupported', sessionId })
+      }
+    }
+  }, [])
 
   useEffect(() => {
     const api = bridge
@@ -51,9 +83,14 @@ export function useChatController(): ChatController {
         .catch(() => undefined)
     }
 
-    const unsubscribeStatus = api.onConnectionStatus((status) =>
-      dispatch({ type: 'connection/set', status }),
-    )
+    const unsubscribeStatus = api.onConnectionStatus((status) => {
+      const wasConnected = stateRef.current.connection.state === 'connected'
+      dispatch({ type: 'connection/set', status })
+      if (status.state === 'connected' && !wasConnected) {
+        const sessionId = stateRef.current.activeSessionId
+        if (sessionId) void refreshModelCatalog(sessionId)
+      }
+    })
     const unsubscribeHistory = api.onHistoryChanged(refreshSessions)
     const unsubscribeNotice = api.onNotice((notice) =>
       dispatch({ type: 'notice/add', notice }),
@@ -66,13 +103,22 @@ export function useChatController(): ChatController {
     )
 
     void (async () => {
+      const activeSession = api.getActiveSession()
+      // Start the model catalog as soon as the active session is known, in
+      // parallel with the rest of startup, so the composer can name the model.
+      void activeSession
+        .then((snapshot) => {
+          if (!cancelled) void refreshModelCatalog(snapshot.session.id)
+        })
+        .catch(() => undefined)
+
       const [identity, config, connection, sessions, snapshot, notices, downloads] =
         await Promise.allSettled([
           api.getIdentity(),
           api.getConfig(),
           api.getConnectionStatus(),
           api.listSessions(),
-          api.getActiveSession(),
+          activeSession,
           api.getNotices(),
           api.listDownloads(),
         ])
@@ -113,11 +159,76 @@ export function useChatController(): ChatController {
       unsubscribePrompt()
       unsubscribeDownloads()
     }
-  }, [])
+  }, [refreshModelCatalog])
 
   const trackPromptSend = useCallback((sessionId: string, text: string): void => {
     dispatch({ type: 'preview/sent', sessionId, text })
   }, [])
+
+  const openModelPicker = useCallback(async (sessionId: string): Promise<void> => {
+    const sequence = ++pickerSeq.current
+    dispatch({ type: 'model/picker-open', sessionId })
+    try {
+      const catalog = await bridge.modelsCatalog(sessionId)
+      if (sequence !== pickerSeq.current) return
+      dispatch({ type: 'model/picker-loaded', sessionId, catalog })
+    } catch (error) {
+      if (sequence !== pickerSeq.current) return
+      if (
+        error instanceof Error &&
+        (error as Error & { code?: string }).code === 'not-found'
+      ) {
+        dispatch({ type: 'model/catalog-unsupported', sessionId })
+        return
+      }
+      dispatch({
+        type: 'model/picker-error',
+        sessionId,
+        message: messageOf(error),
+      })
+    }
+  }, [])
+
+  const closeModelPicker = useCallback((): void => {
+    pickerSeq.current += 1
+    dispatch({ type: 'model/picker-close' })
+  }, [])
+
+  const selectModel = useCallback(
+    async (sessionId: string, model: string, provider: string): Promise<void> => {
+      const picker = stateRef.current.modelPicker
+      if (picker.sessionId !== sessionId || picker.selecting) return
+      const sequence = pickerSeq.current
+      dispatch({ type: 'model/selecting', selecting: true })
+      try {
+        const reply = await bridge.selectModel(sessionId, model, provider)
+        if (sequence !== pickerSeq.current) return
+        const catalog = await bridge.modelsCatalog(sessionId)
+        if (sequence !== pickerSeq.current) return
+        const providerMatches =
+          provider.length === 0 ||
+          catalog.currentProvider.length === 0 ||
+          catalog.currentProvider === provider
+        if (catalog.currentModel !== model || !providerMatches) {
+          dispatch({
+            type: 'model/picker-error',
+            sessionId,
+            message: reply.trim() || 'The gateway did not switch models.',
+          })
+          return
+        }
+        dispatch({ type: 'model/selected', sessionId, catalog })
+      } catch (error) {
+        if (sequence !== pickerSeq.current) return
+        dispatch({
+          type: 'model/picker-error',
+          sessionId,
+          message: messageOf(error),
+        })
+      }
+    },
+    [],
+  )
 
   useEffect(() => {
     const timers = noticeTimers.current
@@ -154,6 +265,7 @@ export function useChatController(): ChatController {
       const session = await api.createSession()
       if (sequence !== selectionSeq.current) return
       dispatch({ type: 'session/created', session })
+      void refreshModelCatalog(session.id)
     } catch (error) {
       dispatch({ type: 'notice/add', notice: { level: 'warning', message: messageOf(error) } })
     }
@@ -167,6 +279,7 @@ export function useChatController(): ChatController {
       const snapshot = await api.activateSession(id)
       if (sequence !== selectionSeq.current) return
       dispatch({ type: 'session/activated', snapshot })
+      void refreshModelCatalog(id)
     } catch (error) {
       dispatch({ type: 'notice/add', notice: { level: 'warning', message: messageOf(error) } })
     }
@@ -202,14 +315,17 @@ export function useChatController(): ChatController {
     [],
   )
 
-  const saveAndConnect = useCallback(async (config: ClientConfig): Promise<ClientConfig> => {
-    const api = bridge
-    const saved = await api.saveConfig(config)
-    dispatch({ type: 'config/saved', config: saved })
-    const status = await api.connect()
-    dispatch({ type: 'connection/set', status })
-    return saved
-  }, [])
+  const saveAndConnect = useCallback(
+    async (config: ClientConfig): Promise<ClientConfig> => {
+      const api = bridge
+      const saved = await api.saveConfig(config)
+      dispatch({ type: 'config/saved', config: saved })
+      const status = await api.connect()
+      dispatch({ type: 'connection/set', status })
+      return saved
+    },
+    [],
+  )
 
   const copyText = useCallback(async (text: string): Promise<void> => {
     const api = bridge
@@ -279,6 +395,9 @@ export function useChatController(): ChatController {
     copyText,
     dismissNotice,
     trackPromptSend,
+    openModelPicker,
+    closeModelPicker,
+    selectModel,
     startDownload,
     pauseDownload,
     resumeDownload,

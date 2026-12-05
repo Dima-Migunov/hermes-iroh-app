@@ -94,6 +94,57 @@ describe('ComposerMetadata', () => {
     )
   })
 
+  it('replaces the turn model with the selector and keeps provider and details', () => {
+    const html = renderToStaticMarkup(
+      <ComposerMetadata
+        metadata={fullMetadata}
+        modelControl={{
+          model: 'hy4-flash',
+          provider: 'opencode-go',
+          disabled: false,
+          onOpen: () => undefined,
+        }}
+      />,
+    )
+
+    expect(textContent(html)).toBe(
+      'hy4-flash opencode-go · 103.4 tok/s · 217.4K / 1M (22%) · $0.00',
+    )
+    expect(html).toContain('composer-model-button')
+    expect(textContent(html)).not.toContain('Qwen/Qwen3.7-Flash')
+  })
+
+  it('renders the selector before any turn metadata exists', () => {
+    const html = renderToStaticMarkup(
+      <ComposerMetadata
+        modelControl={{
+          model: 'hy4-flash',
+          provider: 'opencode-go',
+          disabled: false,
+          onOpen: () => undefined,
+        }}
+      />,
+    )
+
+    expect(textContent(html)).toBe('hy4-flash opencode-go')
+    expect(html).toContain('composer-model-button')
+  })
+
+  it('marks the model selector disabled', () => {
+    const html = renderToStaticMarkup(
+      <ComposerMetadata
+        modelControl={{
+          model: 'hy4-flash',
+          provider: 'opencode-go',
+          disabled: true,
+          onOpen: () => undefined,
+        }}
+      />,
+    )
+
+    expect(html).toContain('disabled')
+  })
+
   it('derives throughput from output tokens and turn latency', () => {
     expect(
       textContent(

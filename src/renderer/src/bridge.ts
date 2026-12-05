@@ -7,6 +7,7 @@ import type {
   ClientConfig,
   ConnectionStatus,
   DownloadState,
+  ModelCatalog,
   PromptEvent,
   SessionDeletionResult,
   SessionSnapshot,
@@ -350,6 +351,18 @@ const api: IpcApi = {
   attachmentSupported: async () => call<boolean>('attachment_supported'),
 
   serverCommands: async () => call<SlashCommand[]>('commands_catalog'),
+
+  modelsCatalog: async (sessionId: string) =>
+    call<ModelCatalog>('models_catalog', {
+      sessionId: requireNonEmptyString(sessionId, 'session id'),
+    }),
+
+  selectModel: async (sessionId: string, model: string, provider: string) =>
+    call<string>('model_select', {
+      sessionId: requireNonEmptyString(sessionId, 'session id'),
+      model: requireNonEmptyString(model, 'model id'),
+      provider: requireNonEmptyString(provider, 'provider slug'),
+    }),
 
   attachmentRead: async (sessionId: string, attachmentId: string) => {
     const session = requireNonEmptyString(sessionId, 'session id')

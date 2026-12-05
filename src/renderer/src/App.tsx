@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getVersion } from '@tauri-apps/api/app'
 import type { StoredMessage } from '@shared/protocol'
 import { CommandPalette } from './components/CommandPalette'
+import { ModelPicker } from './components/ModelPicker'
 import { SettingsPage } from './components/SettingsPage'
 import { SessionWorkspace } from './components/SessionWorkspace'
 import { Sidebar } from './components/Sidebar'
@@ -95,6 +96,9 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false)
   const paletteSupported = useMemo(() => !isMobileRuntime(), [])
   const compact = useMediaQuery(COMPACT_BREAKPOINT)
+  const pickerCatalog = state.modelPicker.sessionId
+    ? state.modelCatalogs[state.modelPicker.sessionId] ?? null
+    : null
   const sidebar = useSidebarState(compact)  // Live previews are maintained by the reducer from the prompt stream and
   // server snapshots; sessions without messages have no entry.
   const sessionPreviews = state.sessionPreviews
@@ -304,6 +308,9 @@ export default function App() {
             downloads={state.downloads}
             fileActions={fileActions}
             onCopy={chat.copyText}
+            modelCatalog={state.modelCatalogs[sessionId]}
+            modelUnsupported={state.modelCatalogUnsupported[sessionId]}
+            onOpenModelPicker={chat.openModelPicker}
           />
         ))}
 
@@ -331,6 +338,19 @@ export default function App() {
           onSettings={handlePaletteSettings}
         />
       ) : null}
+
+      <ModelPicker
+        open={state.modelPicker.sessionId !== null}
+        catalog={pickerCatalog}
+        loading={state.modelPicker.loading}
+        error={state.modelPicker.error}
+        selecting={state.modelPicker.selecting}
+        onClose={chat.closeModelPicker}
+        onSelect={(model, provider) => {
+          const sessionId = state.modelPicker.sessionId
+          if (sessionId) void chat.selectModel(sessionId, model, provider)
+        }}
+      />
     </div>
   )
 }

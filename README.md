@@ -278,7 +278,7 @@ src-tauri/src/       Rust backend:
   sessions.rs        session and transcript store
   attachments.rs     shared attachment limits, payload validation, and clipboard PNG encoding
   storage/           atomic files, key, config, history, attachment sidecar and byte stores
-  commands.rs        the 35 registered commands and their validation
+  commands.rs        the 37 registered commands and their validation
   events.rs          prompt, connection, history, and notice events
   state.rs, lib.rs   application wiring, window, menu, and shutdown
 src-tauri/gen/android/
@@ -286,16 +286,19 @@ src-tauri/gen/android/
 src-tauri/tests/     Rust unit and integration tests, plus the legacy data fixture
 ```
 
-The 35 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
+The 37 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
 `connection_connect`, `connection_disconnect`, `sessions_list`, `sessions_create`,
 `sessions_activate`, `sessions_get`, `sessions_get_active`, `sessions_rename`, `sessions_delete`,
 `prompt_send`, `prompt_cancel`, `prompt_respond`, `clipboard_write`, `attachment_supported`,
-`commands_catalog`, `attachment_read`, `downloads_list`, `download_start`, `download_pause`,
+`commands_catalog`, `models_catalog`, `model_select`, `attachment_read`, `downloads_list`,
+`download_start`, `download_pause`,
 `download_resume`, `download_cancel`, `download_delete`, `download_open`, `download_save_as`,
 `download_preview`, `clipboard_read_image`, `notices_get`, `updater_check`, `updater_install`,
 `updater_restart`, and `updater_open_release_page`. The attachment commands only probe capability, read a stored image,
 or read a PNG clipboard image; none accepts a filesystem path. `commands_catalog` returns the
-bounded slash-command catalog; it never carries filesystem paths or tickets.
+bounded slash-command catalog; it never carries filesystem paths or tickets. `models_catalog`
+returns the bounded per-session model catalog, and `model_select` runs the gateway's `/model`
+switch without adding transcript entries.
 
 On desktop, the window is 1180×780 with a 360×600 minimum and the background `#101418`. It
 stays hidden until the page finishes loading. The native title follows the connection state,
@@ -559,7 +562,7 @@ previous in-memory state and leaves the transcript intact.
 - The only bridge is one frozen typed object (`src/renderer/src/bridge.ts`) over Tauri
   `invoke`/`listen`. It contains only the documented operations; there is no generic command
   surface, and `window.__TAURI__` is not exposed (`withGlobalTauri: false`).
-- The backend registers exactly 35 commands, checks that the caller is the `main` window, and
+- The backend registers exactly 37 commands, checks that the caller is the `main` window, and
   validates every payload and its length before touching keys, configuration, storage, or the
   network. Invalid requests fail without side effects.
 - Only locally packaged renderer content is loaded. The production CSP disallows remote scripts

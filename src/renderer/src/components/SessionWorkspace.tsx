@@ -9,7 +9,7 @@ import {
   type RefObject,
 } from 'react'
 import { AssistantRuntimeProvider, AuiConfig, Tools, useLocalRuntime } from '@assistant-ui/react'
-import type { ConnectionState, StoredMessage } from '@shared/protocol'
+import type { ConnectionState, ModelCatalog, StoredMessage } from '@shared/protocol'
 import type { PendingAttachment } from '../attachments'
 import type { DownloadMap, FileActions } from '../fileDownloads'
 import { bridge } from '../bridge'
@@ -33,6 +33,9 @@ interface SessionWorkspaceProps {
   downloads?: DownloadMap
   fileActions?: FileActions
   onCopy: (text: string) => Promise<void>
+  modelCatalog?: ModelCatalog
+  modelUnsupported?: boolean
+  onOpenModelPicker?: (sessionId: string) => void
 }
 
 function addPendingUiId(ids: ReadonlySet<string>, id: string): ReadonlySet<string> {
@@ -78,6 +81,9 @@ export function SessionWorkspace({
   downloads,
   fileActions,
   onCopy,
+  modelCatalog,
+  modelUnsupported,
+  onOpenModelPicker,
 }: SessionWorkspaceProps) {
   const pendingUiRef = useRef(new Map<string, { requestId: string; runId: string }>())
   const [pendingUiIds, setPendingUiIds] = useState<ReadonlySet<string>>(() => new Set())
@@ -291,6 +297,13 @@ export function SessionWorkspace({
           attachmentSupported={bridge.attachmentSupported}
           serverCommands={bridge.serverCommands}
           readClipboardImage={bridge.clipboardReadImage}
+          model={modelCatalog?.currentModel}
+          modelProvider={modelCatalog?.currentProvider}
+          modelSupported={!modelUnsupported}
+          modelDisabled={generating || connection !== 'connected'}
+          onOpenModelPicker={
+            onOpenModelPicker ? () => onOpenModelPicker(sessionId) : undefined
+          }
           inputRef={inputRef}
           inputId={active ? 'composer-input' : `composer-input-${sessionId}`}
           draftFill={draftFill}

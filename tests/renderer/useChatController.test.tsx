@@ -5,6 +5,7 @@ import type {
   AppNotice,
   ClientConfig,
   ConnectionStatus,
+  ModelCatalog,
   SessionSnapshot,
   SessionSummary,
 } from '@shared/protocol'
@@ -27,6 +28,34 @@ const sessionB: SessionSummary = {
 }
 
 const config: ClientConfig = { serverTicket: null, serverNodeId: null, relayUrl: null }
+
+const catalogA: ModelCatalog = {
+  providers: [
+    {
+      slug: 'openai',
+      name: 'OpenAI',
+      models: ['gpt-5.1', 'gpt-5.1-mini'],
+      totalModels: 2,
+      isCurrent: true,
+    },
+  ],
+  currentModel: 'gpt-5.1',
+  currentProvider: 'openai',
+}
+
+const catalogB: ModelCatalog = {
+  providers: [
+    {
+      slug: 'anthropic',
+      name: 'Anthropic',
+      models: ['claude-sonnet'],
+      totalModels: 1,
+      isCurrent: true,
+    },
+  ],
+  currentModel: 'claude-sonnet',
+  currentProvider: 'anthropic',
+}
 
 interface Deferred<T> {
   promise: Promise<T>
@@ -66,6 +95,8 @@ const api = vi.hoisted(() => ({
   listDownloads: vi.fn(),
   attachmentSupported: vi.fn(),
   attachmentRead: vi.fn(),
+  modelsCatalog: vi.fn(),
+  selectModel: vi.fn(),
   pauseDownload: vi.fn(),
   resumeDownload: vi.fn(),
   cancelDownload: vi.fn(),
@@ -117,6 +148,8 @@ beforeEach(() => {
   })
   api.listDownloads.mockResolvedValue([])
   api.onDownloadState.mockReturnValue(() => undefined)
+  api.modelsCatalog.mockResolvedValue(catalogA)
+  api.selectModel.mockResolvedValue('')
 })
 
 let root: Root | null = null
@@ -475,5 +508,152 @@ describe('useChatController session mutations', () => {
     expect(controller.state.notices.map((notice) => notice.message)).toEqual([
       'delete failed',
     ])
+  })
+})
+
+describe('useChatController model picker', () => {
+  it('starts the catalog read as soon as the active session resolves', async () => {
+    const bootstrap = deferred<SessionSnapshot>()
+    api.getActiveSession.mockReturnValue(bootstrap.promise)
+    api.getNotices.mockReturnValue(new Promise<AppNotice[]>(() => undefined))
+    await mount()
+
+    expect(api.modelsCatalog).not.toHaveBeenCalled()
+
+    await act(async () => {
+      bootstrap.resolve(snapshotOf(sessionA))
+    })
+    await flush()
+
+    expect(api.modelsCatalog).toHaveBeenCalledWith('session-a')
+  })
+
+  it('loads the active catalog and keeps catalogs isolated per session', async () => {
+    await mount()
+    expect(api.modelsCatalog).toHaveBeenCalledWith('session-a')
+    expect(controller.state.modelCatalogs['session-a']).toEqual(catalogA)
+
+    api.modelsCatalog.mockResolvedValue(catalogB)
+    api.activateSession.mockResolvedValue(snapshotOf(sessionB))
+    await act(async () => {
+      await controller.activateSession('session-b')
+    })
+    await flush()
+
+    expect(controller.state.modelCatalogs['session-b']).toEqual(catalogB)
+    expect(controller.state.modelCatalogs['session-a']).toEqual(catalogA)
+  })
+
+  it('hides the control when the gateway does not advertise a catalog', async () => {
+    api.modelsCatalog.mockRejectedValue(
+      Object.assign(new Error('old server'), { code: 'not-found' }),
+    )
+    await mount()
+
+    expect(controller.state.modelCatalogUnsupported['session-a']).toBe(true)
+    expect(controller.state.modelCatalogs['session-a']).toBeUndefined()
+  })
+
+  it('fetches when the picker opens and applies a successful selection', async () => {
+    await mount()
+    await act(async () => {
+      await controller.openModelPicker('session-a')
+    })
+    expect(controller.state.modelPicker.sessionId).toBe('session-a')
+    expect(controller.state.modelPicker.loading).toBe(false)
+    expect(controller.state.modelPicker.error).toBeNull()
+
+    const switched: ModelCatalog = {
+      ...catalogA,
+      currentModel: 'claude-sonnet',
+      currentProvider: 'anthropic',
+    }
+    api.modelsCatalog.mockResolvedValue(switched)
+    api.selectModel.mockResolvedValue('Model switched to claude-sonnet.')
+    await act(async () => {
+      await controller.selectModel('session-a', 'claude-sonnet', 'anthropic')
+    })
+
+    expect(api.selectModel).toHaveBeenCalledWith(
+      'session-a',
+      'claude-sonnet',
+      'anthropic',
+    )
+    expect(controller.state.modelPicker.sessionId).toBeNull()
+    expect(controller.state.modelCatalogs['session-a'].currentModel).toBe(
+      'claude-sonnet',
+    )
+    expect(controller.state.transcripts['session-a']).toEqual([])
+  })
+
+  it('keeps the previous model and shows the reply when the gateway rejects a switch', async () => {
+    await mount()
+    await act(async () => {
+      await controller.openModelPicker('session-a')
+    })
+
+    api.selectModel.mockResolvedValue('Unknown model.')
+    await act(async () => {
+      await controller.selectModel('session-a', 'unknown', 'openai')
+    })
+
+    expect(controller.state.modelPicker.sessionId).toBe('session-a')
+    expect(controller.state.modelPicker.error).toBe('Unknown model.')
+    expect(controller.state.modelCatalogs['session-a'].currentModel).toBe('gpt-5.1')
+    expect(controller.state.transcripts['session-a']).toEqual([])
+  })
+
+  it('keeps the previous model when the catalog still reports the old model', async () => {
+    await mount()
+    await act(async () => {
+      await controller.openModelPicker('session-a')
+    })
+
+    api.selectModel.mockResolvedValue('')
+    api.modelsCatalog.mockResolvedValue(catalogA)
+    await act(async () => {
+      await controller.selectModel('session-a', 'claude-sonnet', 'anthropic')
+    })
+
+    expect(controller.state.modelPicker.sessionId).toBe('session-a')
+    expect(controller.state.modelPicker.error).toBe(
+      'The gateway did not switch models.',
+    )
+    expect(controller.state.modelCatalogs['session-a']).toEqual(catalogA)
+  })
+
+  it('shows a failed selection without changing another session catalog', async () => {
+    await mount()
+    api.modelsCatalog.mockResolvedValue(catalogB)
+    api.activateSession.mockResolvedValue(snapshotOf(sessionB))
+    await act(async () => {
+      await controller.activateSession('session-b')
+    })
+    await flush()
+
+    await act(async () => {
+      await controller.openModelPicker('session-b')
+    })
+    api.selectModel.mockRejectedValue(new Error('switch failed'))
+    await act(async () => {
+      await controller.selectModel('session-b', 'claude-opus', 'anthropic')
+    })
+
+    expect(controller.state.modelPicker.error).toBe('switch failed')
+    expect(controller.state.modelCatalogs['session-a']).toEqual(catalogA)
+    expect(controller.state.modelCatalogs['session-b']).toEqual(catalogB)
+  })
+
+  it('closes the picker without changing state', async () => {
+    await mount()
+    await act(async () => {
+      await controller.openModelPicker('session-a')
+    })
+    await act(async () => {
+      controller.closeModelPicker()
+    })
+
+    expect(controller.state.modelPicker.sessionId).toBeNull()
+    expect(controller.state.modelCatalogs['session-a']).toEqual(catalogA)
   })
 })
