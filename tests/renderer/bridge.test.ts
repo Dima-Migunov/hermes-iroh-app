@@ -22,6 +22,7 @@ const DOCUMENTED_MEMBERS = [
   'connect',
   'copyText',
   'createSession',
+  'deleteDownload',
   'deleteSession',
   'disconnect',
   'getActiveSession',
@@ -42,6 +43,7 @@ const DOCUMENTED_MEMBERS = [
   'openDownload',
   'openReleasePage',
   'pauseDownload',
+  'previewDownload',
   'renameSession',
   'respondToPrompt',
   'restartForUpdate',
@@ -437,6 +439,30 @@ describe('renderer bridge', () => {
     expect(invoke).toHaveBeenCalledWith('download_start', {
       payload: { fileId: 'file-1' },
     })
+  })
+
+  it('reads a download preview by validated file id', async () => {
+    vi.mocked(invoke).mockClear()
+    vi.mocked(invoke).mockResolvedValue('AAAA')
+
+    await expect(bridge.previewDownload('file-1')).resolves.toBe('AAAA')
+
+    expect(invoke).toHaveBeenCalledWith('download_preview', {
+      payload: { fileId: 'file-1' },
+    })
+    await expect(bridge.previewDownload('../escape')).rejects.toThrow(TypeError)
+  })
+
+  it('deletes a completed download by validated file id', async () => {
+    vi.mocked(invoke).mockClear()
+    vi.mocked(invoke).mockResolvedValue({})
+
+    await bridge.deleteDownload('file-1')
+
+    expect(invoke).toHaveBeenCalledWith('download_delete', {
+      payload: { fileId: 'file-1' },
+    })
+    await expect(bridge.deleteDownload('../escape')).rejects.toThrow(TypeError)
   })
 
   it('forwards protocol-3 tool_wait and tool_result events unchanged', async () => {

@@ -12,6 +12,8 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use image::ImageDecoder as _;
 use iroh::endpoint::Connection;
 use iroh_blobs::api::remote::GetProgressItem;
 use iroh_blobs::protocol::GetRequest;
@@ -28,6 +30,19 @@ use crate::storage::atomic_file::write_file_atomic;
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 /// Mirrors the server's serving cap (design D7: 256 GiB).
 pub const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024 * 1024;
+/// Caps the source file read before decoding. The generated JPEG is tiny; this
+/// bound limits decode memory, not the IPC payload.
+pub const MAX_PREVIEW_BYTES: u64 = 16 * 1024 * 1024;
+/// Longest edge of the generated JPEG thumbnail.
+const PREVIEW_MAX_EDGE: u32 = 960;
+/// Reject larger decoded images before attempting the decode.
+const MAX_PREVIEW_PIXELS: u64 = 16_000_000;
+const MAX_PREVIEW_SOURCE_EDGE: u32 = 8192;
+const MAX_PREVIEW_ALLOC: u64 = 96 * 1024 * 1024;
+/// A q80 960 px JPEG is far below this; the bound protects cache reads.
+const MAX_PREVIEW_OUTPUT_BYTES: u64 = 1024 * 1024;
+const PREVIEW_CACHE_VERSION: &str = "v1";
+const PREVIEW_JPEG_QUALITY: u8 = 80;
 const MAX_RECORDS: usize = 500;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
@@ -48,6 +63,7 @@ pub enum DownloadStatus {
     Complete,
     Failed,
     Cancelled,
+    Deleted,
     Expired,
 }
 
@@ -104,6 +120,138 @@ impl std::fmt::Debug for FileOffer {
 pub type ProgressSink = Arc<dyn Fn(u64, Option<DownloadPath>) + Send + Sync>;
 pub type AvailableSpace = Arc<dyn Fn(&Path) -> Result<u64, AppError> + Send + Sync>;
 
+/// Accepts only raster types the renderer can show, ignoring case and parameters.
+fn is_previewable_mime(mime: &str) -> bool {
+    matches!(
+        mime.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+/// Fits the source into the preview bound without ever upscaling it.
+fn preview_dimensions(width: u32, height: u32) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= PREVIEW_MAX_EDGE {
+        return (width, height);
+    }
+    let scale = f64::from(PREVIEW_MAX_EDGE) / f64::from(longest);
+    (
+        ((f64::from(width) * scale).round() as u32).max(1),
+        ((f64::from(height) * scale).round() as u32).max(1),
+    )
+}
+
+fn preview_allowed(width: u32, height: u32) -> bool {
+    width > 0
+        && height > 0
+        && width <= MAX_PREVIEW_SOURCE_EDGE
+        && height <= MAX_PREVIEW_SOURCE_EDGE
+        && u64::from(width) * u64::from(height) <= MAX_PREVIEW_PIXELS
+}
+
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_PREVIEW_SOURCE_EDGE);
+    limits.max_image_height = Some(MAX_PREVIEW_SOURCE_EDGE);
+    limits.max_alloc = Some(MAX_PREVIEW_ALLOC);
+    limits
+}
+
+fn preview_error() -> AppError {
+    AppError::configuration("The downloaded image could not be previewed.")
+}
+
+fn flatten_to_rgb(image: &image::DynamicImage) -> image::RgbImage {
+    let rgba = image.to_rgba8();
+    image::RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+        let pixel = rgba.get_pixel(x, y);
+        let alpha = u32::from(pixel[3]);
+        let on_white = |channel: u8| -> u8 {
+            ((u32::from(channel) * alpha + 255 * (255 - alpha)) / 255) as u8
+        };
+        image::Rgb([on_white(pixel[0]), on_white(pixel[1]), on_white(pixel[2])])
+    })
+}
+
+/// Decodes any allowlisted raster image, applies its EXIF orientation, scales it
+/// down to the preview bound, and encodes an opaque JPEG for the card.
+fn thumbnail_jpeg(bytes: &[u8]) -> Result<Vec<u8>, AppError> {
+    let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| preview_error())?
+        .into_dimensions()
+        .map_err(|_| preview_error())?;
+    if !preview_allowed(width, height) {
+        return Err(AppError::configuration(
+            "The image is too large to preview.",
+        ));
+    }
+
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| preview_error())?;
+    reader.limits(decode_limits());
+    let mut decoder = reader.into_decoder().map_err(|_| preview_error())?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut source = image::DynamicImage::from_decoder(decoder).map_err(|_| preview_error())?;
+    source.apply_orientation(orientation);
+
+    let (width, height) = preview_dimensions(source.width(), source.height());
+    let resized = source.resize_exact(width, height, image::imageops::FilterType::Lanczos3);
+    let rgb = if resized.color().has_alpha() {
+        flatten_to_rgb(&resized)
+    } else {
+        resized.into_rgb8()
+    };
+
+    let mut output = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, PREVIEW_JPEG_QUALITY)
+        .encode_image(&rgb)
+        .map_err(|_| AppError::internal("The image thumbnail could not be created."))?;
+    if output.is_empty() || output.len() as u64 > MAX_PREVIEW_OUTPUT_BYTES {
+        return Err(AppError::internal(
+            "The image thumbnail could not be created.",
+        ));
+    }
+    Ok(output)
+}
+
+fn read_cached_thumbnail(path: &Path) -> Option<Vec<u8>> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_PREVIEW_OUTPUT_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if !bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn write_cached_thumbnail(path: &Path, bytes: &[u8]) {
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    if std::fs::write(&temporary, bytes).is_ok() {
+        if std::fs::rename(&temporary, path).is_err() {
+            // Windows refuses to replace an existing destination.
+            let _ = std::fs::remove_file(path);
+            if std::fs::rename(&temporary, path).is_err() {
+                let _ = std::fs::remove_file(&temporary);
+            }
+        }
+    } else {
+        let _ = std::fs::remove_file(&temporary);
+    }
+}
+
 pub trait BlobFetcher: Send + Sync {
     fn fetch<'a>(
         &'a self,
@@ -148,6 +296,7 @@ struct Inner {
 
 pub struct DownloadManager {
     directory: PathBuf,
+    thumbnail_dir: PathBuf,
     state_path: PathBuf,
     fetcher: Arc<dyn BlobFetcher>,
     emit: Arc<dyn Fn(DownloadState) + Send + Sync>,
@@ -211,8 +360,11 @@ impl DownloadManager {
             }
         }
 
-        Self {
+        let thumbnail_dir = directory.join("thumbnails");
+        let _ = std::fs::create_dir_all(&thumbnail_dir);
+        let manager = Self {
             directory,
+            thumbnail_dir,
             state_path,
             fetcher,
             emit,
@@ -222,7 +374,9 @@ impl DownloadManager {
                 records,
                 ..Inner::default()
             }),
-        }
+        };
+        manager.reconcile_thumbnails();
+        manager
     }
 
     pub fn list(&self) -> Vec<DownloadState> {
@@ -249,14 +403,20 @@ impl DownloadManager {
             invalid = Some("The offered file size is outside the supported range.");
         }
 
-        let (state, is_new) = {
+        let (state, is_new, removed) = {
             let mut inner = self.lock();
-            if let Some(existing) = inner
+            if let Some(index) = inner
                 .records
                 .iter()
-                .find(|record| record.state.id == offer.id)
+                .position(|record| record.state.id == offer.id)
             {
-                return existing.state.clone();
+                if inner.records[index].state.status != DownloadStatus::Deleted {
+                    return inner.records[index].state.clone();
+                }
+                // A deleted file can be offered again with a fresh ticket.
+                inner.records.remove(index);
+                inner.tickets.remove(&offer.id);
+                inner.cancels.remove(&offer.id);
             }
 
             let status = if invalid.is_some() {
@@ -284,9 +444,13 @@ impl DownloadManager {
                 attempt: 0,
                 request_id: offer.request_id,
             });
-            trim_records(&mut inner);
-            (state, true)
+            let removed = trim_records(&mut inner);
+            (state, true, removed)
         };
+
+        for id in removed {
+            self.remove_thumbnail(&id);
+        }
 
         if is_new {
             self.persist();
@@ -465,6 +629,38 @@ impl DownloadManager {
             cancel.cancel();
         }
         remove_exported(&saved_path);
+        self.remove_thumbnail(id);
+        self.persist();
+        self.emit(&state);
+        self.schedule();
+        Ok(state)
+    }
+
+    /// Deletes the saved file and thumbnail, and marks the record as deleted.
+    pub fn delete(self: &Arc<Self>, id: &str) -> Result<DownloadState, AppError> {
+        let (state, saved_path) = {
+            let mut inner = self.lock();
+            let Some(record) = inner
+                .records
+                .iter_mut()
+                .find(|record| record.state.id == id)
+            else {
+                return Err(AppError::not_found("That download no longer exists."));
+            };
+            if record.state.status != DownloadStatus::Complete {
+                return Err(AppError::configuration(
+                    "Only a completed download can be deleted.",
+                ));
+            }
+            record.state.status = DownloadStatus::Deleted;
+            record.state.error = None;
+            record.state.path = None;
+            (record.state.clone(), record.saved_path.take())
+        };
+        if let Some(path) = saved_path {
+            remove_exported(&path);
+        }
+        self.remove_thumbnail(id);
         self.persist();
         self.emit(&state);
         self.schedule();
@@ -492,6 +688,110 @@ impl DownloadManager {
             ));
         }
         Ok(path)
+    }
+
+    /// Builds an 80%-quality JPEG thumbnail from a completed raster image and
+    /// returns it as base64. A cached thumbnail is returned without decoding
+    /// the original; the full download stays on disk for Open/Save As.
+    pub fn preview(&self, id: &str) -> Result<String, AppError> {
+        let (path, size) = {
+            let inner = self.lock();
+            let Some(record) = inner.records.iter().find(|record| record.state.id == id) else {
+                return Err(AppError::not_found("That download no longer exists."));
+            };
+            if record.state.status != DownloadStatus::Complete {
+                return Err(AppError::configuration(
+                    "The file is still downloading or the download failed.",
+                ));
+            }
+            if !is_previewable_mime(&record.state.mime) {
+                return Err(AppError::configuration(
+                    "This file type cannot be previewed.",
+                ));
+            }
+            if record.state.size > MAX_PREVIEW_BYTES {
+                return Err(AppError::configuration(
+                    "This file is too large to preview.",
+                ));
+            }
+            let path = record
+                .saved_path
+                .clone()
+                .ok_or_else(|| AppError::internal("The downloaded file path is unavailable."))?;
+            if !path.is_file() {
+                return Err(AppError::not_found(
+                    "The downloaded file is no longer on disk.",
+                ));
+            }
+            (path, record.state.size)
+        };
+
+        let cache_path = self.thumbnail_path(id);
+        if let Some(cached) = read_cached_thumbnail(&cache_path) {
+            return Ok(STANDARD.encode(cached));
+        }
+
+        let bytes = std::fs::read(&path)
+            .map_err(|_| AppError::internal("The downloaded file could not be read."))?;
+        if bytes.is_empty() {
+            return Err(AppError::internal("The downloaded file could not be read."));
+        }
+        if bytes.len() as u64 > MAX_PREVIEW_BYTES {
+            return Err(AppError::configuration(
+                "This file is too large to preview.",
+            ));
+        }
+        if bytes.len() as u64 != size {
+            return Err(AppError::internal("The downloaded file could not be read."));
+        }
+        let thumbnail = thumbnail_jpeg(&bytes)?;
+        write_cached_thumbnail(&cache_path, &thumbnail);
+        Ok(STANDARD.encode(thumbnail))
+    }
+
+    fn thumbnail_path(&self, id: &str) -> PathBuf {
+        self.thumbnail_dir
+            .join(format!("{id}-{PREVIEW_CACHE_VERSION}.jpg"))
+    }
+
+    fn remove_thumbnail(&self, id: &str) {
+        let path = self.thumbnail_path(id);
+        let _ = std::fs::remove_file(&path);
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".tmp");
+        let _ = std::fs::remove_file(PathBuf::from(temporary));
+    }
+
+    /// Drops thumbnails whose download is no longer complete or whose original
+    /// is gone, plus stale version and temporary files.
+    fn reconcile_thumbnails(&self) {
+        let keep: std::collections::HashSet<String> = {
+            let inner = self.lock();
+            inner
+                .records
+                .iter()
+                .filter(|record| {
+                    record.state.status == DownloadStatus::Complete
+                        && record.saved_path.as_deref().is_some_and(Path::is_file)
+                })
+                .map(|record| record.state.id.clone())
+                .collect()
+        };
+        let Ok(entries) = std::fs::read_dir(&self.thumbnail_dir) else {
+            return;
+        };
+        let suffix = format!("-{PREVIEW_CACHE_VERSION}.jpg");
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let keep_file = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(&suffix))
+                .is_some_and(|id| keep.contains(id));
+            if !keep_file {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
     }
 
     fn schedule(self: &Arc<Self>) {
@@ -726,7 +1026,8 @@ impl DownloadManager {
     }
 }
 
-fn trim_records(inner: &mut Inner) {
+fn trim_records(inner: &mut Inner) -> Vec<String> {
+    let mut removed = Vec::new();
     while inner.records.len() > MAX_RECORDS {
         let Some(index) = inner.records.iter().position(|record| {
             matches!(
@@ -734,6 +1035,7 @@ fn trim_records(inner: &mut Inner) {
                 DownloadStatus::Complete
                     | DownloadStatus::Failed
                     | DownloadStatus::Cancelled
+                    | DownloadStatus::Deleted
                     | DownloadStatus::Interrupted
                     | DownloadStatus::Expired
                     | DownloadStatus::Offered
@@ -741,10 +1043,12 @@ fn trim_records(inner: &mut Inner) {
         }) else {
             break;
         };
-        let removed = inner.records.remove(index);
-        inner.tickets.remove(&removed.state.id);
-        inner.cancels.remove(&removed.state.id);
+        let record = inner.records.remove(index);
+        inner.tickets.remove(&record.state.id);
+        inner.cancels.remove(&record.state.id);
+        removed.push(record.state.id);
     }
+    removed
 }
 
 fn safe_file_name(name: &str) -> String {
@@ -1040,16 +1344,45 @@ mod tests {
         }
     }
 
-    fn offer(id: &str) -> FileOffer {
+    fn offer_with(id: &str, name: &str, mime: &str, size: u64) -> FileOffer {
         FileOffer {
             id: id.to_owned(),
             tool_call_id: "call-1".to_owned(),
             request_id: "request-1".to_owned(),
-            name: "backup.tar".to_owned(),
-            mime: "application/x-tar".to_owned(),
-            size: 4,
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            size,
             ticket: "secret-ticket".to_owned(),
         }
+    }
+
+    fn offer(id: &str) -> FileOffer {
+        offer_with(id, "backup.tar", "application/x-tar", 4)
+    }
+
+    fn image_offer(id: &str, mime: &str, size: u64) -> FileOffer {
+        offer_with(id, "photo.png", mime, size)
+    }
+
+    fn png_bytes(width: u32, height: u32, pixel: image::Rgba<u8>) -> Vec<u8> {
+        let buffer = image::RgbaImage::from_pixel(width, height, pixel);
+        let mut output = std::io::Cursor::new(Vec::new());
+        buffer
+            .write_to(&mut output, image::ImageFormat::Png)
+            .expect("encode png");
+        output.into_inner()
+    }
+
+    async fn complete_image(harness: &Harness, id: &str, name: &str, mime: &str, bytes: &[u8]) {
+        harness
+            .manager
+            .offer(offer_with(id, name, mime, bytes.len() as u64));
+        harness.manager.start(id).expect("start download");
+        wait_for(harness, |state| {
+            state.id == id && state.status == DownloadStatus::Complete
+        })
+        .await;
+        std::fs::write(harness.directory.join(format!("{id}-{name}")), bytes).expect("write image");
     }
 
     async fn wait_for(
@@ -1082,6 +1415,215 @@ mod tests {
         assert_eq!(complete.path, Some(DownloadPath::Direct));
         assert!(harness.directory.join("file-1-backup.tar").is_file());
         assert!(harness.manager.completed_path("file-1").is_ok());
+    }
+
+    #[tokio::test]
+    async fn previews_a_completed_image_as_a_jpeg() {
+        let png = png_bytes(200, 100, image::Rgba([200, 30, 40, 255]));
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        complete_image(&harness, "file-1", "photo.png", "image/png", &png).await;
+
+        let encoded = harness.manager.preview("file-1").expect("preview");
+        let thumbnail = STANDARD.decode(encoded).expect("base64");
+        assert!(thumbnail.starts_with(&[0xFF, 0xD8, 0xFF]));
+        let decoded = image::load_from_memory(&thumbnail).expect("jpeg");
+        assert_eq!((decoded.width(), decoded.height()), (200, 100));
+        assert!(harness
+            .directory
+            .join("thumbnails")
+            .join("file-1-v1.jpg")
+            .is_file());
+    }
+
+    #[tokio::test]
+    async fn previews_flatten_transparency_on_white() {
+        let png = png_bytes(16, 16, image::Rgba([0, 0, 0, 0]));
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        complete_image(&harness, "file-1", "photo.png", "image/png", &png).await;
+
+        let encoded = harness.manager.preview("file-1").expect("preview");
+        let thumbnail = STANDARD.decode(encoded).expect("base64");
+        let decoded = image::load_from_memory(&thumbnail).expect("jpeg").to_rgb8();
+        let pixel = decoded.get_pixel(0, 0);
+        assert!(pixel[0] > 230 && pixel[1] > 230 && pixel[2] > 230);
+    }
+
+    #[test]
+    fn preview_dimensions_fit_without_upscaling() {
+        assert_eq!(preview_dimensions(2600, 4045), (617, 960));
+        assert_eq!(preview_dimensions(4045, 2600), (960, 617));
+        assert_eq!(preview_dimensions(100, 50), (100, 50));
+    }
+
+    #[test]
+    fn preview_limits_reject_oversized_pixels_and_edges() {
+        assert!(preview_allowed(4000, 4000));
+        assert!(!preview_allowed(4001, 4000));
+        assert!(!preview_allowed(8193, 1));
+        assert!(!preview_allowed(0, 10));
+    }
+
+    #[tokio::test]
+    async fn previews_use_the_cached_thumbnail_without_decoding_again() {
+        let png = png_bytes(64, 32, image::Rgba([10, 20, 30, 255]));
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        complete_image(&harness, "file-1", "photo.png", "image/png", &png).await;
+
+        let first = harness.manager.preview("file-1").expect("first preview");
+        std::fs::write(
+            harness.directory.join("file-1-photo.png"),
+            vec![0u8; png.len()],
+        )
+        .expect("corrupt original");
+        let second = harness.manager.preview("file-1").expect("cached preview");
+        assert_eq!(first, second);
+    }
+
+    #[tokio::test]
+    async fn cancelling_removes_the_cached_thumbnail() {
+        let png = png_bytes(32, 32, image::Rgba([1, 2, 3, 255]));
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        complete_image(&harness, "file-1", "photo.png", "image/png", &png).await;
+        harness.manager.preview("file-1").expect("preview");
+        let cache = harness.directory.join("thumbnails").join("file-1-v1.jpg");
+        assert!(cache.is_file());
+
+        harness.manager.cancel("file-1").expect("cancel");
+        assert!(!cache.exists());
+    }
+
+    #[tokio::test]
+    async fn deleting_removes_the_saved_file_and_cached_thumbnail() {
+        let png = png_bytes(32, 32, image::Rgba([1, 2, 3, 255]));
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        complete_image(&harness, "file-1", "photo.png", "image/png", &png).await;
+        harness.manager.preview("file-1").expect("preview");
+        let file = harness.directory.join("file-1-photo.png");
+        let cache = harness.directory.join("thumbnails").join("file-1-v1.jpg");
+        assert!(file.is_file());
+        assert!(cache.is_file());
+
+        let state = harness.manager.delete("file-1").expect("delete");
+        assert_eq!(state.status, DownloadStatus::Deleted);
+        assert_eq!(state.path, None);
+        assert!(!file.exists());
+        assert!(!cache.exists());
+        assert_eq!(
+            harness
+                .manager
+                .delete("file-1")
+                .expect_err("already deleted")
+                .code,
+            ErrorCode::Configuration
+        );
+
+        let again = harness
+            .manager
+            .offer(offer_with("file-1", "photo.png", "image/png", 4));
+        assert_eq!(again.status, DownloadStatus::Offered);
+    }
+
+    #[tokio::test]
+    async fn deleting_an_unfinished_download_is_rejected() {
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        harness.manager.offer(offer("file-1"));
+
+        assert_eq!(
+            harness
+                .manager
+                .delete("file-1")
+                .expect_err("incomplete")
+                .code,
+            ErrorCode::Configuration
+        );
+        assert_eq!(
+            harness.manager.delete("missing").expect_err("missing").code,
+            ErrorCode::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_drops_orphan_thumbnails() {
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        let dir = harness.directory.join("thumbnails");
+        std::fs::create_dir_all(&dir).expect("thumbnails dir");
+        let orphan = dir.join("orphan-v1.jpg");
+        std::fs::write(&orphan, [0xFF, 0xD8, 0xFF]).expect("orphan");
+        harness.manager.reconcile_thumbnails();
+        assert!(!orphan.exists());
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_non_images_and_incomplete_downloads() {
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        harness.manager.offer(offer("file-1"));
+        harness.manager.offer(image_offer("file-2", "image/png", 4));
+        harness.manager.start("file-1").expect("start download");
+        wait_for(&harness, |state| state.status == DownloadStatus::Complete).await;
+
+        assert_eq!(
+            harness
+                .manager
+                .preview("file-1")
+                .expect_err("non-image")
+                .code,
+            ErrorCode::Configuration
+        );
+        assert_eq!(
+            harness
+                .manager
+                .preview("file-2")
+                .expect_err("incomplete")
+                .code,
+            ErrorCode::Configuration
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_an_oversized_image() {
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        harness
+            .manager
+            .offer(image_offer("file-1", "image/png", MAX_PREVIEW_BYTES + 1));
+        harness.manager.start("file-1").expect("start download");
+        wait_for(&harness, |state| state.status == DownloadStatus::Complete).await;
+
+        assert_eq!(
+            harness
+                .manager
+                .preview("file-1")
+                .expect_err("oversized")
+                .code,
+            ErrorCode::Configuration
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_an_empty_file() {
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        harness.manager.offer(image_offer("file-1", "image/png", 4));
+        harness.manager.start("file-1").expect("start download");
+        wait_for(&harness, |state| state.status == DownloadStatus::Complete).await;
+        std::fs::write(harness.directory.join("file-1-photo.png"), b"").expect("truncate");
+
+        assert_eq!(
+            harness.manager.preview("file-1").expect_err("empty").code,
+            ErrorCode::Internal
+        );
+    }
+
+    #[tokio::test]
+    async fn preview_rejects_a_missing_file() {
+        let harness = harness_with(Behavior::WriteAndFinish, u64::MAX);
+        harness.manager.offer(image_offer("file-1", "image/png", 4));
+        harness.manager.start("file-1").expect("start download");
+        wait_for(&harness, |state| state.status == DownloadStatus::Complete).await;
+        std::fs::remove_file(harness.directory.join("file-1-photo.png")).expect("remove");
+
+        assert_eq!(
+            harness.manager.preview("file-1").expect_err("missing").code,
+            ErrorCode::NotFound
+        );
     }
 
     #[tokio::test]

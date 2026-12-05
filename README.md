@@ -278,7 +278,7 @@ src-tauri/src/       Rust backend:
   sessions.rs        session and transcript store
   attachments.rs     shared attachment limits, payload validation, and clipboard PNG encoding
   storage/           atomic files, key, config, history, attachment sidecar and byte stores
-  commands.rs        the 33 registered commands and their validation
+  commands.rs        the 35 registered commands and their validation
   events.rs          prompt, connection, history, and notice events
   state.rs, lib.rs   application wiring, window, menu, and shutdown
 src-tauri/gen/android/
@@ -286,14 +286,14 @@ src-tauri/gen/android/
 src-tauri/tests/     Rust unit and integration tests, plus the legacy data fixture
 ```
 
-The 33 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
+The 35 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
 `connection_connect`, `connection_disconnect`, `sessions_list`, `sessions_create`,
 `sessions_activate`, `sessions_get`, `sessions_get_active`, `sessions_rename`, `sessions_delete`,
 `prompt_send`, `prompt_cancel`, `prompt_respond`, `clipboard_write`, `attachment_supported`,
 `commands_catalog`, `attachment_read`, `downloads_list`, `download_start`, `download_pause`,
-`download_resume`, `download_cancel`, `download_open`, `download_save_as`, `clipboard_read_image`,
-`notices_get`, `updater_check`, `updater_install`, `updater_restart`, and
-`updater_open_release_page`. The attachment commands only probe capability, read a stored image,
+`download_resume`, `download_cancel`, `download_delete`, `download_open`, `download_save_as`,
+`download_preview`, `clipboard_read_image`, `notices_get`, `updater_check`, `updater_install`,
+`updater_restart`, and `updater_open_release_page`. The attachment commands only probe capability, read a stored image,
 or read a PNG clipboard image; none accepts a filesystem path. `commands_catalog` returns the
 bounded slash-command catalog; it never carries filesystem paths or tickets.
 
@@ -514,6 +514,9 @@ userData/
     <sessionId>.json         # per-session messages, unchanged legacy format
     <sessionId>.attachments.json  # {version:1, messages:{<messageId>:[metadata]}}
     attachments/<sessionId>/<attachmentId>  # raw attachment bytes, no extension
+  downloads.json             # ticket-free download records
+  downloads/                 # completed originals
+    thumbnails/<fileId>-v1.jpg  # generated JPEG previews, safe to delete
 ```
 
 Attachment metadata lives in a sidecar and bytes in a per-session directory, so the transcript
@@ -556,7 +559,7 @@ previous in-memory state and leaves the transcript intact.
 - The only bridge is one frozen typed object (`src/renderer/src/bridge.ts`) over Tauri
   `invoke`/`listen`. It contains only the documented operations; there is no generic command
   surface, and `window.__TAURI__` is not exposed (`withGlobalTauri: false`).
-- The backend registers exactly 33 commands, checks that the caller is the `main` window, and
+- The backend registers exactly 35 commands, checks that the caller is the `main` window, and
   validates every payload and its length before touching keys, configuration, storage, or the
   network. Invalid requests fail without side effects.
 - Only locally packaged renderer content is loaded. The production CSP disallows remote scripts
@@ -1117,6 +1120,19 @@ git tag --delete v0.2.1
     code blocks, tables, badges, tooltips, settings controls, and focus rings keep readable
     contrast, both sidebar icon buttons stay reachable in the rail at the minimum width, and a
     forced launch shows no flash of the other palette before the first paint.
+28. Ask the assistant for a small PNG, JPEG, GIF, or WebP file and download it. Expected: while the
+    transfer runs the card shows progress; on completion a `Downloaded <file name>` banner appears
+    at the top and disappears without user action after 7 seconds, while the manual dismiss control
+    removes it immediately. The card replaces its **Open** button with a bounded JPEG preview and
+    keeps **Save As** available.
+29. Click the preview, then focus it with `Tab` and press `Enter`. Expected: the operating system
+    opens the full downloaded image both times, the focused preview shows a visible focus ring, and
+    a completed non-image download, an image larger than 16 MiB, or an image beyond the preview
+    decode limits still shows the **Open** button. Restart the app and reopen the session: the
+    preview appears from the on-disk cache without downloading the image again. The **Save As**
+    button keeps its normal height beside the preview, and **Delete** asks for confirmation before
+    removing the saved file and its cached thumbnail; the card then shows `Deleted` and no download
+    actions, while **Cancel** or `Escape` keeps the file.
 
 ### Android end-to-end checklist
 

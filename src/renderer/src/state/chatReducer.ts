@@ -625,7 +625,12 @@ function withPreviews(state: ChatState, updates: Record<string, string>): ChatSt
 }
 
 function appendNotice(notices: NoticeEntry[], notice: AppNotice): NoticeEntry[] {
-  if (notices.some((entry) => entry.message === notice.message)) return notices
+  if (
+    notice.level === 'warning' &&
+    notices.some((entry) => entry.message === notice.message)
+  ) {
+    return notices
+  }
   const next = [...notices, { ...notice, id: nextNoticeId() }]
   return next.length > MAX_NOTICES ? next.slice(next.length - MAX_NOTICES) : next
 }

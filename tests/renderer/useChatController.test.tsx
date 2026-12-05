@@ -69,6 +69,7 @@ const api = vi.hoisted(() => ({
   pauseDownload: vi.fn(),
   resumeDownload: vi.fn(),
   cancelDownload: vi.fn(),
+  deleteDownload: vi.fn(),
   openDownload: vi.fn(),
   saveDownloadAs: vi.fn(),
   copyText: vi.fn(),
@@ -207,6 +208,107 @@ describe('useChatController bootstrap', () => {
       'live notice',
       'startup notice',
     ])
+  })
+})
+
+describe('useChatController notice timeouts', () => {
+  it('removes an auto-dismiss notice at its timeout and keeps warnings', async () => {
+    vi.useFakeTimers()
+    try {
+      await mount()
+      await act(async () => {
+        noticeHandlers[0]?.({ level: 'info', message: 'Downloaded a.png', autoDismissMs: 7000 })
+        noticeHandlers[0]?.({ level: 'warning', message: 'Keep me' })
+      })
+      expect(controller.state.notices.map((notice) => notice.message)).toEqual([
+        'Downloaded a.png',
+        'Keep me',
+      ])
+
+      await act(async () => {
+        vi.advanceTimersByTime(6999)
+      })
+      expect(controller.state.notices.map((notice) => notice.message)).toEqual([
+        'Downloaded a.png',
+        'Keep me',
+      ])
+
+      await act(async () => {
+        vi.advanceTimersByTime(1)
+      })
+      expect(controller.state.notices.map((notice) => notice.message)).toEqual(['Keep me'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('dismisses a notice immediately without a late removal touching another notice', async () => {
+    vi.useFakeTimers()
+    try {
+      await mount()
+      await act(async () => {
+        noticeHandlers[0]?.({ level: 'info', message: 'Downloaded b.png', autoDismissMs: 7000 })
+        noticeHandlers[0]?.({ level: 'warning', message: 'Keep me' })
+      })
+
+      const info = controller.state.notices.find((notice) => notice.level === 'info')
+      await act(async () => {
+        controller.dismissNotice(info!.id)
+      })
+      expect(controller.state.notices.map((notice) => notice.message)).toEqual(['Keep me'])
+
+      await act(async () => {
+        vi.advanceTimersByTime(7000)
+      })
+      expect(controller.state.notices.map((notice) => notice.message)).toEqual(['Keep me'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('gives two same-name info notices separate timers', async () => {
+    vi.useFakeTimers()
+    try {
+      await mount()
+      await act(async () => {
+        noticeHandlers[0]?.({ level: 'info', message: 'Downloaded same.txt', autoDismissMs: 1000 })
+        noticeHandlers[0]?.({ level: 'info', message: 'Downloaded same.txt', autoDismissMs: 2000 })
+      })
+      expect(controller.state.notices).toHaveLength(2)
+
+      await act(async () => {
+        vi.advanceTimersByTime(1000)
+      })
+      expect(controller.state.notices).toHaveLength(1)
+
+      await act(async () => {
+        vi.advanceTimersByTime(1000)
+      })
+      expect(controller.state.notices).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears pending notice timers on unmount', async () => {
+    vi.useFakeTimers()
+    try {
+      await mount()
+      await act(async () => {
+        noticeHandlers[0]?.({ level: 'info', message: 'Downloaded c.png', autoDismissMs: 7000 })
+      })
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+
+      await act(async () => {
+        root?.unmount()
+      })
+      root = null
+      container?.remove()
+      container = null
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 

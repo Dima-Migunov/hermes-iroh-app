@@ -145,6 +145,7 @@ const DOWNLOAD_STATUSES = new Set([
   'complete',
   'failed',
   'cancelled',
+  'deleted',
   'expired',
 ])
 
@@ -379,12 +380,22 @@ const api: IpcApi = {
       payload: { fileId: requireFileId(fileId, 'file id') },
     }),
 
+  deleteDownload: async (fileId: string) =>
+    call<DownloadState>('download_delete', {
+      payload: { fileId: requireFileId(fileId, 'file id') },
+    }),
+
   openDownload: async (fileId: string) => {
     await call('download_open', { payload: { fileId: requireFileId(fileId, 'file id') } })
   },
 
   saveDownloadAs: async (fileId: string) =>
     call<boolean>('download_save_as', {
+      payload: { fileId: requireFileId(fileId, 'file id') },
+    }),
+
+  previewDownload: async (fileId: string) =>
+    call<string>('download_preview', {
       payload: { fileId: requireFileId(fileId, 'file id') },
     }),
 

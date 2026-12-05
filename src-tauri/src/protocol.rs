@@ -561,6 +561,8 @@ pub enum NoticeLevel {
 pub struct AppNotice {
     pub level: NoticeLevel,
     pub message: String,
+    #[serde(rename = "autoDismissMs", skip_serializing_if = "Option::is_none")]
+    pub auto_dismiss_ms: Option<u64>,
 }
 
 impl AppNotice {
@@ -568,6 +570,7 @@ impl AppNotice {
         Self {
             level: NoticeLevel::Info,
             message: message.into(),
+            auto_dismiss_ms: None,
         }
     }
 
@@ -575,7 +578,13 @@ impl AppNotice {
         Self {
             level: NoticeLevel::Warning,
             message: message.into(),
+            auto_dismiss_ms: None,
         }
+    }
+
+    pub fn with_auto_dismiss(mut self, milliseconds: u64) -> Self {
+        self.auto_dismiss_ms = Some(milliseconds);
+        self
     }
 }
 
@@ -1315,6 +1324,28 @@ mod tests {
         assert_eq!(
             value,
             serde_json::json!({ "level": "info", "message": "Downloaded file.bin" })
+        );
+    }
+
+    #[test]
+    fn auto_dismiss_is_serialized_only_when_set() {
+        let value =
+            serde_json::to_value(AppNotice::info("Downloaded file.bin").with_auto_dismiss(7_000))
+                .expect("notice");
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "level": "info",
+                "message": "Downloaded file.bin",
+                "autoDismissMs": 7_000
+            })
+        );
+
+        let warning =
+            serde_json::to_value(AppNotice::warning("history warning")).expect("warning notice");
+        assert_eq!(
+            warning,
+            serde_json::json!({ "level": "warning", "message": "history warning" })
         );
     }
 

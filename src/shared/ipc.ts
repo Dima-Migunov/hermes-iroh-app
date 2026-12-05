@@ -60,8 +60,10 @@ export interface IpcApi {
   pauseDownload(fileId: string): Promise<DownloadState>
   resumeDownload(fileId: string): Promise<DownloadState>
   cancelDownload(fileId: string): Promise<DownloadState>
+  deleteDownload(fileId: string): Promise<DownloadState>
   openDownload(fileId: string): Promise<void>
   saveDownloadAs(fileId: string): Promise<boolean>
+  previewDownload(fileId: string): Promise<string>
   onDownloadState(handler: (state: DownloadState) => void): () => void
   clipboardReadImage(): Promise<{ mime: string; data: string } | null>
   checkForUpdate(): Promise<UpdaterState>

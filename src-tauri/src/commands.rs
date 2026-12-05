@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,10 @@ const SESSION_ID_LIMIT: usize = 128;
 const PROMPT_TEXT_LIMIT: usize = 200_000;
 const CONFIG_FIELD_LIMIT: usize = 4_096;
 const CLIPBOARD_TEXT_LIMIT: usize = 2_000_000;
+
+/// One decode at a time keeps the preview peak memory independent of how many
+/// image cards are visible.
+static PREVIEW_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -707,6 +712,17 @@ pub async fn download_cancel(
 }
 
 #[tauri::command]
+pub async fn download_delete(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<DownloadState, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    state.downloads.delete(&file_id)
+}
+
+#[tauri::command]
 pub async fn download_open(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -750,6 +766,24 @@ pub async fn download_save_as(
     std::fs::copy(&path, &target)
         .map_err(|_| AppError::internal("The downloaded file could not be saved."))?;
     Ok(true)
+}
+
+#[tauri::command]
+pub async fn download_preview(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    payload: DownloadTargetPayload,
+) -> Result<String, AppError> {
+    ensure_main_window(&window)?;
+    let file_id = parse_file_id(payload)?;
+    let _slot = PREVIEW_SLOT
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal("The image preview is unavailable."))?;
+    let downloads = Arc::clone(&state.downloads);
+    tokio::task::spawn_blocking(move || downloads.preview(&file_id))
+        .await
+        .map_err(|_| AppError::internal("The downloaded file could not be read."))?
 }
 
 #[tauri::command]
@@ -1000,14 +1034,16 @@ mod tests {
         assert!(handlers.contains("commands::download_pause"));
         assert!(handlers.contains("commands::download_resume"));
         assert!(handlers.contains("commands::download_cancel"));
+        assert!(handlers.contains("commands::download_delete"));
         assert!(handlers.contains("commands::download_open"));
         assert!(handlers.contains("commands::download_save_as"));
+        assert!(handlers.contains("commands::download_preview"));
         assert!(handlers.contains("commands::clipboard_read_image"));
         assert!(handlers.contains("commands::updater_check"));
         assert!(handlers.contains("commands::updater_install"));
         assert!(handlers.contains("commands::updater_restart"));
         assert!(handlers.contains("commands::updater_open_release_page"));
-        assert_eq!(handlers.matches("commands::").count(), 33);
+        assert_eq!(handlers.matches("commands::").count(), 35);
         assert!(source.contains("is_session_busy(&session_id)"));
         assert!(source.contains("cancel_prompt(session_id.as_deref())"));
     }
@@ -1041,6 +1077,26 @@ mod tests {
     fn rejects_a_non_string_session_id() {
         let error = parse_session_id(json!(42)).expect_err("invalid session id");
         assert_eq!(error.code, ErrorCode::Configuration);
+    }
+
+    #[test]
+    fn validates_download_preview_file_ids() {
+        assert_eq!(
+            parse_file_id(DownloadTargetPayload {
+                file_id: "file_1-ok".to_owned()
+            })
+            .expect("valid id"),
+            "file_1-ok"
+        );
+
+        let long = "x".repeat(65);
+        for id in ["", "../escape", "with space", long.as_str()] {
+            let error = parse_file_id(DownloadTargetPayload {
+                file_id: id.to_owned(),
+            })
+            .expect_err("invalid id");
+            assert_eq!(error.code, ErrorCode::Configuration);
+        }
     }
 
     #[test]

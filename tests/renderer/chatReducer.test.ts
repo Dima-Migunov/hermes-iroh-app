@@ -781,6 +781,21 @@ describe('chatReducer terminal failures', () => {
     expect(state.notices).toHaveLength(0)
   })
 
+  it('adds repeated info notices separately but still deduplicates warnings', () => {
+    let state = bootstrapped()
+    const info = { level: 'info' as const, message: 'Downloaded notes.txt' }
+
+    state = chatReducer(state, { type: 'notice/add', notice: info })
+    state = chatReducer(state, { type: 'notice/add', notice: info })
+    expect(state.notices).toHaveLength(2)
+    expect(state.notices[0]?.id).not.toBe(state.notices[1]?.id)
+
+    const warning = { level: 'warning' as const, message: 'same warning' }
+    state = chatReducer(state, { type: 'notice/add', notice: warning })
+    state = chatReducer(state, { type: 'notice/add', notice: warning })
+    expect(state.notices.filter((notice) => notice.message === 'same warning')).toHaveLength(1)
+  })
+
   it('merges bootstrap notices with notices that already arrived', () => {
     const arrived = { level: 'warning' as const, message: 'live notice' }
     let state = chatReducer(initialChatState, { type: 'notice/add', notice: arrived })

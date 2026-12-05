@@ -184,6 +184,7 @@ export type DownloadStatus =
   | 'complete'
   | 'failed'
   | 'cancelled'
+  | 'deleted'
   | 'expired'
 
 export interface DownloadState {
@@ -317,6 +318,7 @@ export type PromptEvent =
 export interface AppNotice {
   level: 'info' | 'warning'
   message: string
+  autoDismissMs?: number
 }
 
 export type UpdaterPhase = 'idle' | 'available' | 'downloading' | 'ready' | 'failed'

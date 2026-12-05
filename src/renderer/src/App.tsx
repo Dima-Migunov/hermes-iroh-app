@@ -8,6 +8,7 @@ import { Sidebar } from './components/Sidebar'
 import { UpdateNotice } from './components/UpdateNotice'
 import { Button } from '@/components/ui/button'
 import { formatWindowTitle } from './connection'
+import { bridge } from './bridge'
 import type { FileActions } from './fileDownloads'
 import { isMobileRuntime } from './runtime'
 import { useChatController } from './useChatController'
@@ -28,6 +29,7 @@ export default function App() {
     pauseDownload,
     resumeDownload,
     cancelDownload,
+    deleteDownload,
     openDownload,
     saveDownloadAs,
   } = chat
@@ -64,14 +66,18 @@ export default function App() {
       cancel: (fileId) => {
         void cancelDownload(fileId)
       },
+      delete: (fileId) => {
+        void deleteDownload(fileId)
+      },
       open: (fileId) => {
         void openDownload(fileId)
       },
       saveAs: (fileId) => {
         void saveDownloadAs(fileId)
       },
+      preview: (fileId) => bridge.previewDownload(fileId),
     }),
-    [cancelDownload, openDownload, pauseDownload, resumeDownload, saveDownloadAs, startDownload],
+    [cancelDownload, deleteDownload, openDownload, pauseDownload, resumeDownload, saveDownloadAs, startDownload],
   )
 
   const handleWorkingChange = useCallback((sessionId: string, working: boolean): void => {

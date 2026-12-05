@@ -86,8 +86,10 @@ pub fn run() {
             commands::download_pause,
             commands::download_resume,
             commands::download_cancel,
+            commands::download_delete,
             commands::download_open,
             commands::download_save_as,
+            commands::download_preview,
             commands::clipboard_read_image,
             commands::notices_get,
             commands::updater_check,
@@ -224,7 +226,10 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
             let events = Arc::clone(&events);
             Arc::new(move |state| {
                 if state.status == DownloadStatus::Complete {
-                    events.notice(AppNotice::info(format!("Downloaded {}", state.name)));
+                    events.notice(
+                        AppNotice::info(format!("Downloaded {}", state.name))
+                            .with_auto_dismiss(7_000),
+                    );
                 }
                 events.download_state(state)
             })

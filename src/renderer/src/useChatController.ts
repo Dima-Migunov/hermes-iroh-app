@@ -22,6 +22,7 @@ export interface ChatController {
   pauseDownload(fileId: string): Promise<void>
   resumeDownload(fileId: string): Promise<void>
   cancelDownload(fileId: string): Promise<void>
+  deleteDownload(fileId: string): Promise<void>
   openDownload(fileId: string): Promise<void>
   saveDownloadAs(fileId: string): Promise<void>
 }
@@ -33,6 +34,7 @@ export function useChatController(): ChatController {
 
   const selectionSeq = useRef(0)
   const listSeq = useRef(0)
+  const noticeTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>())
 
   useEffect(() => {
     const api = bridge
@@ -115,6 +117,34 @@ export function useChatController(): ChatController {
 
   const trackPromptSend = useCallback((sessionId: string, text: string): void => {
     dispatch({ type: 'preview/sent', sessionId, text })
+  }, [])
+
+  useEffect(() => {
+    const timers = noticeTimers.current
+    const live = new Set(state.notices.map((notice) => notice.id))
+    for (const [id, timer] of timers) {
+      if (live.has(id)) continue
+      clearTimeout(timer)
+      timers.delete(id)
+    }
+    for (const notice of state.notices) {
+      if (notice.autoDismissMs === undefined || timers.has(notice.id)) continue
+      timers.set(
+        notice.id,
+        setTimeout(() => {
+          timers.delete(notice.id)
+          dispatch({ type: 'notice/dismiss', id: notice.id })
+        }, notice.autoDismissMs),
+      )
+    }
+  }, [state.notices])
+
+  useEffect(() => {
+    const timers = noticeTimers.current
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer)
+      timers.clear()
+    }
   }, [])
 
   const createSession = useCallback(async (): Promise<void> => {
@@ -220,6 +250,10 @@ export function useChatController(): ChatController {
     (fileId: string) => applyDownloadState(bridge.cancelDownload(fileId)),
     [applyDownloadState],
   )
+  const deleteDownload = useCallback(
+    (fileId: string) => applyDownloadState(bridge.deleteDownload(fileId)),
+    [applyDownloadState],
+  )
   const openDownload = useCallback(async (fileId: string): Promise<void> => {
     try {
       await bridge.openDownload(fileId)
@@ -249,6 +283,7 @@ export function useChatController(): ChatController {
     pauseDownload,
     resumeDownload,
     cancelDownload,
+    deleteDownload,
     openDownload,
     saveDownloadAs,
   }

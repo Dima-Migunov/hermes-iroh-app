@@ -1,6 +1,6 @@
 [package]
 name = "hermes-iroh-app"
-version = "0.17.1"
+version = "0.18.4"
 description = "Desktop client for the Hermes Agent Iroh-channel plugin"
 authors = ["Hermes Iroh App Contributors"]
 license = "MIT"
@@ -30,6 +30,7 @@ url = "2"
 regex = "1"
 rand = "0.10"
 png = "0.18"
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 semver = "1"
 iroh = "=1.6.0"
 iroh-tickets = "=1.0.0"
