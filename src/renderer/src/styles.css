@@ -2877,6 +2877,10 @@ textarea:disabled {
   overflow-wrap: anywhere;
 }
 
+.composer-metadata-item {
+  white-space: nowrap;
+}
+
 .empty-state {
   position: relative;
   max-width: 520px;
@@ -3194,6 +3198,10 @@ textarea:disabled {
     align-items: center;
   }
 
+  .app--compact .composer-model-provider {
+    display: none;
+  }
+
   .model-picker-dialog {
     top: 0;
     left: 0;
@@ -3217,11 +3225,14 @@ textarea:disabled {
   .app--compact .composer-metadata {
     min-width: 0;
     max-width: 100%;
-    overflow-wrap: anywhere;
   }
 
   .app--compact .composer-metadata {
     text-align: right;
+  }
+
+  .app--compact .composer-actions {
+    display: none;
   }
 
   .app--compact .composer-field-footer {

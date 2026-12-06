@@ -131,14 +131,21 @@ describe('compact session rows', () => {
 })
 
 describe('compact composer, settings, and notices', () => {
-  it('lets composer hints and metadata wrap within the narrow workspace', () => {
+  it('keeps composer metadata values atomic and hides the hint row', () => {
     const block = compactBlock()
 
+    expect(css).toMatch(/\.composer-metadata-item\s*\{[^}]*white-space:\s*nowrap/)
     expect(block).toMatch(
-      /\.app--compact \.composer-hint,\s*\.app--compact \.composer-metadata\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%;[^}]*overflow-wrap:\s*anywhere/,
+      /\.app--compact \.composer-hint,\s*\.app--compact \.composer-metadata\s*\{[^}]*min-width:\s*0;[^}]*max-width:\s*100%/,
+    )
+    expect(block).not.toMatch(
+      /\.app--compact \.composer-metadata\s*\{[^}]*overflow-wrap:\s*anywhere/,
     )
     expect(block).toMatch(
       /\.app--compact \.composer-metadata\s*\{[^}]*text-align:\s*right/,
+    )
+    expect(block).toMatch(
+      /\.app--compact \.composer-actions\s*\{[^}]*display:\s*none/,
     )
     expect(block).toMatch(
       /\.app--compact \.composer-field-footer\s*\{[^}]*padding-right:\s*60px/,
@@ -146,6 +153,15 @@ describe('compact composer, settings, and notices', () => {
     expect(block).toMatch(
       /\.app--compact \.composer-attach-button\s*\{[^}]*width:\s*44px;[^}]*height:\s*44px/,
     )
+  })
+
+  it('hides the model provider label on compact screens', () => {
+    const block = compactBlock()
+
+    expect(block).toMatch(
+      /\.app--compact \.composer-model-provider\s*\{[^}]*display:\s*none/,
+    )
+    expect(cssRule('.composer-model-provider')).not.toMatch(/display:\s*none/)
   })
 
   it('allows settings content and inputs to shrink without page overflow', () => {

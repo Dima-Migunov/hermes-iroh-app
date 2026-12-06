@@ -362,6 +362,17 @@ describe('selectLatestResponseMetadata', () => {
 })
 
 describe('Composer metadata placement', () => {
+  it('keeps each value and its leading separator in one metadata item', () => {
+    const html = renderMetadata(fullMetadata)
+
+    expect(html).toMatch(
+      /<span class="composer-metadata-item"> · 217\.4K \/ 1M \(22%\)<\/span>/,
+    )
+    expect(textContent(html)).toBe(
+      'Qwen/Qwen3.7-Flash · 103.4 tok/s · 217.4K / 1M (22%) · $0.00',
+    )
+  })
+
   it('renders the status inside the field footer and the hint below the field', () => {
     const html = renderToStaticMarkup(
       <Composer disabled={false} generating={false} metadata={fullMetadata} onSend={send} onStop={stop} />,

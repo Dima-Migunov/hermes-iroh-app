@@ -28,10 +28,10 @@ export const ComposerMetadata = memo(function ComposerMetadata({
   metadata,
   modelControl,
 }: ComposerMetadataProps) {
-  const details = metadata ? detailsText(metadata) : undefined
+  const parts = metadata ? detailsParts(metadata) : []
   const fallbackModel = metadata?.model
   const hasModel = modelControl !== undefined || fallbackModel !== undefined
-  if (!hasModel && !details) return null
+  if (!hasModel && parts.length === 0) return null
 
   return (
     <span className="composer-metadata">
@@ -63,8 +63,11 @@ export const ComposerMetadata = memo(function ComposerMetadata({
       ) : fallbackModel !== undefined ? (
         <span className="composer-metadata-model">{fallbackModel}</span>
       ) : null}
-      {hasModel && details ? ' · ' : null}
-      {details ? <span className="composer-metadata-details">{details}</span> : null}
+      {parts.map((part, index) => (
+        <span key={part} className="composer-metadata-item">
+          {index === 0 && !hasModel ? part : ` · ${part}`}
+        </span>
+      ))}
     </span>
   )
 })
@@ -79,8 +82,8 @@ export function statusText(metadata: ResponseMetadata): string | undefined {
   return parts.length > 0 ? parts.join(' · ') : undefined
 }
 
-/** The non-model metadata shown after the model selector. */
-export function detailsText(metadata: ResponseMetadata): string | undefined {
+/** The non-model metadata shown after the model selector, one value per item. */
+export function detailsParts(metadata: ResponseMetadata): string[] {
   const parts: string[] = []
 
   if (metadata.model) {
@@ -94,6 +97,11 @@ export function detailsText(metadata: ResponseMetadata): string | undefined {
   const cost = metadata.session_usage?.estimated_cost_usd
   if (cost !== undefined) parts.push(USD_FORMAT.format(cost))
 
+  return parts
+}
+
+export function detailsText(metadata: ResponseMetadata): string | undefined {
+  const parts = detailsParts(metadata)
   return parts.length > 0 ? parts.join(' · ') : undefined
 }
 
