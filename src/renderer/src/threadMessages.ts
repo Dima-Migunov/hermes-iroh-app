@@ -117,6 +117,8 @@ export function runtimeAttachmentPayloads(
 
   for (const part of message.content) {
     let attachment: AttachmentPayload | undefined
+    const fallbackId = () =>
+      `attachment-${message.id ?? 'runtime'}-${attachments.length + 1}`.slice(0, 64)
     if (part.type === 'image') {
       const match = /^data:(image\/[^;,]+);base64,(.*)$/i.exec(part.image)
       if (match) {
@@ -127,7 +129,7 @@ export function runtimeAttachmentPayloads(
             id:
               typeof part.id === 'string' && isValidAttachmentId(part.id)
                 ? part.id
-                : `attachment-${attachments.length + 1}`,
+                : fallbackId(),
             kind: 'image',
             name:
               typeof part.filename === 'string' && isSafeAttachmentName(part.filename)
@@ -152,7 +154,7 @@ export function runtimeAttachmentPayloads(
           id:
             typeof part.id === 'string' && isValidAttachmentId(part.id)
               ? part.id
-              : `attachment-${attachments.length + 1}`,
+              : fallbackId(),
           kind: 'file',
           name:
             typeof part.filename === 'string' && isSafeAttachmentName(part.filename)
@@ -238,6 +240,8 @@ export function toThreadMessages(
 ): ThreadMessageLike[] {
   return messages.map((message) => {
     const metadata = threadMetadata(message)
+    const userAttachments =
+      message.role === 'user' ? (message.attachments ?? []) : []
     return {
       id: message.id,
       role: message.role,
@@ -251,7 +255,24 @@ export function toThreadMessages(
             ),
             status: toAssistantStatus(message),
           }
-        : { content: message.content }),
+        : {
+            content:
+              userAttachments.length > 0
+                ? [
+                    ...(message.content.length > 0
+                      ? [{ type: 'text' as const, text: message.content }]
+                      : []),
+                    ...userAttachments.map((attachment) => ({
+                      type: 'file' as const,
+                      id: attachment.id,
+                      filename: attachment.name,
+                      mimeType: attachment.mime,
+                      data: attachment.id,
+                      sourceType: 'id' as const,
+                    })),
+                  ]
+                : message.content,
+          }),
       ...(metadata ? { metadata } : {}),
     }
   })

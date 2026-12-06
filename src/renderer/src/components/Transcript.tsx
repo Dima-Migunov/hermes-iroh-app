@@ -51,6 +51,7 @@ export function Transcript({
         (message) =>
           message.role !== 'assistant' ||
           message.status === 'streaming' ||
+          message.status === 'interrupted' ||
           message.content.length > 0 ||
           (message.toolCalls?.length ?? 0) > 0 ||
           (message.files?.length ?? 0) > 0,

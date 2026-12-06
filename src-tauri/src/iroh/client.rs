@@ -1,6 +1,4 @@
-#[cfg(test)]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +11,8 @@ use crate::errors::{map_iroh_error_with, AppError, ErrorCode};
 use crate::iroh::bindings::endpoint_builder;
 use crate::line_decoder::LineDecoder;
 use crate::protocol::{
-    parse_model_catalog, parse_server_frame, serialize_attachment_frames, serialize_models_request,
+    parse_delete_session_response, parse_model_catalog, parse_server_frame,
+    serialize_attachment_frames, serialize_delete_session_request, serialize_models_request,
     serialize_prompt, serialize_ui_response, AttachmentPayload, ClientConfig, ConnectionState,
     ConnectionStatus, HelloFrame, ModelCatalog, PromptEvent, PromptStateMachine, ServerFeatures,
     SlashCommand, SlashCommandArgumentMode, UiResponseFrame, HELLO_PROTOCOL_VERSION,
@@ -29,6 +28,9 @@ pub const ATTACHMENT_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 // Keeps the QUIC connection alive while a long tool call produces no server frames.
 pub const PROMPT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const READ_CHUNK_BYTES: usize = 64 * 1024;
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Whole deletion probe and request must finish within this bound.
+pub const AGENT_DELETE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const RETRY_SENTENCE: &str = "Retrying automatically in ";
 
@@ -151,6 +153,25 @@ enum OpenError {
     Failed(AppError),
 }
 
+/// What the gateway reported for one agent session deletion request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSessionDeletion {
+    Deleted,
+    NotFound,
+    Unsupported,
+    Unreachable,
+}
+
+fn is_unreachable(error: &AppError) -> bool {
+    matches!(
+        error.code,
+        ErrorCode::Timeout
+            | ErrorCode::Network
+            | ErrorCode::ConnectionClosed
+            | ErrorCode::ConnectionRefused
+    )
+}
+
 fn parse_server_features_response(line: &str) -> Result<ServerFeatures, AppError> {
     let response: serde_json::Value = serde_json::from_str(line)
         .map_err(|_| AppError::protocol("The server returned an invalid capability response."))?;
@@ -178,11 +199,16 @@ fn parse_server_features_response(line: &str) -> Result<ServerFeatures, AppError
                 attachments: has("attachments"),
                 blobs_out: has("blobs-out"),
                 models: has("models"),
+                session_delete: has("session-delete"),
                 commands: parse_command_catalog(response.get("commands")),
             })
         }
         Some("error") => {
-            if response.get("code").and_then(serde_json::Value::as_str) == Some("invalid_prompt") {
+            let code = response
+                .get("code")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| response.get("message").and_then(serde_json::Value::as_str));
+            if code == Some("invalid_prompt") {
                 return Ok(ServerFeatures::default());
             }
             let message = response
@@ -240,13 +266,20 @@ pub struct IrohClient {
     get_config: ConfigProvider,
     connect_timeout: Duration,
     idle_timeout: Duration,
+    heartbeat_interval: Duration,
+    probe_timeout: Duration,
+    agent_delete_timeout: Duration,
     attachment_upload_timeout: Duration,
     attachment_chunk_idle_timeout: Duration,
     endpoint: Mutex<Option<Endpoint>>,
     capability: Mutex<Option<(ClientConfig, Option<bool>)>>,
     command_catalog: Mutex<Option<(ClientConfig, Vec<SlashCommand>)>>,
+    /// Serializes capability/control streams. The gateway caps streams per node, and a
+    /// prompt's hello must not overlap a catalog or deletion stream.
+    control: Mutex<()>,
     shared: Arc<Shared>,
     shutting_down: AtomicBool,
+    successful_prompts: AtomicUsize,
     connecting: Mutex<Option<CancellationToken>>,
     #[cfg(test)]
     attempts_started: AtomicUsize,
@@ -270,11 +303,15 @@ impl IrohClient {
             get_config,
             connect_timeout: connect_timeout.unwrap_or(CONNECT_TIMEOUT),
             idle_timeout: PROMPT_IDLE_TIMEOUT,
+            heartbeat_interval: PROMPT_HEARTBEAT_INTERVAL,
+            probe_timeout: PROBE_TIMEOUT,
+            agent_delete_timeout: AGENT_DELETE_TIMEOUT,
             attachment_upload_timeout: ATTACHMENT_UPLOAD_TIMEOUT,
             attachment_chunk_idle_timeout: ATTACHMENT_CHUNK_IDLE_TIMEOUT,
             endpoint: Mutex::new(None),
             capability: Mutex::new(None),
             command_catalog: Mutex::new(None),
+            control: Mutex::new(()),
             shared: Arc::new(Shared {
                 status: std::sync::Mutex::new(ConnectionStatus::disconnected()),
                 status_tx,
@@ -282,6 +319,7 @@ impl IrohClient {
                 connection: Mutex::new(None),
             }),
             shutting_down: AtomicBool::new(false),
+            successful_prompts: AtomicUsize::new(0),
             connecting: Mutex::new(None),
             #[cfg(test)]
             attempts_started: AtomicUsize::new(0),
@@ -329,6 +367,11 @@ impl IrohClient {
         self.max_attempts_in_flight.load(Ordering::SeqCst)
     }
 
+    /// How many prompts have produced a terminal `done` on any connection.
+    pub fn successful_prompt_count(&self) -> usize {
+        self.successful_prompts.load(Ordering::SeqCst)
+    }
+
     /// Keeps the current failure message and appends when the next automatic attempt is due.
     /// A previously appended sentence is replaced rather than repeated.
     pub fn report_automatic_retry(&self, delay: Duration) {
@@ -363,6 +406,7 @@ impl IrohClient {
     }
 
     pub async fn attachment_supported(&self) -> Result<bool, AppError> {
+        let _control = self.control.lock().await;
         let mut capability = self.capability.lock().await;
         let config = (self.get_config)();
 
@@ -378,7 +422,7 @@ impl IrohClient {
         }
 
         let result = self
-            .probe_server_features(HelloFrame::current())
+            .probe_server_features(HelloFrame::current(), CancellationToken::new())
             .await
             .map(|features| features.attachments);
         *capability = Some((config, result.as_ref().ok().copied()));
@@ -388,6 +432,7 @@ impl IrohClient {
     /// Returns the gateway command catalog, probing the dedicated `commands` hello once
     /// per configured target. A failed probe is not cached so the next open retries.
     pub async fn server_commands(&self) -> Result<Vec<SlashCommand>, AppError> {
+        let _control = self.control.lock().await;
         let mut catalog = self.command_catalog.lock().await;
         let config = (self.get_config)();
 
@@ -400,7 +445,7 @@ impl IrohClient {
         }
 
         let commands = self
-            .probe_server_features(HelloFrame::requesting_commands())
+            .probe_server_features(HelloFrame::requesting_commands(), CancellationToken::new())
             .await
             .map(|features| features.commands)?;
         *catalog = Some((config, commands.clone()));
@@ -411,7 +456,11 @@ impl IrohClient {
     /// requested when the fresh hello advertises `models`, so an old server never
     /// receives an unknown frame and the renderer can hide the control.
     pub async fn server_models(&self, session_id: &str) -> Result<ModelCatalog, AppError> {
-        let features = self.negotiate_features().await?;
+        let _control = self.control.lock().await;
+        let deadline = tokio::time::Instant::now() + self.probe_timeout;
+        let features = self
+            .probe_server_features_until(HelloFrame::current(), CancellationToken::new(), deadline)
+            .await?;
         if !features.models {
             return Err(AppError::not_found(
                 "The server does not provide a model catalog.",
@@ -419,28 +468,61 @@ impl IrohClient {
         }
 
         let cancel = CancellationToken::new();
-        let (mut send, mut recv) = match self.open_with_reconnect(&cancel).await {
-            Ok(streams) => streams,
-            Err(OpenError::Cancelled) => {
+        let opened = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => None,
+            streams = self.open_with_reconnect(&cancel) => Some(streams),
+        };
+        let (mut send, mut recv) = match opened {
+            Some(Ok(streams)) => streams,
+            Some(Err(OpenError::Cancelled)) => {
                 return Err(AppError::internal(
                     "The model catalog request was cancelled.",
                 ));
             }
-            Err(OpenError::Failed(error)) => return Err(error),
+            Some(Err(OpenError::Failed(error))) => return Err(error),
+            None => {
+                return Err(AppError::new(
+                    ErrorCode::Timeout,
+                    "The server did not return the model catalog in time.",
+                ));
+            }
         };
 
         let request = serialize_models_request(session_id);
-        if let Err(error) = send.write_all(request.as_bytes()).await {
-            let _ = recv.stop(0u32.into());
-            return Err(map_iroh_error_with(&error, true));
+        let written = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => None,
+            result = send.write_all(request.as_bytes()) => Some(result),
+        };
+        match written {
+            None => {
+                let _ = recv.stop(0u32.into());
+                return Err(AppError::new(
+                    ErrorCode::Timeout,
+                    "The server did not return the model catalog in time.",
+                ));
+            }
+            Some(Err(error)) => {
+                let _ = recv.stop(0u32.into());
+                return Err(map_iroh_error_with(&error, true));
+            }
+            Some(Ok(())) => {}
         }
         let _ = send.finish();
 
         let mut decoder = LineDecoder::new();
         let mut buffer = [0u8; READ_CHUNK_BYTES];
         let result = loop {
-            match tokio::time::timeout(self.connect_timeout, recv.read(&mut buffer)).await {
-                Ok(Ok(Some(size))) => {
+            let read = tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    break Err(AppError::new(
+                        ErrorCode::Timeout,
+                        "The server did not return the model catalog in time.",
+                    ));
+                }
+                result = recv.read(&mut buffer) => result,
+            };
+            match read {
+                Ok(Some(size)) => {
                     let lines = match decoder.push(&buffer[..size]) {
                         Ok(lines) => lines,
                         Err(error) => break Err(error),
@@ -449,23 +531,123 @@ impl IrohClient {
                         break parse_model_catalog(&line);
                     }
                 }
-                Ok(Ok(None)) => {
+                Ok(None) => {
                     break Err(AppError::new(
                         ErrorCode::ConnectionClosed,
                         "The server closed the connection during the model catalog request.",
                     ));
                 }
-                Ok(Err(error)) => break Err(map_iroh_error_with(&error, true)),
-                Err(_) => {
-                    break Err(AppError::new(
-                        ErrorCode::Timeout,
-                        "The server did not return the model catalog in time.",
-                    ));
-                }
+                Err(error) => break Err(map_iroh_error_with(&error, true)),
             }
         };
         let _ = recv.stop(0u32.into());
         result
+    }
+
+    /// Deletes the matching Hermes session when the gateway supports it.
+    ///
+    /// A fresh hello decides capability: a missing feature or an old server is
+    /// `Unsupported`, and a hello connection failure is `Unreachable`. Once the
+    /// capability is known, any request failure is an error so the caller keeps local
+    /// history and can retry safely.
+    pub async fn delete_agent_session(
+        &self,
+        session_id: &str,
+    ) -> Result<AgentSessionDeletion, AppError> {
+        crate::commands::validate_session_id(session_id)?;
+        let _control = self.control.lock().await;
+        let deadline = tokio::time::Instant::now() + self.agent_delete_timeout;
+        let features = match self
+            .probe_server_features_until(HelloFrame::current(), CancellationToken::new(), deadline)
+            .await
+        {
+            Ok(features) => features,
+            Err(error) if is_unreachable(&error) => return Ok(AgentSessionDeletion::Unreachable),
+            Err(error) => return Err(error),
+        };
+        if !features.session_delete {
+            return Ok(AgentSessionDeletion::Unsupported);
+        }
+
+        let cancel = CancellationToken::new();
+        let opened = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => None,
+            streams = self.open_with_reconnect(&cancel) => Some(streams),
+        };
+        let (mut send, mut recv) = match opened {
+            Some(Ok(streams)) => streams,
+            Some(Err(OpenError::Cancelled)) => {
+                return Err(AppError::internal("The session deletion was cancelled."));
+            }
+            Some(Err(OpenError::Failed(error))) => return Err(error),
+            None => {
+                return Err(AppError::new(
+                    ErrorCode::Timeout,
+                    "The server did not accept the session deletion request in time.",
+                ));
+            }
+        };
+
+        let request = serialize_delete_session_request(session_id);
+        let written = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => None,
+            result = send.write_all(request.as_bytes()) => Some(result),
+        };
+        match written {
+            None => {
+                let _ = recv.stop(0u32.into());
+                return Err(AppError::new(
+                    ErrorCode::Timeout,
+                    "The server did not accept the session deletion request in time.",
+                ));
+            }
+            Some(Err(error)) => {
+                let _ = recv.stop(0u32.into());
+                return Err(map_iroh_error_with(&error, true));
+            }
+            Some(Ok(())) => {}
+        }
+        let _ = send.finish();
+
+        let mut decoder = LineDecoder::new();
+        let mut buffer = [0u8; READ_CHUNK_BYTES];
+        let deleted = loop {
+            let read = tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    break Err(AppError::new(
+                        ErrorCode::Timeout,
+                        "The server did not confirm the session deletion in time.",
+                    ));
+                }
+                result = recv.read(&mut buffer) => result,
+            };
+            match read {
+                Ok(Some(size)) => {
+                    let lines = match decoder.push(&buffer[..size]) {
+                        Ok(lines) => lines,
+                        Err(error) => break Err(error),
+                    };
+                    if let Some(line) = lines.into_iter().next() {
+                        break parse_delete_session_response(&line, session_id);
+                    }
+                }
+                Ok(None) => {
+                    break Err(AppError::new(
+                        ErrorCode::ConnectionClosed,
+                        "The server closed the connection during the session deletion request.",
+                    ));
+                }
+                Err(error) => break Err(map_iroh_error_with(&error, true)),
+            }
+        };
+        let _ = recv.stop(0u32.into());
+        deleted.map(|deleted| {
+            if deleted {
+                AgentSessionDeletion::Deleted
+            } else {
+                AgentSessionDeletion::NotFound
+            }
+        })
     }
 
     /// Sends this client's protocol-3 hello and returns the server's features.
@@ -474,34 +656,106 @@ impl IrohClient {
     /// must run on the current connection before a prompt can receive `file_ref`
     /// frames. Nothing is cached: a gateway restart must be re-negotiated.
     pub async fn negotiate_features(&self) -> Result<ServerFeatures, AppError> {
-        self.probe_server_features(HelloFrame::current()).await
+        self.negotiate_features_with_cancel(CancellationToken::new())
+            .await
+    }
+
+    /// Like [`negotiate_features`](Self::negotiate_features), but the probe is bounded by
+    /// one 30-second overall deadline and stops when `cancel` fires.
+    pub async fn negotiate_features_with_cancel(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<ServerFeatures, AppError> {
+        let _control = self.control.lock().await;
+        self.probe_server_features(HelloFrame::current(), cancel)
+            .await
     }
 
     async fn probe_server_features(
         &self,
         hello_frame: HelloFrame,
+        cancel: CancellationToken,
     ) -> Result<ServerFeatures, AppError> {
-        let cancel = CancellationToken::new();
-        let (mut send, mut recv) = match self.open_with_reconnect(&cancel).await {
-            Ok(streams) => streams,
-            Err(OpenError::Cancelled) => {
+        let deadline = tokio::time::Instant::now() + self.probe_timeout;
+        self.probe_server_features_until(hello_frame, cancel, deadline)
+            .await
+    }
+
+    async fn probe_server_features_until(
+        &self,
+        hello_frame: HelloFrame,
+        cancel: CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> Result<ServerFeatures, AppError> {
+        let opened = tokio::select! {
+            _ = cancel.cancelled() => None,
+            _ = tokio::time::sleep_until(deadline) => None,
+            result = self.open_with_reconnect(&cancel) => Some(result),
+        };
+        let (mut send, mut recv) = match opened {
+            Some(Ok(streams)) => streams,
+            Some(Err(OpenError::Cancelled)) => {
                 return Err(AppError::internal("The capability probe was cancelled."));
             }
-            Err(OpenError::Failed(error)) => return Err(error),
+            Some(Err(OpenError::Failed(error))) => return Err(error),
+            None if cancel.is_cancelled() => {
+                return Err(AppError::internal("The capability probe was cancelled."));
+            }
+            None => {
+                return Err(AppError::new(
+                    ErrorCode::Timeout,
+                    "The server did not respond to the capability probe in time.",
+                ));
+            }
         };
 
         let hello = serde_json::to_vec(&hello_frame).expect("static hello frame");
-        if let Err(error) = send.write_all(&[hello.as_slice(), b"\n"].concat()).await {
-            let _ = recv.stop(0u32.into());
-            return Err(map_iroh_error_with(&error, true));
+        let hello_line = [hello.as_slice(), b"\n"].concat();
+        let written = tokio::select! {
+            _ = cancel.cancelled() => None,
+            _ = tokio::time::sleep_until(deadline) => None,
+            result = send.write_all(&hello_line) => Some(result),
+        };
+        match written {
+            None => {
+                let _ = recv.stop(0u32.into());
+                return Err(if cancel.is_cancelled() {
+                    AppError::internal("The capability probe was cancelled.")
+                } else {
+                    AppError::new(
+                        ErrorCode::Timeout,
+                        "The server did not respond to the capability probe in time.",
+                    )
+                });
+            }
+            Some(Err(error)) => {
+                let _ = recv.stop(0u32.into());
+                return Err(map_iroh_error_with(&error, true));
+            }
+            Some(Ok(())) => {}
         }
         let _ = send.finish();
 
         let mut decoder = LineDecoder::new();
         let mut buffer = [0u8; READ_CHUNK_BYTES];
         let result = loop {
-            match tokio::time::timeout(self.connect_timeout, recv.read(&mut buffer)).await {
-                Ok(Ok(Some(size))) => {
+            let read = tokio::select! {
+                _ = cancel.cancelled() => {
+                    break Err(AppError::new(
+                        ErrorCode::ConnectionClosed,
+                        "The capability probe was cancelled.",
+                    ));
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    break Err(AppError::new(
+                        ErrorCode::Timeout,
+                        "The server did not respond to the capability probe in time.",
+                    ));
+                }
+                result = recv.read(&mut buffer) => result,
+            };
+            match read {
+                Ok(Some(size)) => {
                     let lines = match decoder.push(&buffer[..size]) {
                         Ok(lines) => lines,
                         Err(error) => break Err(error),
@@ -510,19 +764,13 @@ impl IrohClient {
                         break parse_server_features_response(&line);
                     }
                 }
-                Ok(Ok(None)) => {
+                Ok(None) => {
                     break Err(AppError::new(
                         ErrorCode::ConnectionClosed,
                         "The server closed the connection during the capability probe.",
                     ));
                 }
-                Ok(Err(error)) => break Err(map_iroh_error_with(&error, true)),
-                Err(_) => {
-                    break Err(AppError::new(
-                        ErrorCode::Timeout,
-                        "The server did not respond to the capability probe in time.",
-                    ));
-                }
+                Err(error) => break Err(map_iroh_error_with(&error, true)),
             }
         };
         let _ = recv.stop(0u32.into());
@@ -608,10 +856,16 @@ impl IrohClient {
     pub async fn stream_prompt(&self, request: PromptStreamRequest) {
         let cancel = request.cancel.clone();
         let emit = Arc::clone(&request.emit);
+        let successes = &self.successful_prompts;
         let mut machine = PromptStateMachine::new(
             request.request_id.clone(),
             request.session_id.clone(),
-            move |event: PromptEvent| emit(event),
+            move |event: PromptEvent| {
+                if matches!(event, PromptEvent::Done { .. }) {
+                    successes.fetch_add(1, Ordering::SeqCst);
+                }
+                emit(event);
+            },
         );
 
         if cancel.is_cancelled() {
@@ -705,10 +959,13 @@ impl IrohClient {
         let mut decoder = LineDecoder::new();
         let mut buffer = vec![0u8; READ_CHUNK_BYTES];
         let mut heartbeat = tokio::time::interval_at(
-            tokio::time::Instant::now() + PROMPT_HEARTBEAT_INTERVAL,
-            PROMPT_HEARTBEAT_INTERVAL,
+            tokio::time::Instant::now() + self.heartbeat_interval,
+            self.heartbeat_interval,
         );
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // One persistent inactivity deadline: only received bytes reset it, not
+        // heartbeat or control writes.
+        let mut idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
 
         loop {
             if machine.is_settled() || cancel.is_cancelled() {
@@ -719,11 +976,31 @@ impl IrohClient {
                 _ = heartbeat.tick() => {
                     // The server ignores unknown control frames; the write keeps the
                     // QUIC connection from idling out during long tool calls.
-                    if let Err(error) = send.write_all(b"{\"type\":\"ping\"}\n").await {
-                        if !cancel.is_cancelled() {
-                            machine.handle_transport_error(&error);
+                    let ping = tokio::time::timeout(
+                        self.idle_timeout,
+                        send.write_all(b"{\"type\":\"ping\"}\n"),
+                    )
+                    .await;
+                    match ping {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            if !cancel.is_cancelled() {
+                                machine.handle_transport_error(&error);
+                            }
+                            break;
                         }
-                        break;
+                        Err(_) => {
+                            if !cancel.is_cancelled() {
+                                machine.handle_transport_error(&AppError::new(
+                                    ErrorCode::Timeout,
+                                    format!(
+                                        "The server stopped responding for {} seconds. Reconnect and try again.",
+                                        self.idle_timeout.as_secs()
+                                    ),
+                                ));
+                            }
+                            break;
+                        }
                     }
                     continue;
                 }
@@ -766,11 +1043,7 @@ impl IrohClient {
                     }
                     continue;
                 }
-                result = tokio::time::timeout(self.idle_timeout, recv.read(&mut buffer)) => result,
-            };
-
-            let read = match read {
-                Err(_elapsed) => {
+                _ = tokio::time::sleep_until(idle_deadline) => {
                     if !cancel.is_cancelled() {
                         machine.handle_transport_error(&AppError::new(
                             ErrorCode::Timeout,
@@ -782,11 +1055,12 @@ impl IrohClient {
                     }
                     break;
                 }
-                Ok(result) => result,
+                result = recv.read(&mut buffer) => result,
             };
 
             match read {
                 Ok(Some(size)) if size > 0 => {
+                    idle_deadline = tokio::time::Instant::now() + self.idle_timeout;
                     let lines = match decoder.push(&buffer[..size]) {
                         Ok(lines) => lines,
                         Err(error) => {
@@ -1042,7 +1316,17 @@ fn forward_lines(machine: &mut PromptStateMachine<'_>, lines: Vec<String>) -> Re
             return Ok(());
         }
         match parse_server_frame(&line) {
-            Ok(Some(frame)) => machine.handle_frame(frame),
+            Ok(Some(frame)) => {
+                if !matches!(frame, crate::protocol::ServerFrame::Delta { .. })
+                    && !machine.count_control_frame(line.len())
+                {
+                    machine.handle_transport_error(&AppError::protocol(
+                        "The server exceeded the per-turn control-frame budget.",
+                    ));
+                    return Err(());
+                }
+                machine.handle_frame(frame)
+            }
             Ok(None) => {}
             Err(error) => {
                 machine.handle_transport_error(&error);
@@ -1062,7 +1346,7 @@ mod tests {
     use iroh::endpoint::{presets, RecvStream, SendStream};
     use iroh_tickets::endpoint::EndpointTicket;
     use std::future::Future;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
 
     async fn read_prompt_line(recv: &mut RecvStream) -> String {
@@ -1379,6 +1663,25 @@ mod tests {
     }
 
     #[test]
+    fn a_control_frame_flood_ends_with_one_protocol_error() {
+        let mut events = Vec::new();
+        {
+            let mut machine =
+                PromptStateMachine::new("request-1", "session-1", |event| events.push(event));
+            let mut lines = vec![r#"{"type":"start","session_id":"session-1"}"#.to_owned()];
+            for _ in 0..=crate::protocol::MAX_NON_DELTA_FRAMES {
+                lines.push(r#"{"type":"tool","name":"x","arguments":{}}"#.to_owned());
+            }
+            assert!(forward_lines(&mut machine, lines).is_err());
+        }
+        let errors = events
+            .iter()
+            .filter(|event| matches!(event, PromptEvent::Error { .. }))
+            .count();
+        assert_eq!(errors, 1);
+    }
+
+    #[test]
     fn parses_and_bounds_the_command_catalog() {
         let catalog = serde_json::json!([
             {
@@ -1622,6 +1925,317 @@ mod tests {
         server.close().await;
     }
 
+    #[test]
+    fn parses_the_session_delete_feature() {
+        let advertised = parse_server_features_response(
+            r#"{"type":"hello","protocol":3,"features":["session-delete"]}"#,
+        )
+        .expect("hello");
+        assert!(advertised.session_delete);
+
+        let absent = parse_server_features_response(
+            r#"{"type":"hello","protocol":3,"features":["attachments"]}"#,
+        )
+        .expect("hello");
+        assert!(!absent.session_delete);
+
+        let old = parse_server_features_response(r#"{"type":"error","message":"invalid_prompt"}"#)
+            .expect("old server");
+        assert!(!old.session_delete);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deletes_the_agent_session_after_a_fresh_hello() {
+        let (server, ticket) = start_mock_server(|connection, mut send, mut recv| async move {
+            assert_eq!(
+                read_prompt_line(&mut recv).await,
+                "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
+            );
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "hello",
+                    "protocol": 3,
+                    "features": ["attachments", "session-delete"]
+                }),
+            )
+            .await;
+            let _ = send.finish();
+
+            let Ok((mut delete_send, mut delete_recv)) = connection.accept_bi().await else {
+                return;
+            };
+            assert_eq!(
+                read_prompt_line(&mut delete_recv).await,
+                "{\"type\":\"delete_session\",\"session_id\":\"session-1\"}\n"
+            );
+            write_line(
+                &mut delete_send,
+                serde_json::json!({
+                    "type": "delete_session",
+                    "session_id": "session-1",
+                    "deleted": true
+                }),
+            )
+            .await;
+            let _ = delete_send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        assert_eq!(
+            client
+                .delete_agent_session("session-1")
+                .await
+                .expect("delete"),
+            AgentSessionDeletion::Deleted
+        );
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn treats_a_missing_agent_session_as_success() {
+        let (server, ticket) = start_mock_server(|connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "hello",
+                    "protocol": 3,
+                    "features": ["session-delete"]
+                }),
+            )
+            .await;
+            let _ = send.finish();
+
+            let Ok((mut delete_send, mut delete_recv)) = connection.accept_bi().await else {
+                return;
+            };
+            let _ = read_prompt_line(&mut delete_recv).await;
+            write_line(
+                &mut delete_send,
+                serde_json::json!({
+                    "type": "delete_session",
+                    "session_id": "session-1",
+                    "deleted": false
+                }),
+            )
+            .await;
+            let _ = delete_send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        assert_eq!(
+            client
+                .delete_agent_session("session-1")
+                .await
+                .expect("delete"),
+            AgentSessionDeletion::NotFound
+        );
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reports_an_unsupported_agent_deletion_without_a_request() {
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "hello",
+                    "protocol": 3,
+                    "features": ["attachments"]
+                }),
+            )
+            .await;
+            let _ = send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        assert_eq!(
+            client
+                .delete_agent_session("session-1")
+                .await
+                .expect("probe"),
+            AgentSessionDeletion::Unsupported
+        );
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reports_an_old_server_as_unsupported_for_agent_deletion() {
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({ "type": "error", "message": "invalid_prompt" }),
+            )
+            .await;
+            let _ = send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        assert_eq!(
+            client
+                .delete_agent_session("session-1")
+                .await
+                .expect("probe"),
+            AgentSessionDeletion::Unsupported
+        );
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reports_an_unreachable_agent_deletion() {
+        let unreachable =
+            EndpointTicket::new(iroh::EndpointAddr::new(SecretKey::generate().public()))
+                .to_string();
+        let config = ClientConfig {
+            server_ticket: Some(unreachable),
+            server_node_id: None,
+            relay_url: None,
+        };
+        let client = IrohClient::new(
+            SecretKey::generate(),
+            Arc::new(move || config.clone()),
+            None,
+            Some(Duration::from_millis(200)),
+        );
+
+        assert_eq!(
+            client
+                .delete_agent_session("session-1")
+                .await
+                .expect("probe"),
+            AgentSessionDeletion::Unreachable
+        );
+
+        client.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn surfaces_a_busy_agent_session_as_an_error() {
+        let (server, ticket) = start_mock_server(|connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "hello",
+                    "protocol": 3,
+                    "features": ["session-delete"]
+                }),
+            )
+            .await;
+            let _ = send.finish();
+
+            let Ok((mut delete_send, mut delete_recv)) = connection.accept_bi().await else {
+                return;
+            };
+            let _ = read_prompt_line(&mut delete_recv).await;
+            write_line(
+                &mut delete_send,
+                serde_json::json!({ "type": "error", "message": "session_busy" }),
+            )
+            .await;
+            let _ = delete_send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        let error = client
+            .delete_agent_session("session-1")
+            .await
+            .expect_err("busy");
+        assert_eq!(error.code, ErrorCode::Busy);
+        assert!(error.message.contains("Hermes Agent"));
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reports_a_reachable_hello_refusal_as_an_error() {
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({ "type": "error", "message": "unauthorized" }),
+            )
+            .await;
+            let _ = send.finish();
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        let error = client
+            .delete_agent_session("session-1")
+            .await
+            .expect_err("refused hello");
+        assert_eq!(error.code, ErrorCode::Server);
+        assert!(error.message.contains("unauthorized"));
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn times_out_a_written_agent_deletion_request() {
+        let (server, ticket) = start_mock_server(|connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({
+                    "type": "hello",
+                    "protocol": 3,
+                    "features": ["session-delete"]
+                }),
+            )
+            .await;
+            let _ = send.finish();
+
+            let Ok((_delete_send, mut delete_recv)) = connection.accept_bi().await else {
+                return;
+            };
+            let _ = read_prompt_line(&mut delete_recv).await;
+            std::future::pending::<()>().await;
+        })
+        .await;
+
+        let mut client = create_client(ticket, None);
+        client.agent_delete_timeout = Duration::from_millis(500);
+        let error = client
+            .delete_agent_session("session-1")
+            .await
+            .expect_err("no response");
+        assert_eq!(error.code, ErrorCode::Timeout);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_an_invalid_session_id_before_connecting() {
+        let client = create_client("invalid-ticket".to_owned(), None);
+        let error = client
+            .delete_agent_session("not a session")
+            .await
+            .expect_err("invalid id");
+        assert_eq!(error.code, ErrorCode::Configuration);
+
+        client.close().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reports_a_connection_failure_for_the_model_catalog() {
         let unreachable =
@@ -1649,6 +2263,65 @@ mod tests {
         ));
 
         client.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serializes_concurrent_control_streams() {
+        let first_catalog = Arc::new(AtomicBool::new(false));
+        let catalog_sent = Arc::clone(&first_catalog);
+        let (server, ticket) =
+            start_mock_server(move |connection, mut send, mut recv| async move {
+                let mut hellos = 0;
+                let mut current = Some((send, recv));
+                for _ in 0..4 {
+                    let (mut send, mut recv) = match current.take() {
+                        Some(streams) => streams,
+                        None => connection.accept_bi().await.expect("control stream"),
+                    };
+                    let line = read_prompt_line(&mut recv).await;
+                    if line.contains("\"hello\"") {
+                        hellos += 1;
+                        assert!(
+                            hellos < 2 || catalog_sent.load(Ordering::SeqCst),
+                            "a second hello opened before the first catalog finished"
+                        );
+                        write_line(
+                            &mut send,
+                            serde_json::json!({
+                                "type": "hello",
+                                "protocol": 3,
+                                "features": ["models"]
+                            }),
+                        )
+                        .await;
+                    } else {
+                        write_line(
+                            &mut send,
+                            serde_json::json!({
+                                "type": "models",
+                                "providers": [],
+                                "current_model": "",
+                                "current_provider": ""
+                            }),
+                        )
+                        .await;
+                        catalog_sent.store(true, Ordering::SeqCst);
+                    }
+                    let _ = send.finish();
+                }
+            })
+            .await;
+
+        let client = create_client(ticket, None);
+        let (first, second) = tokio::join!(
+            client.server_models("session-1"),
+            client.server_models("session-1")
+        );
+        assert!(first.is_ok(), "first catalog");
+        assert!(second.is_ok(), "second catalog");
+
+        client.close().await;
+        server.close().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1771,6 +2444,7 @@ mod tests {
 
         let mut client = create_client(ticket, None);
         client.connect_timeout = Duration::from_millis(100);
+        client.probe_timeout = Duration::from_millis(100);
         let error = client
             .attachment_supported()
             .await
@@ -2747,6 +3421,142 @@ mod tests {
                 code: ErrorCode::Timeout,
                 ..
             }
+        ));
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn heartbeats_do_not_extend_the_prompt_idle_deadline() {
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({ "type": "start", "session_id": "session-1" }),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        })
+        .await;
+
+        let mut client = create_client_with_idle(ticket, Duration::from_millis(150));
+        client.heartbeat_interval = Duration::from_millis(40);
+        let events = collect_prompt(
+            &client,
+            "request-1",
+            "session-1",
+            "hello",
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert_eq!(event_types(&events), vec!["start", "error"]);
+        assert!(matches!(
+            &events[1],
+            PromptEvent::Error {
+                code: ErrorCode::Timeout,
+                ..
+            }
+        ));
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn received_bytes_refresh_the_prompt_idle_deadline() {
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            write_line(
+                &mut send,
+                serde_json::json!({ "type": "start", "session_id": "session-1" }),
+            )
+            .await;
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                write_line(
+                    &mut send,
+                    serde_json::json!({ "type": "delta", "content": "x" }),
+                )
+                .await;
+            }
+            write_line(&mut send, serde_json::json!({ "type": "done" })).await;
+        })
+        .await;
+
+        let mut client = create_client_with_idle(ticket, Duration::from_millis(150));
+        client.heartbeat_interval = Duration::from_millis(40);
+        let events = collect_prompt(
+            &client,
+            "request-1",
+            "session-1",
+            "hello",
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, PromptEvent::Error { .. })),
+            "bytes within the idle interval keep the prompt alive"
+        );
+        assert!(events
+            .iter()
+            .any(|event| matches!(event, PromptEvent::Done { .. })));
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_drip_capability_probe_hits_the_overall_deadline() {
+        let (server, ticket) = start_mock_server(|_connection, mut send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if send.write_all(b" ").await.is_err() {
+                    return;
+                }
+            }
+        })
+        .await;
+
+        let mut client = create_client(ticket, None);
+        client.probe_timeout = Duration::from_millis(200);
+        let error = tokio::time::timeout(Duration::from_secs(5), client.negotiate_features())
+            .await
+            .expect("the probe must end")
+            .expect_err("the probe times out");
+        assert_eq!(error.code, ErrorCode::Timeout);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_capability_probe_ends_the_prompt() {
+        let (server, ticket) = start_mock_server(|_connection, _send, mut recv| async move {
+            let _ = read_prompt_line(&mut recv).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        })
+        .await;
+
+        let client = create_client(ticket, None);
+        let cancel = CancellationToken::new();
+        let probe = client.negotiate_features_with_cancel(cancel.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        });
+        let error = tokio::time::timeout(Duration::from_secs(5), probe)
+            .await
+            .expect("the probe ends when cancelled")
+            .expect_err("the cancelled probe fails");
+        assert!(matches!(
+            error.code,
+            ErrorCode::ConnectionClosed | ErrorCode::Internal
         ));
 
         client.close().await;

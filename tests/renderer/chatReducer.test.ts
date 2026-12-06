@@ -545,6 +545,7 @@ describe('chatReducer session handling', () => {
           session: sessionA,
           messages: [message({ id: 'a-1', content: 'session A message' })],
         },
+        agentSessionDeleted: true,
       },
     })
 
@@ -576,6 +577,7 @@ describe('chatReducer session handling', () => {
           session: sessionB,
           messages: [message({ id: 'b-1', content: 'session B message' })],
         },
+        agentSessionDeleted: true,
       },
     })
 
@@ -598,6 +600,7 @@ describe('chatReducer session handling', () => {
       result: {
         sessions: [fallback],
         activeSession: { session: fallback, messages: [] },
+        agentSessionDeleted: true,
       },
     })
 
@@ -989,6 +992,7 @@ describe('chatReducer session previews', () => {
       result: {
         sessions: [sessionA],
         activeSession: { session: sessionA, messages: [] },
+        agentSessionDeleted: true,
       },
     })
 

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StoredAttachment, StoredMessage } from '@shared/protocol'
 import {
   MessageItem,
+  attachmentPreviewCache,
   clearAttachmentPreviewCache,
 } from '@renderer/components/MessageItem'
 
@@ -105,5 +106,44 @@ describe('attachment previews', () => {
     expect(container.querySelector('img')).toBeNull()
     expect(container.querySelector('.message-attachment-name')?.textContent).toBe('photo.png')
     expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('does not cache a failed read and retries it on the next mount', async () => {
+    const read = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new Error('missing attachment'))
+      .mockResolvedValueOnce('AQIDBA==')
+
+    const first = await mount(read)
+    expect(first.querySelector('img')).toBeNull()
+
+    const second = await mount(read)
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(second.querySelector('img')?.getAttribute('src')).toBe(
+      'data:image/png;base64,AQIDBA==',
+    )
+  })
+
+  it('evicts the oldest preview when the cache exceeds its byte budget', () => {
+    const chunk = 'x'.repeat(1024 * 1024)
+    attachmentPreviewCache.set('session-a:oldest', chunk)
+    for (let index = 0; index < 33; index += 1) {
+      attachmentPreviewCache.set(`session-a:${index}`, chunk)
+    }
+
+    expect(attachmentPreviewCache.get('session-a:oldest')).toBeUndefined()
+    expect(attachmentPreviewCache.size).toBeLessThan(33)
+  })
+
+  it('clears one session without dropping other sessions', () => {
+    attachmentPreviewCache.set('session-a:image-1', 'a')
+    attachmentPreviewCache.set('session-a:image-2', 'b')
+    attachmentPreviewCache.set('session-b:image-1', 'c')
+
+    clearAttachmentPreviewCache('session-a')
+
+    expect(attachmentPreviewCache.get('session-a:image-1')).toBeUndefined()
+    expect(attachmentPreviewCache.get('session-a:image-2')).toBeUndefined()
+    expect(attachmentPreviewCache.get('session-b:image-1')).toBe('c')
   })
 })

@@ -13,7 +13,7 @@ use crate::protocol::{
     AttachmentPayload, MessageRole, MessageStatus, ResponseMetadata, SessionDeletionResult,
     SessionSnapshot, SessionSummary, StoredAttachment, StoredError, StoredMessage, ToolCall,
 };
-use crate::storage::history::{write_document, HistoryIndex, HistoryStore};
+use crate::storage::history::{write_document, HistoryIndex, HistoryStore, LoadStatus};
 
 pub const FALLBACK_TITLE: &str = "New chat";
 pub const TITLE_LIMIT: usize = 60;
@@ -52,20 +52,30 @@ struct Inner {
     /// Most-recently-used first. Only clean sessions (no timer, not dirty) are evicted.
     usage: Vec<String>,
     dirty: HashSet<String>,
+    /// Per-session mutation counters so an in-flight write cannot clear a newer change.
+    transcript_revisions: HashMap<String, u64>,
     timers: HashMap<String, tokio::task::JoinHandle<()>>,
     /// One write lock per session so writes never overlap or reorder.
     write_locks: HashMap<String, Arc<Mutex<()>>>,
     /// Sessions whose transcript is being deleted. Writes prepared before the deletion
     /// must not recreate the file afterwards.
     deleting: HashSet<String>,
+    /// Sessions whose transcript or sidecar could not be read. Saving is blocked until a
+    /// later load succeeds so an unreadable file is never replaced with empty data.
+    unreadable: HashSet<String>,
+    index_unreadable: bool,
     index_dirty: bool,
+    index_generation: u64,
+    index_write_lock: Arc<Mutex<()>>,
     warnings: Vec<String>,
     listener: Option<ChangeListener>,
+    notice_listener: Option<Arc<dyn Fn(String) + Send + Sync>>,
 }
 
 #[derive(Clone)]
 pub struct SessionStore {
     inner: Arc<Mutex<Inner>>,
+    attachment_reads: Arc<tokio::sync::Semaphore>,
 }
 
 /// Bytes to write after the store lock is released.
@@ -74,9 +84,9 @@ struct PreparedWrite {
     history: HistoryStore,
     write_lock: Arc<Mutex<()>>,
     session_id: String,
+    revision: u64,
     sidecar_bytes: Vec<u8>,
     session_bytes: Vec<u8>,
-    index_bytes: Option<Vec<u8>>,
 }
 
 impl PreparedWrite {
@@ -99,7 +109,6 @@ impl PreparedWrite {
             session_id,
             sidecar_bytes,
             session_bytes,
-            index_bytes,
             ..
         } = self;
 
@@ -109,9 +118,6 @@ impl PreparedWrite {
                 &sidecar_bytes,
             )?;
             write_document(&history.session_path(&session_id), &session_bytes)?;
-            if let Some(bytes) = index_bytes {
-                write_document(&history.index_path(), &bytes)?;
-            }
             Ok(())
         })
         .await
@@ -124,14 +130,12 @@ impl PreparedWrite {
 struct DeletionPlan {
     session_id: String,
     previous_index: HistoryIndex,
-    previous_index_dirty: bool,
     previous_usage: Vec<String>,
     previous_dirty: HashSet<String>,
     cached_before: HashSet<String>,
     deleted_messages: Option<Vec<StoredMessage>>,
     replacement_id: Option<String>,
     replacement_bytes: Option<Vec<u8>>,
-    index_bytes: Vec<u8>,
     sessions: Vec<SessionSummary>,
     active_session: SessionSnapshot,
     history: HistoryStore,
@@ -155,6 +159,11 @@ fn prepare_session_write(
         return Ok(None);
     }
 
+    if inner.index_unreadable || inner.unreadable.contains(session_id) {
+        // Keep the session dirty: a later successful read clears the block and retries.
+        return Ok(None);
+    }
+
     let Some(messages) = inner.messages.get(session_id).cloned() else {
         inner.dirty.remove(session_id);
         return Err(AppError::internal(format!(
@@ -166,11 +175,6 @@ fn prepare_session_write(
         HistoryStore::attachment_sidecar_document(&messages).map_err(history_save_error)?;
     let session_bytes =
         HistoryStore::session_document(session_id, &messages).map_err(history_save_error)?;
-    let index_bytes = if inner.index_dirty {
-        Some(HistoryStore::index_document(&inner.index).map_err(history_save_error)?)
-    } else {
-        None
-    };
 
     let write_lock = Arc::clone(
         inner
@@ -178,15 +182,20 @@ fn prepare_session_write(
             .entry(session_id.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(()))),
     );
+    let revision = inner
+        .transcript_revisions
+        .get(session_id)
+        .copied()
+        .unwrap_or(0);
 
     Ok(Some(PreparedWrite {
         store: Arc::clone(store),
         history: inner.history.clone(),
         write_lock,
         session_id: session_id.to_owned(),
+        revision,
         sidecar_bytes,
         session_bytes,
-        index_bytes,
     }))
 }
 
@@ -204,13 +213,20 @@ impl SessionStore {
                 messages: HashMap::new(),
                 usage: Vec::new(),
                 dirty: HashSet::new(),
+                transcript_revisions: HashMap::new(),
                 timers: HashMap::new(),
                 write_locks: HashMap::new(),
                 deleting: HashSet::new(),
+                unreadable: HashSet::new(),
+                index_unreadable: false,
                 index_dirty: false,
+                index_generation: 0,
+                index_write_lock: Arc::new(Mutex::new(())),
                 warnings: Vec::new(),
                 listener: None,
+                notice_listener: None,
             })),
+            attachment_reads: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
 
@@ -221,37 +237,47 @@ impl SessionStore {
         if let Some(warning) = loaded.warning {
             push_warning(&mut inner, warning);
         }
+        let dropped_sessions = loaded.dropped_sessions;
         inner.index = loaded.index;
-
-        let mut initial_session = None;
-        if inner.index.sessions.is_empty() {
-            let session = build_session(&inner);
-            inner.index.sessions.push(session.clone());
-            inner.index.active_session_id = Some(session.id.clone());
-            cache_messages(&mut inner, &session.id, Vec::new());
-            inner.index_dirty = true;
-            initial_session = Some(session.id);
+        inner.index_unreadable = loaded.status == LoadStatus::Unreadable;
+        if dropped_sessions > 0 {
+            mark_index_dirty(&mut inner);
         }
 
-        let active_is_valid = inner
-            .index
-            .active_session_id
-            .as_ref()
-            .is_some_and(|active| {
-                inner
+        let mut initial_session = None;
+        if inner.index_unreadable {
+            // The index could not be read: keep it untouched and do not synthesize a
+            // replacement session that would be written over the unreadable file.
+        } else {
+            if inner.index.sessions.is_empty() {
+                let session = build_session(&inner);
+                inner.index.sessions.push(session.clone());
+                inner.index.active_session_id = Some(session.id.clone());
+                cache_messages(&mut inner, &session.id, Vec::new());
+                mark_index_dirty(&mut inner);
+                initial_session = Some(session.id);
+            }
+
+            let active_is_valid = inner
+                .index
+                .active_session_id
+                .as_ref()
+                .is_some_and(|active| {
+                    inner
+                        .index
+                        .sessions
+                        .iter()
+                        .any(|session| &session.id == active)
+                });
+
+            if !active_is_valid {
+                inner.index.active_session_id = inner
                     .index
                     .sessions
-                    .iter()
-                    .any(|session| &session.id == active)
-            });
-
-        if !active_is_valid {
-            inner.index.active_session_id = inner
-                .index
-                .sessions
-                .first()
-                .map(|session| session.id.clone());
-            inner.index_dirty = true;
+                    .first()
+                    .map(|session| session.id.clone());
+                mark_index_dirty(&mut inner);
+            }
         }
 
         let mut recovered_active = None;
@@ -276,6 +302,10 @@ impl SessionStore {
 
     pub async fn set_change_listener(&self, listener: ChangeListener) {
         self.inner.lock().await.listener = Some(listener);
+    }
+
+    pub async fn set_notice_listener(&self, listener: Arc<dyn Fn(String) + Send + Sync>) {
+        self.inner.lock().await.notice_listener = Some(listener);
     }
 
     pub async fn list(&self) -> Vec<SessionSummary> {
@@ -337,6 +367,11 @@ impl SessionStore {
         };
         let session_id = session_id.to_owned();
         let attachment_id = attachment_id.to_owned();
+        let _permit = self
+            .attachment_reads
+            .acquire()
+            .await
+            .map_err(|_| AppError::internal("The attachment reader is unavailable."))?;
 
         tokio::task::spawn_blocking(move || history.read_attachment(&session_id, &attachment_id))
             .await
@@ -355,11 +390,12 @@ impl SessionStore {
     pub async fn create(&self) -> Result<SessionSummary, AppError> {
         let (session, session_id, listener) = {
             let mut inner = self.inner.lock().await;
+            ensure_history_writable(&inner)?;
             let session = build_session(&inner);
             inner.index.sessions.push(session.clone());
             inner.index.active_session_id = Some(session.id.clone());
             cache_messages(&mut inner, &session.id, Vec::new());
-            inner.index_dirty = true;
+            mark_index_dirty(&mut inner);
             let session_id = session.id.clone();
             (session, session_id, inner.listener.clone())
         };
@@ -376,7 +412,7 @@ impl SessionStore {
             ensure_session(&inner, session_id)?;
             load_session_locked(&mut inner, session_id);
             inner.index.active_session_id = Some(session_id.to_owned());
-            inner.index_dirty = true;
+            mark_index_dirty(&mut inner);
             (snapshot_locked(&inner, session_id)?, inner.listener.clone())
         };
 
@@ -391,6 +427,7 @@ impl SessionStore {
 
         let (summary, previous, listener) = {
             let mut inner = self.inner.lock().await;
+            ensure_history_writable(&inner)?;
             let (summary, previous) = {
                 let session = inner
                     .index
@@ -405,7 +442,7 @@ impl SessionStore {
                 session.custom_title = true;
                 (session.clone(), previous)
             };
-            inner.index_dirty = true;
+            mark_index_dirty(&mut inner);
             (summary, previous, inner.listener.clone())
         };
 
@@ -423,6 +460,7 @@ impl SessionStore {
                 }
             }
             inner.index_dirty = true;
+            inner.index_generation = inner.index_generation.wrapping_add(1);
             return Err(error);
         }
 
@@ -436,9 +474,9 @@ impl SessionStore {
             let mut inner = self.inner.lock().await;
 
             ensure_session(&inner, session_id)?;
+            ensure_session_writable(&inner, session_id)?;
 
             let previous_index = inner.index.clone();
-            let previous_index_dirty = inner.index_dirty;
             let previous_usage = inner.usage.clone();
             let previous_dirty = inner.dirty.clone();
             let cached_before: HashSet<String> = inner.messages.keys().cloned().collect();
@@ -501,9 +539,7 @@ impl SessionStore {
 
             let mut sessions = inner.index.sessions.clone();
             sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-            inner.index_dirty = true;
-            let index_bytes =
-                HistoryStore::index_document(&inner.index).map_err(history_save_error)?;
+            mark_index_dirty(&mut inner);
 
             let write_lock = Arc::clone(
                 inner
@@ -515,14 +551,12 @@ impl SessionStore {
             DeletionPlan {
                 session_id: session_id.to_owned(),
                 previous_index,
-                previous_index_dirty,
                 previous_usage,
                 previous_dirty,
                 cached_before,
                 deleted_messages,
                 replacement_id,
                 replacement_bytes,
-                index_bytes,
                 sessions,
                 active_session,
                 history: inner.history.clone(),
@@ -533,23 +567,25 @@ impl SessionStore {
 
         let _guard = plan.write_lock.lock().await;
         let history = plan.history.clone();
-        let index_path = history.index_path();
-        let index_bytes = plan.index_bytes.clone();
         let replacement = plan
             .replacement_id
             .clone()
             .zip(plan.replacement_bytes.clone());
 
-        let write_result = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let write_result = async {
             if let Some((id, bytes)) = replacement {
-                write_document(&history.session_path(&id), &bytes)?;
+                tokio::task::spawn_blocking(move || {
+                    write_document(&history.session_path(&id), &bytes)
+                })
+                .await
+                .map_err(|error| {
+                    AppError::internal(format!("The history writer failed. ({error})"))
+                })?
+                .map_err(history_save_error)?;
             }
-            write_document(&index_path, &index_bytes)?;
-            Ok(())
-        })
-        .await
-        .map_err(|error| AppError::internal(format!("The history writer failed. ({error})")))?
-        .map_err(history_save_error);
+            flush_index(&self.inner).await
+        }
+        .await;
 
         if let Err(error) = write_result {
             let replacement_path = plan
@@ -558,10 +594,43 @@ impl SessionStore {
                 .map(|id| plan.history.session_path(id));
             {
                 let mut inner = self.inner.lock().await;
-                inner.index = plan.previous_index;
-                inner.index_dirty = plan.previous_index_dirty;
-                inner.usage = plan.previous_usage;
-                inner.dirty = plan.previous_dirty;
+                // Restore only what this delete changed; a concurrent rename or touch
+                // in another session must survive the rollback.
+                if let Some(summary) = plan
+                    .previous_index
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == plan.session_id)
+                    .cloned()
+                {
+                    if !inner
+                        .index
+                        .sessions
+                        .iter()
+                        .any(|session| session.id == plan.session_id)
+                    {
+                        let position = plan
+                            .previous_index
+                            .sessions
+                            .iter()
+                            .position(|session| session.id == plan.session_id)
+                            .unwrap_or(0)
+                            .min(inner.index.sessions.len());
+                        inner.index.sessions.insert(position, summary);
+                    }
+                }
+                if plan.previous_index.active_session_id.as_deref() == Some(&plan.session_id) {
+                    inner.index.active_session_id = Some(plan.session_id.clone());
+                }
+                inner.index_dirty = true;
+                inner.index_generation = inner.index_generation.wrapping_add(1);
+                if plan.previous_usage.iter().any(|id| id == &plan.session_id) {
+                    inner.usage.retain(|id| id != &plan.session_id);
+                    inner.usage.insert(0, plan.session_id.clone());
+                }
+                if plan.previous_dirty.contains(&plan.session_id) {
+                    inner.dirty.insert(plan.session_id.clone());
+                }
 
                 let stale: Vec<String> = inner
                     .messages
@@ -603,13 +672,13 @@ impl SessionStore {
                 );
             }
             inner.deleting.remove(&plan.session_id);
-            inner.index_dirty = false;
         }
         notify(plan.listener);
 
         Ok(SessionDeletionResult {
             sessions: plan.sessions,
             active_session: plan.active_session,
+            agent_session_deleted: false,
         })
     }
 
@@ -623,6 +692,7 @@ impl SessionStore {
             let mut inner = self.inner.lock().await;
             ensure_session(&inner, session_id)?;
             load_session_locked(&mut inner, session_id);
+            ensure_session_writable(&inner, session_id)?;
             let write_lock = Arc::clone(
                 inner
                     .write_locks
@@ -668,6 +738,7 @@ impl SessionStore {
             let mut inner = self.inner.lock().await;
             ensure_session(&inner, session_id)?;
             load_session_locked(&mut inner, session_id);
+            ensure_session_writable(&inner, session_id)?;
 
             let created_at = now_iso(&inner);
             let message = StoredMessage {
@@ -712,7 +783,8 @@ impl SessionStore {
                 }
             }
             touch_session(&mut inner, session_id, &created_at);
-            inner.index_dirty = true;
+            mark_index_dirty(&mut inner);
+            bump_transcript_revision(&mut inner, session_id);
 
             (message, inner.listener.clone())
         };
@@ -752,7 +824,7 @@ impl SessionStore {
             .or_default()
             .push(message.clone());
         touch_session(&mut inner, session_id, &created_at);
-        inner.index_dirty = true;
+        mark_index_dirty(&mut inner);
         schedule_save(&mut inner, &self.inner, session_id);
 
         Ok(message)
@@ -962,6 +1034,7 @@ impl SessionStore {
         let listener = {
             let mut inner = self.inner.lock().await;
             mutate(&mut inner);
+            bump_transcript_revision(&mut inner, session_id);
             inner.listener.clone()
         };
 
@@ -1012,11 +1085,41 @@ fn touch_session(inner: &mut Inner, session_id: &str, timestamp: &str) {
     }
 }
 
+fn mark_index_dirty(inner: &mut Inner) {
+    inner.index_dirty = true;
+    inner.index_generation = inner.index_generation.wrapping_add(1);
+}
+
+fn ensure_history_writable(inner: &Inner) -> Result<(), AppError> {
+    if inner.index_unreadable {
+        return Err(AppError::configuration(
+            "Chat history is read-only because the history index could not be read. Fix the file or directory permissions and restart the application.",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_session_writable(inner: &Inner, session_id: &str) -> Result<(), AppError> {
+    ensure_history_writable(inner)?;
+    if inner.unreadable.contains(session_id) {
+        return Err(AppError::configuration(
+            "This chat is read-only because its history file could not be read. Fix the file permissions, then reopen the chat to resume saving.",
+        ));
+    }
+    Ok(())
+}
+
 fn push_warning(inner: &mut Inner, warning: String) {
-    inner.warnings.push(warning);
+    if inner.warnings.contains(&warning) {
+        return;
+    }
+    inner.warnings.push(warning.clone());
     if inner.warnings.len() > MAX_WARNINGS {
         let excess = inner.warnings.len() - MAX_WARNINGS;
         inner.warnings.drain(..excess);
+    }
+    if let Some(listener) = &inner.notice_listener {
+        listener(warning);
     }
 }
 
@@ -1064,7 +1167,8 @@ fn load_session_locked(inner: &mut Inner, session_id: &str) {
 }
 
 fn load_session_inner(inner: &mut Inner, session_id: &str) -> Option<String> {
-    if inner.messages.contains_key(session_id) {
+    let retry = inner.unreadable.contains(session_id);
+    if inner.messages.contains_key(session_id) && !retry {
         touch_usage(inner, session_id);
         return None;
     }
@@ -1072,6 +1176,24 @@ fn load_session_inner(inner: &mut Inner, session_id: &str) -> Option<String> {
     let loaded = inner.history.load_session(session_id);
     if let Some(warning) = loaded.warning {
         push_warning(inner, warning);
+    }
+
+    if loaded.status == LoadStatus::Unreadable {
+        inner.unreadable.insert(session_id.to_owned());
+        if inner.messages.contains_key(session_id) {
+            touch_usage(inner, session_id);
+        } else {
+            // Keep the in-memory view empty but do not cache it as a successful load:
+            // the next snapshot retries the read.
+            cache_messages(inner, session_id, Vec::new());
+        }
+        return None;
+    }
+
+    let mut was_unreadable = inner.unreadable.remove(session_id);
+    if loaded.sidecar_status == LoadStatus::Unreadable {
+        inner.unreadable.insert(session_id.to_owned());
+        was_unreadable = true;
     }
 
     let mut recovered = false;
@@ -1088,9 +1210,10 @@ fn load_session_inner(inner: &mut Inner, session_id: &str) -> Option<String> {
         .collect();
 
     cache_messages(inner, session_id, messages);
-    if recovered {
-        // Rewrite the recovered status to disk so a restart does not repeat the repair.
+    if recovered || was_unreadable {
+        // Rewrite the recovered status, or resume saving after a read-only spell.
         inner.dirty.insert(session_id.to_owned());
+        bump_transcript_revision(inner, session_id);
         return Some(session_id.to_owned());
     }
     None
@@ -1112,6 +1235,19 @@ fn snapshot_locked(inner: &Inner, session_id: &str) -> Result<SessionSnapshot, A
 }
 
 fn schedule_save(inner: &mut Inner, store: &Arc<Mutex<Inner>>, session_id: &str) {
+    bump_transcript_revision(inner, session_id);
+    arm_save_timer(inner, store, session_id);
+}
+
+fn bump_transcript_revision(inner: &mut Inner, session_id: &str) {
+    let revision = inner
+        .transcript_revisions
+        .entry(session_id.to_owned())
+        .or_insert(0);
+    *revision = revision.wrapping_add(1);
+}
+
+fn arm_save_timer(inner: &mut Inner, store: &Arc<Mutex<Inner>>, session_id: &str) {
     inner.dirty.insert(session_id.to_owned());
     if let Some(handle) = inner.timers.remove(session_id) {
         handle.abort();
@@ -1147,45 +1283,88 @@ async fn flush_session(store: &Arc<Mutex<Inner>>, session_id: &str) -> Result<()
     let Some(prepared) = prepared else {
         return Ok(());
     };
+    let session_id_owned = prepared.session_id.clone();
+    let revision = prepared.revision;
 
     let result = prepared.execute().await;
-    let mut inner = store.lock().await;
-    match &result {
-        Ok(()) => {
-            inner.dirty.remove(session_id);
-            inner.index_dirty = false;
-            evict_clean_sessions(&mut inner);
-        }
-        Err(_) => {
-            // Keep the session dirty so a later flush retries it.
-            inner.dirty.insert(session_id.to_owned());
+    let mut reschedule = false;
+    {
+        let mut inner = store.lock().await;
+        match &result {
+            Ok(()) => {
+                let current = inner
+                    .transcript_revisions
+                    .get(&session_id_owned)
+                    .copied()
+                    .unwrap_or(0);
+                if current == revision {
+                    inner.dirty.remove(&session_id_owned);
+                    evict_clean_sessions(&mut inner);
+                } else {
+                    // A newer mutation landed while this write was in flight.
+                    reschedule = true;
+                }
+            }
+            Err(_) => {
+                // Keep the session dirty so a later flush retries it.
+                inner.dirty.insert(session_id_owned.clone());
+            }
         }
     }
-    result
+    result?;
+    if reschedule {
+        let mut inner = store.lock().await;
+        arm_save_timer(&mut inner, store, &session_id_owned);
+    }
+    // The transcript is durable before the index that references it.
+    flush_index(store).await
 }
 
 async fn flush_index(store: &Arc<Mutex<Inner>>) -> Result<(), AppError> {
     let prepared = {
-        let mut inner = store.lock().await;
-        if !inner.index_dirty {
+        let inner = store.lock().await;
+        if inner.index_unreadable || !inner.index_dirty {
             return Ok(());
         }
+        let generation = inner.index_generation;
         let bytes = HistoryStore::index_document(&inner.index).map_err(history_save_error)?;
-        inner.index_dirty = false;
-        (inner.history.clone(), bytes)
+        (
+            inner.history.clone(),
+            bytes,
+            generation,
+            Arc::clone(&inner.index_write_lock),
+        )
     };
 
-    let (history, bytes) = prepared;
+    let (history, bytes, generation, write_lock) = prepared;
+    let _guard = write_lock.lock().await;
+    {
+        let inner = store.lock().await;
+        if !inner.index_dirty || inner.index_generation != generation {
+            // A newer mutation has its own flush; do not write this stale snapshot.
+            return Ok(());
+        }
+    }
+
     let result = tokio::task::spawn_blocking(move || {
         write_document(&history.index_path(), &bytes).map_err(history_save_error)
     })
     .await
     .map_err(|error| AppError::internal(format!("The history writer failed. ({error})")))?;
 
-    if result.is_err() {
-        store.lock().await.index_dirty = true;
+    let mut inner = store.lock().await;
+    match result {
+        Ok(()) => {
+            if inner.index_generation == generation {
+                inner.index_dirty = false;
+            }
+            Ok(())
+        }
+        Err(error) => {
+            inner.index_dirty = true;
+            Err(error)
+        }
     }
-    result
 }
 
 fn history_save_error(error: String) -> AppError {
@@ -1280,7 +1459,7 @@ pub fn derive_title(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{AttachmentKind, AttachmentPayload, StoredAttachment};
+    use crate::protocol::{AttachmentKind, AttachmentPayload, SessionSummary, StoredAttachment};
     use crate::storage::history::HistoryStore;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -2865,5 +3044,290 @@ mod tests {
             .find(|message| message.role == MessageRole::Assistant)
             .expect("assistant");
         assert_eq!(persisted_assistant.content, "x".repeat(50));
+    }
+
+    #[tokio::test]
+    async fn a_transcript_flush_does_not_revert_a_rename() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let first = harness.store.get_active_session_id().await.expect("active");
+        harness
+            .store
+            .append_user_message(&first, "keep this transcript", &[])
+            .await
+            .expect("append");
+        let second = harness.store.create().await.expect("second").id;
+
+        let prepared = {
+            let store = Arc::clone(&harness.store.inner);
+            let mut inner = store.lock().await;
+            inner.dirty.insert(first.clone());
+            prepare_session_write(&mut inner, &store, &first)
+                .expect("prepare")
+                .expect("write")
+        };
+
+        harness
+            .store
+            .rename(&second, "Renamed")
+            .await
+            .expect("rename");
+        prepared.execute().await.expect("flush transcript");
+
+        let index = HistoryStore::new(harness.directory.join("history")).load_index();
+        let renamed = index
+            .index
+            .sessions
+            .iter()
+            .find(|session| session.id == second)
+            .expect("renamed session");
+        assert_eq!(renamed.title, "Renamed");
+    }
+
+    #[tokio::test]
+    async fn a_transcript_flush_does_not_resurrect_a_deleted_session() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let first = harness.store.get_active_session_id().await.expect("active");
+        harness
+            .store
+            .append_user_message(&first, "keep this transcript", &[])
+            .await
+            .expect("append");
+        let second = harness.store.create().await.expect("second").id;
+
+        let prepared = {
+            let store = Arc::clone(&harness.store.inner);
+            let mut inner = store.lock().await;
+            inner.dirty.insert(first.clone());
+            prepare_session_write(&mut inner, &store, &first)
+                .expect("prepare")
+                .expect("write")
+        };
+
+        harness.store.delete(&second).await.expect("delete");
+        prepared.execute().await.expect("flush transcript");
+
+        let index = HistoryStore::new(harness.directory.join("history")).load_index();
+        assert!(index
+            .index
+            .sessions
+            .iter()
+            .all(|session| session.id != second));
+    }
+
+    #[tokio::test]
+    async fn bounds_concurrent_attachment_reads_to_two() {
+        let harness = harness(5);
+        let first = harness
+            .store
+            .attachment_reads
+            .acquire()
+            .await
+            .expect("first permit");
+        let second = harness
+            .store
+            .attachment_reads
+            .acquire()
+            .await
+            .expect("second permit");
+        assert!(harness.store.attachment_reads.try_acquire().is_err());
+
+        drop(first);
+        assert!(harness.store.attachment_reads.try_acquire().is_ok());
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn keeps_attachment_ids_distinct_across_messages() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let session_id = harness.store.get_active_session_id().await.expect("active");
+
+        let first = AttachmentPayload {
+            id: "image-1".to_owned(),
+            kind: AttachmentKind::Image,
+            name: "first.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: 4,
+            data: "AQIDBA==".to_owned(),
+        };
+        let second = AttachmentPayload {
+            id: "image-2".to_owned(),
+            kind: AttachmentKind::Image,
+            name: "second.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: 4,
+            data: "BQYHCA==".to_owned(),
+        };
+
+        harness
+            .store
+            .append_user_message(&session_id, "first", &[first])
+            .await
+            .expect("first");
+        harness
+            .store
+            .append_user_message(&session_id, "second", &[second])
+            .await
+            .expect("second");
+
+        let first_bytes = harness
+            .store
+            .read_attachment(&session_id, "image-1")
+            .await
+            .expect("first bytes");
+        let second_bytes = harness
+            .store
+            .read_attachment(&session_id, "image-2")
+            .await
+            .expect("second bytes");
+        assert_eq!(first_bytes, vec![1, 2, 3, 4]);
+        assert_eq!(second_bytes, vec![5, 6, 7, 8]);
+
+        let reopened = reopen(&harness.directory).await;
+        let snapshot = reopened.get_snapshot(&session_id).await.expect("snapshot");
+        let ids: Vec<String> = snapshot
+            .messages
+            .iter()
+            .flat_map(|message| message.attachments.clone().unwrap_or_default())
+            .map(|attachment| attachment.id)
+            .collect();
+        assert_eq!(ids, vec!["image-1", "image-2"]);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_index_blocks_history_writes_and_is_preserved() {
+        let harness = harness(5);
+        let history_dir = harness.directory.join("history");
+        fs::create_dir_all(&history_dir).expect("history dir");
+        fs::create_dir(history_dir.join("index.json")).expect("unreadable index");
+
+        harness.store.initialize().await.expect("initialize");
+
+        assert!(harness.store.list().await.is_empty());
+        assert!(harness
+            .store
+            .get_warnings()
+            .await
+            .iter()
+            .any(|warning| warning.contains("could not be loaded")));
+        assert_eq!(
+            harness.store.create().await.expect_err("read-only").code,
+            ErrorCode::Configuration
+        );
+        assert!(history_dir.join("index.json").is_dir());
+        assert!(!history_dir.join("index.json.corrupt-0").exists());
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_transcript_is_preserved_until_it_becomes_readable() {
+        let harness = harness(5);
+        let history_dir = harness.directory.join("history");
+        let summary = SessionSummary {
+            id: "session-1".to_owned(),
+            title: "Chat".to_owned(),
+            created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            updated_at: "2026-01-01T00:00:00.000Z".to_owned(),
+            custom_title: false,
+        };
+        HistoryStore::new(&history_dir)
+            .save_index(&HistoryIndex {
+                active_session_id: Some(summary.id.clone()),
+                sessions: vec![summary],
+            })
+            .expect("index");
+        fs::create_dir(history_dir.join("session-1.json")).expect("unreadable transcript");
+
+        harness.store.initialize().await.expect("initialize");
+
+        assert_eq!(harness.store.get_warnings().await.len(), 1);
+        let snapshot = harness
+            .store
+            .get_snapshot("session-1")
+            .await
+            .expect("snapshot");
+        assert!(snapshot.messages.is_empty());
+        assert_eq!(
+            harness.store.get_warnings().await.len(),
+            1,
+            "the warning is produced once per file"
+        );
+        assert_eq!(
+            harness
+                .store
+                .append_user_message("session-1", "lost", &[])
+                .await
+                .expect_err("read-only")
+                .code,
+            ErrorCode::Configuration
+        );
+        assert!(history_dir.join("session-1.json").is_dir());
+
+        fs::remove_dir(history_dir.join("session-1.json")).expect("unblock");
+        fs::write(
+            history_dir.join("session-1.json"),
+            r#"{"version":1,"sessionId":"session-1","messages":[]}"#,
+        )
+        .expect("seed transcript");
+
+        harness
+            .store
+            .get_snapshot("session-1")
+            .await
+            .expect("recovered snapshot");
+        harness
+            .store
+            .append_user_message("session-1", "kept", &[])
+            .await
+            .expect("append after recovery");
+        let persisted = HistoryStore::new(&history_dir).load_session("session-1");
+        assert!(persisted
+            .messages
+            .iter()
+            .any(|message| message.content == "kept"));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_sidecar_blocks_saving_that_session_only() {
+        let harness = harness(5);
+        let history_dir = harness.directory.join("history");
+        HistoryStore::new(&history_dir)
+            .save_index(&HistoryIndex {
+                active_session_id: Some("session-1".to_owned()),
+                sessions: vec![SessionSummary {
+                    id: "session-1".to_owned(),
+                    title: "Chat".to_owned(),
+                    created_at: "2026-01-01T00:00:00.000Z".to_owned(),
+                    updated_at: "2026-01-01T00:00:00.000Z".to_owned(),
+                    custom_title: false,
+                }],
+            })
+            .expect("index");
+        fs::write(
+            history_dir.join("session-1.json"),
+            r#"{"version":1,"sessionId":"session-1","messages":[]}"#,
+        )
+        .expect("transcript");
+        fs::create_dir(history_dir.join("session-1.attachments.json")).expect("unreadable sidecar");
+
+        harness.store.initialize().await.expect("initialize");
+
+        let snapshot = harness
+            .store
+            .get_snapshot("session-1")
+            .await
+            .expect("snapshot");
+        assert!(snapshot.messages.is_empty());
+        assert_eq!(
+            harness
+                .store
+                .append_user_message("session-1", "blocked", &[])
+                .await
+                .expect_err("read-only")
+                .code,
+            ErrorCode::Configuration
+        );
+        assert!(history_dir.join("session-1.attachments.json").is_dir());
     }
 }

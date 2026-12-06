@@ -1,4 +1,12 @@
-import { memo, useEffect, useRef, useState, type FormEvent, type PointerEvent } from 'react'
+import {
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type PointerEvent,
+} from 'react'
 import type { SessionDeletionResult, SessionSummary } from '@shared/protocol'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -7,8 +15,6 @@ interface SessionListProps {
   sessions: SessionSummary[]
   activeSessionId: string | null
   workingSessionIds: ReadonlySet<string>
-  previews?: Readonly<Record<string, string>>
-  expanded?: boolean
   onCreate: () => void
   onSelect: (id: string) => void
   onRename: (id: string, title: string) => Promise<boolean>
@@ -16,6 +22,22 @@ interface SessionListProps {
 }
 
 type RowMode = 'actions' | 'rename' | 'confirm'
+
+type PopoverPlacement = 'below' | 'above'
+
+const POPOVER_GAP = 6
+
+export function resolvePopoverPlacement(
+  button: { top: number; bottom: number },
+  popoverHeight: number,
+  bounds: { top: number; bottom: number },
+): PopoverPlacement {
+  const roomBelow = bounds.bottom - button.bottom
+  const roomAbove = button.top - bounds.top
+  if (roomBelow >= popoverHeight + POPOVER_GAP) return 'below'
+  if (roomAbove >= popoverHeight + POPOVER_GAP) return 'above'
+  return roomBelow >= roomAbove ? 'below' : 'above'
+}
 
 const DATE_FORMAT = new Intl.DateTimeFormat(undefined, {
   month: 'short',
@@ -91,8 +113,6 @@ export const SessionList = memo(function SessionList({
   sessions,
   activeSessionId,
   workingSessionIds,
-  previews,
-  expanded = true,
   onCreate,
   onSelect,
   onRename,
@@ -105,12 +125,15 @@ export const SessionList = memo(function SessionList({
   const [pending, setPending] = useState(false)
   const [pendingFocusId, setPendingFocusId] = useState<string | null>(null)
   const [focusTriggerId, setFocusTriggerId] = useState<string | null>(null)
+  const [placement, setPlacement] = useState<PopoverPlacement | null>(null)
 
   const rowRefs = useRef(new Map<string, HTMLLIElement>())
   const buttonRefs = useRef(new Map<string, HTMLButtonElement>())
   const triggerRefs = useRef(new Map<string, HTMLButtonElement>())
   const renameInputRef = useRef<HTMLInputElement>(null)
   const confirmCancelRef = useRef<HTMLButtonElement>(null)
+  const deleteButtonRef = useRef<HTMLButtonElement>(null)
+  const popoverRef = useRef<HTMLDivElement>(null)
 
   const openActions = (id: string): void => {
     setOpenRowId(id)
@@ -160,6 +183,18 @@ export const SessionList = memo(function SessionList({
     } else if (mode === 'confirm') {
       confirmCancelRef.current?.focus()
     }
+  }, [mode, openRowId])
+
+  useLayoutEffect(() => {
+    if (mode !== 'confirm' || openRowId === null) return
+    const button = deleteButtonRef.current
+    const popover = popoverRef.current
+    if (!button || !popover) return
+    const list = popover.closest('.session-list')?.getBoundingClientRect()
+    const bounds = list ?? { top: 0, bottom: window.innerHeight }
+    setPlacement(
+      resolvePopoverPlacement(button.getBoundingClientRect(), popover.offsetHeight, bounds),
+    )
   }, [mode, openRowId])
 
   useEffect(() => {
@@ -231,6 +266,7 @@ export const SessionList = memo(function SessionList({
 
   const startDelete = (sessionId: string): void => {
     if (pending || workingSessionIds.has(sessionId)) return
+    setPlacement(null)
     setMode('confirm')
   }
 
@@ -282,7 +318,7 @@ export const SessionList = memo(function SessionList({
         {sessions.map((session) => {
           const isActive = session.id === activeSessionId
           const isWorking = workingSessionIds.has(session.id)
-          const isOpen = openRowId === session.id && mode === 'actions'
+          const isOpen = openRowId === session.id && mode !== 'rename'
           const isRenaming = openRowId === session.id && mode === 'rename'
           const isConfirming = openRowId === session.id && mode === 'confirm'
 
@@ -354,38 +390,6 @@ export const SessionList = memo(function SessionList({
                     </span>
                   ) : null}
                 </form>
-              ) : isConfirming ? (
-                <div
-                  className="session-delete-confirm"
-                  role="group"
-                  aria-label="Delete session"
-                  onKeyDown={(event) => {
-                    if (event.key !== 'Escape') return
-                    event.preventDefault()
-                    cancelDelete(session.id)
-                  }}
-                >
-                  <span className="session-delete-question">Delete this session?</span>
-                  <div className="session-delete-controls">
-                    <Button
-                      ref={confirmCancelRef}
-                      type="button"
-                      className="secondary-button session-delete-cancel"
-                      disabled={pending}
-                      onClick={() => cancelDelete(session.id)}
-                    >
-                      Cancel
-                    </Button>
-                    <Button
-                      type="button"
-                      className="danger-button session-delete-confirm-button"
-                      disabled={pending}
-                      onClick={() => void confirmDelete(session.id)}
-                    >
-                      Delete
-                    </Button>
-                  </div>
-                </div>
               ) : (
                 <>
                   <Button
@@ -403,18 +407,17 @@ export const SessionList = memo(function SessionList({
                   >
                     <span className="session-title-row">
                       <span className="session-title">{session.title}</span>
+                    </span>
+                    <span className="session-meta">
+                      <time className="session-time" dateTime={session.updatedAt}>
+                        {formatTimestamp(session.updatedAt)}
+                      </time>
                       {isWorking ? (
                         <span className="session-working" title="Response in progress">
                           Working
                         </span>
                       ) : null}
                     </span>
-                    <time className="session-time" dateTime={session.updatedAt}>
-                      {formatTimestamp(session.updatedAt)}
-                    </time>
-                    {expanded && previews?.[session.id] ? (
-                      <span className="session-preview">{previews[session.id]}</span>
-                    ) : null}
                   </Button>
 
                   <div
@@ -457,9 +460,9 @@ export const SessionList = memo(function SessionList({
                         aria-hidden="true"
                         focusable="false"
                       >
-                        <circle cx="3.5" cy="8" r="1.25" fill="currentColor" />
+                        <circle cx="8" cy="3.5" r="1.25" fill="currentColor" />
                         <circle cx="8" cy="8" r="1.25" fill="currentColor" />
-                        <circle cx="12.5" cy="8" r="1.25" fill="currentColor" />
+                        <circle cx="8" cy="12.5" r="1.25" fill="currentColor" />
                       </svg>
                     </Button>
 
@@ -479,6 +482,7 @@ export const SessionList = memo(function SessionList({
                         <PencilIcon />
                       </Button>
                       <button
+                        ref={isConfirming ? deleteButtonRef : undefined}
                         type="button"
                         className="session-icon-button session-icon-button--danger"
                         aria-label="Delete session"
@@ -490,6 +494,42 @@ export const SessionList = memo(function SessionList({
                       </button>
                     </div>
                   </div>
+
+                  {isConfirming ? (
+                    <div
+                      ref={popoverRef}
+                      className="session-delete-confirm"
+                      data-placement={placement ?? undefined}
+                      role="group"
+                      aria-label="Delete session"
+                      onKeyDown={(event) => {
+                        if (event.key !== 'Escape') return
+                        event.preventDefault()
+                        cancelDelete(session.id)
+                      }}
+                    >
+                      <span className="session-delete-question">Delete this session?</span>
+                      <div className="session-delete-controls">
+                        <Button
+                          ref={confirmCancelRef}
+                          type="button"
+                          className="secondary-button session-delete-cancel"
+                          disabled={pending}
+                          onClick={() => cancelDelete(session.id)}
+                        >
+                          Cancel
+                        </Button>
+                        <Button
+                          type="button"
+                          className="danger-button session-delete-confirm-button"
+                          disabled={pending}
+                          onClick={() => void confirmDelete(session.id)}
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    </div>
+                  ) : null}
                 </>
               )}
             </li>

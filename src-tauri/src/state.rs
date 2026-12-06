@@ -11,6 +11,7 @@ use crate::prompt::PromptCoordinator;
 use crate::protocol::ClientConfig;
 use crate::sessions::SessionStore;
 use crate::storage::config::ConfigStore;
+use crate::storage::instance_lock::InstanceLock;
 use crate::updater::UpdaterController;
 
 pub struct AppState {
@@ -27,6 +28,7 @@ pub struct AppState {
     pub app: AppHandle,
     pub shutdown_started: AtomicBool,
     pub lifecycle: Arc<tokio::sync::Mutex<()>>,
+    pub _instance_lock: InstanceLock,
 }
 
 impl AppState {

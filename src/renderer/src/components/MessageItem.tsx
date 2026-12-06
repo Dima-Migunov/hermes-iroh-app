@@ -245,10 +245,71 @@ function ToolProgressLine({ call, text, open, onOpen, onClose }: ToolProgressLin
   )
 }
 
-const previewCache = new Map<string, string>()
+const PREVIEW_CACHE_BYTES = 32 * 1024 * 1024
 
-export function clearAttachmentPreviewCache(): void {
-  previewCache.clear()
+class BoundedPreviewCache {
+  private entries = new Map<string, string>()
+  private bytes = 0
+
+  get size(): number {
+    return this.entries.size
+  }
+
+  get(key: string): string | undefined {
+    const value = this.entries.get(key)
+    if (value === undefined) return undefined
+    // Refresh recency so the oldest entry is the one evicted.
+    this.entries.delete(key)
+    this.entries.set(key, value)
+    return value
+  }
+
+  set(key: string, value: string): void {
+    if (value.length > PREVIEW_CACHE_BYTES) return
+    const existing = this.entries.get(key)
+    if (existing !== undefined) {
+      this.bytes -= existing.length
+      this.entries.delete(key)
+    }
+    this.entries.set(key, value)
+    this.bytes += value.length
+    while (this.bytes > PREVIEW_CACHE_BYTES) {
+      const oldest = this.entries.entries().next().value
+      if (!oldest) break
+      this.entries.delete(oldest[0])
+      this.bytes -= oldest[1].length
+    }
+  }
+
+  delete(key: string): void {
+    const existing = this.entries.get(key)
+    if (existing === undefined) return
+    this.entries.delete(key)
+    this.bytes -= existing.length
+  }
+
+  clear(prefix?: string): void {
+    if (prefix === undefined) {
+      this.entries.clear()
+      this.bytes = 0
+      return
+    }
+    for (const key of [...this.entries.keys()]) {
+      if (key.startsWith(prefix)) this.delete(key)
+    }
+  }
+}
+
+export const attachmentPreviewCache = new BoundedPreviewCache()
+export const downloadPreviewCache = new BoundedPreviewCache()
+
+export function clearAttachmentPreviewCache(sessionId?: string): void {
+  attachmentPreviewCache.clear(sessionId ? `${sessionId}:` : undefined)
+}
+
+export function clearDownloadPreviewCache(fileId?: string): void {
+  if (fileId) downloadPreviewCache.delete(fileId)
+  else downloadPreviewCache.clear()
 }
 
 function AttachmentPreview({
@@ -262,12 +323,12 @@ function AttachmentPreview({
 }) {
   const key = sessionId ? `${sessionId}:${attachment.id}` : null
   const [src, setSrc] = useState<string | null>(() =>
-    key ? (previewCache.get(key) ?? null) : null,
+    key ? (attachmentPreviewCache.get(key) ?? null) : null,
   )
 
   useEffect(() => {
     if (!key || !sessionId || !read) return
-    const cached = previewCache.get(key)
+    const cached = attachmentPreviewCache.get(key)
     if (cached) {
       setSrc(cached)
       return
@@ -276,12 +337,14 @@ function AttachmentPreview({
     let active = true
     void read(sessionId, attachment.id)
       .then((data) => {
-        if (!data) return
+        if (!data || !active) return
         const url = `data:${attachment.mime};base64,${data}`
-        previewCache.set(key, url)
-        if (active) setSrc(url)
+        attachmentPreviewCache.set(key, url)
+        setSrc(url)
       })
-      .catch(() => {})
+      .catch(() => {
+        // A failed read is not cached: the next mount retries it.
+      })
     return () => {
       active = false
     }
@@ -358,12 +421,6 @@ function downloadStatusLabel(
   }
 }
 
-const downloadPreviewCache = new Map<string, string | null>()
-
-export function clearDownloadPreviewCache(): void {
-  downloadPreviewCache.clear()
-}
-
 function useDownloadThumbnail(
   fileId: string,
   download: DownloadState | undefined,
@@ -384,8 +441,9 @@ function useDownloadThumbnail(
       if (download?.status === 'deleted') downloadPreviewCache.delete(fileId)
       return
     }
-    if (downloadPreviewCache.has(fileId)) {
-      setSrc(downloadPreviewCache.get(fileId) ?? null)
+    const cached = downloadPreviewCache.get(fileId)
+    if (cached !== undefined) {
+      setSrc(cached)
       return
     }
 
@@ -393,17 +451,18 @@ function useDownloadThumbnail(
     void actions
       .preview(fileId)
       .then((data) => {
+        if (!active) return
         const url = `data:image/jpeg;base64,${data}`
         downloadPreviewCache.set(fileId, url)
-        if (active) setSrc(url)
+        setSrc(url)
       })
       .catch(() => {
-        downloadPreviewCache.set(fileId, null)
+        // A failed read is not cached: the next mount retries it.
       })
     return () => {
       active = false
     }
-  }, [actions, fileId, mime, previewable])
+  }, [actions, fileId, mime, previewable, download?.status])
 
   return previewable ? src : null
 }

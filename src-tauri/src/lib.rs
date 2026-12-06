@@ -121,6 +121,13 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         ))
     })?);
     let mut notices = Vec::new();
+    let instance_lock = crate::storage::instance_lock::acquire(&directory)?;
+    if let Err(error) = crate::storage::atomic_file::prepare_private_dir(&directory) {
+        notices.push(format!(
+            "The application data directory {} could not be made private. ({error})",
+            directory.display()
+        ));
+    }
     let identity = load_identity_for_startup(&directory, &mut notices)?;
 
     let mut config_store = ConfigStore::with_validator(
@@ -150,6 +157,12 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         tauri::async_runtime::block_on(
             sessions.set_change_listener(Arc::new(move || history_events.history_changed())),
         );
+    }
+    {
+        let notice_events = Arc::clone(&events);
+        tauri::async_runtime::block_on(sessions.set_notice_listener(Arc::new(move |message| {
+            notice_events.notice(AppNotice::warning(message));
+        })));
     }
     match tauri::async_runtime::block_on(sessions.initialize()) {
         Ok(()) => {}
@@ -261,6 +274,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         app: app.handle().clone(),
         shutdown_started: std::sync::atomic::AtomicBool::new(false),
         lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+        _instance_lock: instance_lock,
     };
     app.manage(state);
     updater.spawn_scheduler();

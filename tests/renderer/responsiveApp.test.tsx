@@ -504,7 +504,13 @@ describe('responsive app state', () => {
       expect.objectContaining({
         role: 'user',
         content: [
-          { type: 'file', data: 'AQID', mimeType: 'text/plain', filename: 'notes.txt' },
+          {
+            type: 'file',
+            id: expect.any(String),
+            data: 'AQID',
+            mimeType: 'text/plain',
+            filename: 'notes.txt',
+          },
         ],
         startRun: false,
       }),
@@ -523,6 +529,29 @@ describe('responsive app state', () => {
       ],
     })
     expect(element.querySelector('.pending-attachments')).toBeNull()
+  })
+
+  it('caps the prompt queue at eight drafts and explains the limit', async () => {
+    const element = await mount()
+    type(element, 'first prompt')
+    await pressEnter(element)
+    await flushRuntime()
+
+    for (let index = 0; index < 8; index += 1) {
+      type(element, `queued ${index}`)
+      await pressEnter(element)
+      await flushRuntime()
+    }
+    expect(queueTexts(visibleWorkspace(element))).toHaveLength(8)
+
+    type(element, 'overflow')
+    await pressEnter(element)
+    await flushRuntime()
+
+    expect(queueTexts(visibleWorkspace(element))).toHaveLength(8)
+    expect(element.querySelector('.composer-attachment-error')?.textContent).toContain(
+      'prompt queue is full',
+    )
   })
 
   it('queues a follow-up while generating without starting a second run', async () => {
@@ -743,7 +772,8 @@ describe('responsive app state', () => {
 
     expect(runtimeCancelRun).toHaveBeenCalledOnce()
     expect(api.cancelPrompt).toHaveBeenCalledOnce()
-    expect(element.querySelector('.message--assistant')).toBeNull()
+    expect(element.querySelector('.message--assistant')).not.toBeNull()
+    expect(element.textContent).toContain('Response interrupted before completion.')
   })
 
   it('opens and closes the command palette without touching an active run', async () => {
@@ -776,6 +806,45 @@ describe('responsive app state', () => {
     expect(document.body.querySelector('[data-slot="dialog-content"]')).toBeNull()
     expect(runtimeCancelRun).not.toHaveBeenCalled()
     expect(api.cancelPrompt).not.toHaveBeenCalled()
+  })
+
+  it('returns to chat when a session is chosen from the palette on the Settings page', async () => {
+    const element = await mount()
+    const openPalette = async (): Promise<void> => {
+      await act(async () => {
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'k',
+            ctrlKey: true,
+            cancelable: true,
+            bubbles: true,
+          }),
+        )
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      })
+    }
+    const choose = async (label: string): Promise<void> => {
+      const item = [
+        ...document.body.querySelectorAll<HTMLElement>('[data-slot="command-item"]'),
+      ].find((entry) => entry.textContent?.includes(label))
+      await act(async () => {
+        item?.click()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+    }
+
+    await openPalette()
+    await choose('Settings')
+    expect(element.querySelector('#settings-page-heading')).not.toBeNull()
+
+    await openPalette()
+    await choose('Session B')
+    await flushRuntime()
+
+    expect(element.querySelector('#settings-page-heading')).toBeNull()
+    expect(element.querySelector('textarea')).not.toBeNull()
+    expect(api.activateSession).toHaveBeenCalledWith('session-b')
   })
 
   it('waits for a Download click before starting a served file', async () => {
@@ -814,7 +883,7 @@ describe('responsive app state', () => {
     expect(api.startDownload).toHaveBeenCalledWith('file-1')
   })
 
-  it('shows a rejected submission banner only while the connection is down', async () => {
+  it('shows a rejected submission banner while connected and keeps the user message', async () => {
     api.sendPrompt.mockRejectedValue(
       Object.assign(new Error('connection closed'), { code: 'network' }),
     )
@@ -824,17 +893,18 @@ describe('responsive app state', () => {
     await flushRuntime()
 
     expect(element.querySelector('.message--assistant')).toBeNull()
-    expect(element.querySelector('.error-banner')).toBeNull()
-
-    await act(async () => {
-      connectionListener?.({ state: 'error', message: 'connection lost' })
-    })
     expect(element.querySelector('.error-banner')?.textContent).toContain('connection closed')
+    expect(element.textContent).toContain('first prompt')
 
+    const dismiss = [...element.querySelectorAll<HTMLButtonElement>('button')].find(
+      (button) => button.textContent === 'Dismiss',
+    )
     await act(async () => {
-      connectionListener?.({ state: 'connected' })
+      dismiss?.click()
+      await Promise.resolve()
     })
     expect(element.querySelector('.error-banner')).toBeNull()
+    expect(element.textContent).toContain('first prompt')
   })
 
   it('preserves the active session, draft, generation, and connection across live resizes', async () => {
@@ -1036,7 +1106,7 @@ describe('empty-state suggestions', () => {
     expect(element.querySelectorAll('.suggestion-chip').length).toBe(0)
   })
 
-  it('updates the sidebar preview as messages arrive', async () => {
+  it('renders two-line session rows without a preview', async () => {
     const element = await mount()
     type(element, 'What changed today?')
     await pressEnter(element)
@@ -1048,16 +1118,19 @@ describe('empty-state suggestions', () => {
     })
     await flushRuntime()
 
-    const duringStream = element.querySelector('.session-preview')?.textContent
-    expect(duringStream).toBe('Here is ')
+    const row = element.querySelector<HTMLLIElement>('.session-row')!
+    const button = row.querySelector<HTMLButtonElement>('.session-button')!
+    const lines = [...button.children]
 
-    await act(async () => {
-      promptListener?.({ type: 'delta', requestId: 'request-preview', content: 'the summary.' })
-      promptListener?.({ type: 'done', requestId: 'request-preview', sessionId: session.id })
-    })
-    await flushRuntime()
-
-    expect(element.querySelector('.session-preview')?.textContent).toBe('Here is the summary.')
+    expect(lines.map((line) => line.className)).toEqual(['session-title-row', 'session-meta'])
+    expect(button.querySelector('.session-preview')).toBeNull()
+    expect(button.querySelector('.session-title-row > .session-title')?.textContent).toBe(
+      'Session A',
+    )
+    expect(button.querySelector('.session-meta > .session-time')?.textContent).not.toBe('')
+    expect(button.querySelector('.session-meta')?.lastElementChild?.className).toBe(
+      'session-working',
+    )
   })
 })
 

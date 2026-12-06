@@ -188,7 +188,25 @@ describe('toThreadMessages', () => {
       message({ id: 'user-legacy', role: 'user', content: 'hello' }),
     ])
 
-    expect(runtime[0]?.content).toBe('look')
+    expect(runtime[0]?.content).toEqual([
+      { type: 'text', text: 'look' },
+      {
+        type: 'file',
+        id: 'file-1',
+        filename: 'notes.pdf',
+        mimeType: 'application/pdf',
+        data: 'file-1',
+        sourceType: 'id',
+      },
+      {
+        type: 'file',
+        id: 'image-1',
+        filename: 'shot.png',
+        mimeType: 'image/png',
+        data: 'image-1',
+        sourceType: 'id',
+      },
+    ])
     expect(runtime[0]?.metadata).toEqual({
       custom: {
         schema: 1,
@@ -205,6 +223,26 @@ describe('toThreadMessages', () => {
     const stored = message({ id: 'user-1', role: 'user', content: 'look', attachments })
 
     expect(fromThreadMessages(toThreadMessages([stored]))).toEqual([stored])
+  })
+
+  it('keeps attachment ids distinct across messages after a restore', () => {
+    const first = message({
+      id: 'user-1',
+      role: 'user',
+      content: 'first',
+      attachments: [{ id: 'image-1', kind: 'image', name: 'a.png', mime: 'image/png', size: 4 }],
+    })
+    const second = message({
+      id: 'user-2',
+      role: 'user',
+      content: 'second',
+      attachments: [{ id: 'image-2', kind: 'image', name: 'b.png', mime: 'image/png', size: 4 }],
+    })
+
+    const restored = fromThreadMessages(toThreadMessages([first, second]))
+
+    expect(restored[0]?.attachments?.map((attachment) => attachment.id)).toEqual(['image-1'])
+    expect(restored[1]?.attachments?.map((attachment) => attachment.id)).toEqual(['image-2'])
   })
 
   it('collects data-backed image and file parts from runtime user messages', () => {
@@ -235,7 +273,7 @@ describe('toThreadMessages', () => {
     const [stored] = fromThreadMessages([runtime])
     expect(stored?.content).toBe('look')
     expect(stored?.attachments).toEqual([
-      { id: 'attachment-1', kind: 'image', name: 'shot.png', mime: 'image/png', size: 5 },
+      { id: 'attachment-user-runtime-1', kind: 'image', name: 'shot.png', mime: 'image/png', size: 5 },
       { id: 'file-1', kind: 'file', name: 'notes.pdf', mime: 'application/pdf', size: 5 },
     ])
   })

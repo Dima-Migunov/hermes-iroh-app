@@ -121,6 +121,25 @@ describe('Composer paste', () => {
     await vi.waitFor(() => expect(pendingNames()).toEqual(['document.pdf']))
   })
 
+  it('de-duplicates a file exposed through both clipboard lists and repeated pastes', async () => {
+    mount()
+    const file = new File([new Uint8Array([1, 2, 3])], 'shot.png', {
+      type: 'image/png',
+      lastModified: 1767225600000,
+    })
+    const duplicate = new File([new Uint8Array([1, 2, 3])], 'shot.png', {
+      type: 'image/png',
+      lastModified: 1767225600000,
+    })
+
+    await paste({ files: [file], items: [fileItem(duplicate)] })
+    await vi.waitFor(() => expect(pendingNames()).toEqual(['shot.png']))
+    await paste({ files: [duplicate], items: [fileItem(file)] })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+
+    expect(pendingNames()).toEqual(['shot.png'])
+  })
+
   it('reads the clipboard image when no file or text is exposed', async () => {
     const read = vi.fn(async () => ({ mime: 'image/png', data: 'AQID' }))
     mount(read)

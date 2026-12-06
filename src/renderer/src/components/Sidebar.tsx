@@ -12,7 +12,6 @@ interface SidebarProps {
   sessions: SessionSummary[]
   activeSessionId: string | null
   workingSessionIds: ReadonlySet<string>
-  previews: Readonly<Record<string, string>>
   version: string | null
   status: ConnectionStatus
   toggleRef?: RefObject<HTMLButtonElement | null>
@@ -86,7 +85,6 @@ export function Sidebar({
   sessions,
   activeSessionId,
   workingSessionIds,
-  previews,
   version,
   status,
   toggleRef,
@@ -200,8 +198,6 @@ export function Sidebar({
             sessions={sessions}
             activeSessionId={activeSessionId}
             workingSessionIds={workingSessionIds}
-            previews={previews}
-            expanded={expanded}
             onCreate={onCreate}
             onSelect={onSelect}
             onRename={onRename}

@@ -23,15 +23,34 @@ pub struct HistoryIndex {
     pub sessions: Vec<SessionSummary>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadStatus {
+    Loaded,
+    Missing,
+    Corrupt,
+    Unreadable,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexLoadResult {
     pub index: HistoryIndex,
+    pub status: LoadStatus,
     pub warning: Option<String>,
+    pub dropped_sessions: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionLoadResult {
     pub messages: Vec<StoredMessage>,
+    pub status: LoadStatus,
+    pub sidecar_status: LoadStatus,
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttachmentSidecarLoadResult {
+    pub attachments: BTreeMap<String, Vec<StoredAttachment>>,
+    pub status: LoadStatus,
     pub warning: Option<String>,
 }
 
@@ -98,7 +117,9 @@ impl HistoryStore {
             ));
         }
         self.validate_attachment_directories(path.parent().expect("attachment parent"))?;
-        write_file_atomic(&path, bytes, None)
+        prepare_private_dir(&self.history_dir.join("attachments"))?;
+        prepare_private_dir(path.parent().expect("attachment parent"))?;
+        write_file_atomic(&path, bytes, Some(0o600))
     }
 
     pub fn read_attachment(&self, session_id: &str, attachment_id: &str) -> io::Result<Vec<u8>> {
@@ -111,6 +132,7 @@ impl HistoryStore {
                 "Attachment is not a regular file.",
             ));
         }
+        let _ = tighten_private_file(&path);
         if metadata.len() > MAX_ATTACHMENT_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -153,34 +175,83 @@ impl HistoryStore {
 
     pub fn load_index(&self) -> IndexLoadResult {
         let path = self.index_path();
-        let raw = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        let warning = self.prepare_dirs();
+        let raw = match read_history_text(&path) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
                 return IndexLoadResult {
                     index: HistoryIndex::default(),
-                    warning: None,
+                    status: LoadStatus::Missing,
+                    warning,
+                    dropped_sessions: 0,
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                preserve_corrupt_file(&path);
+                return IndexLoadResult {
+                    index: HistoryIndex::default(),
+                    status: LoadStatus::Corrupt,
+                    warning: Some(combine_warning(
+                        warning,
+                        format!(
+                            "Chat history index was not valid UTF-8 and has been reset. The original file was preserved at {}.",
+                            path.display()
+                        ),
+                    )),
+                    dropped_sessions: 0,
                 };
             }
             Err(error) => {
                 return IndexLoadResult {
                     index: HistoryIndex::default(),
-                    warning: Some(format!("Chat history could not be loaded: {error}")),
+                    status: LoadStatus::Unreadable,
+                    warning: Some(combine_warning(
+                        warning,
+                        format!(
+                            "Chat history could not be loaded from {}: {error}. The file was left unchanged and will not be saved over.",
+                            path.display()
+                        ),
+                    )),
+                    dropped_sessions: 0,
                 };
             }
         };
 
         match parse_index(&raw) {
-            Ok(index) => IndexLoadResult {
-                index,
-                warning: None,
-            },
+            Ok((index, dropped)) => {
+                let mut warning = warning;
+                if dropped > 0 {
+                    preserve_corrupt_copy(&path);
+                    warning = Some(combine_warning(
+                        warning,
+                        format!(
+                            "The history index contained {dropped} invalid session entr{}; they were ignored. The original file was preserved.",
+                            if dropped == 1 { "y" } else { "ies" }
+                        ),
+                    ));
+                }
+                if let Some(privacy) = tighten_private_file(&path) {
+                    warning = Some(combine_warning(warning, privacy));
+                }
+                IndexLoadResult {
+                    index,
+                    status: LoadStatus::Loaded,
+                    warning,
+                    dropped_sessions: dropped,
+                }
+            }
             Err(error) => {
                 preserve_corrupt_file(&path);
                 IndexLoadResult {
                     index: HistoryIndex::default(),
-                    warning: Some(format!(
-                        "Chat history index was invalid and has been reset. The original file was preserved. ({error})"
+                    status: LoadStatus::Corrupt,
+                    warning: Some(combine_warning(
+                        warning,
+                        format!(
+                            "Chat history index was invalid and has been reset. The original file was preserved. ({error})"
+                        ),
                     )),
+                    dropped_sessions: 0,
                 }
             }
         }
@@ -209,19 +280,41 @@ impl HistoryStore {
 
     pub fn load_session(&self, session_id: &str) -> SessionLoadResult {
         let path = self.session_path(session_id);
-        let raw = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        let raw = match read_history_text(&path) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                let sidecar = self.load_attachment_sidecar(session_id);
                 return SessionLoadResult {
                     messages: Vec::new(),
-                    warning: None,
+                    status: LoadStatus::Missing,
+                    sidecar_status: sidecar.status,
+                    warning: sidecar.warning,
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                preserve_corrupt_file(&path);
+                let sidecar = self.load_attachment_sidecar(session_id);
+                return SessionLoadResult {
+                    messages: Vec::new(),
+                    status: LoadStatus::Corrupt,
+                    sidecar_status: sidecar.status,
+                    warning: Some(combine_warning(
+                        sidecar.warning,
+                        format!(
+                            "Chat history for a session was not valid UTF-8 and has been reset. The original file was preserved at {}.",
+                            path.display()
+                        ),
+                    )),
                 };
             }
             Err(error) => {
                 return SessionLoadResult {
                     messages: Vec::new(),
+                    status: LoadStatus::Unreadable,
+                    sidecar_status: LoadStatus::Missing,
                     warning: Some(format!(
-                        "Chat history for a session could not be loaded: {error}"
+                        "Chat history for a session could not be loaded from {}: {error}. The file was left unchanged and will not be saved over.",
+                        path.display()
                     )),
                 };
             }
@@ -229,59 +322,109 @@ impl HistoryStore {
 
         match parse_session(&raw) {
             Ok(mut messages) => {
-                let (sidecar, warning) = self.load_attachment_sidecar(session_id);
+                let mut warning = tighten_private_file(&path);
+                let sidecar = self.load_attachment_sidecar(session_id);
+                if let Some(sidecar_warning) = sidecar.warning {
+                    warning = Some(combine_warning(warning, sidecar_warning));
+                }
                 for message in &mut messages {
-                    if let Some(attachments) = sidecar.get(&message.id) {
+                    if let Some(attachments) = sidecar.attachments.get(&message.id) {
                         message.attachments = Some(attachments.clone());
                     }
                 }
-                SessionLoadResult { messages, warning }
+                SessionLoadResult {
+                    messages,
+                    status: LoadStatus::Loaded,
+                    sidecar_status: sidecar.status,
+                    warning,
+                }
             }
             Err(error) => {
                 preserve_corrupt_file(&path);
+                let sidecar = self.load_attachment_sidecar(session_id);
                 SessionLoadResult {
                     messages: Vec::new(),
-                    warning: Some(format!(
-                        "Chat history for a session was invalid and has been reset. The original file was preserved. ({error})"
+                    status: LoadStatus::Corrupt,
+                    sidecar_status: sidecar.status,
+                    warning: Some(combine_warning(
+                        sidecar.warning,
+                        format!(
+                            "Chat history for a session was invalid and has been reset. The original file was preserved. ({error})"
+                        ),
                     )),
                 }
             }
         }
     }
 
-    fn load_attachment_sidecar(
-        &self,
-        session_id: &str,
-    ) -> (BTreeMap<String, Vec<StoredAttachment>>, Option<String>) {
+    pub fn load_attachment_sidecar(&self, session_id: &str) -> AttachmentSidecarLoadResult {
         let path = self.attachment_sidecar_path(session_id);
-        let raw = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return (BTreeMap::new(), None);
+        let raw = match read_history_text(&path) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => {
+                return AttachmentSidecarLoadResult {
+                    attachments: BTreeMap::new(),
+                    status: LoadStatus::Missing,
+                    warning: None,
+                };
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                preserve_corrupt_file(&path);
+                return AttachmentSidecarLoadResult {
+                    attachments: BTreeMap::new(),
+                    status: LoadStatus::Corrupt,
+                    warning: Some(format!(
+                        "Attachment metadata at {} was not valid UTF-8 and has been reset. The original file was preserved.",
+                        path.display()
+                    )),
+                };
             }
             Err(error) => {
-                preserve_corrupt_file(&path);
-                return (
-                    BTreeMap::new(),
-                    Some(format!(
-                        "Attachment metadata could not be loaded. The original file was preserved. ({error})"
+                return AttachmentSidecarLoadResult {
+                    attachments: BTreeMap::new(),
+                    status: LoadStatus::Unreadable,
+                    warning: Some(format!(
+                        "Attachment metadata could not be loaded from {}: {error}. The file was left unchanged and will not be saved over.",
+                        path.display()
                     )),
-                );
+                };
             }
         };
         match serde_json::from_str::<AttachmentSidecarDocument>(&raw) {
-            Ok(document) if document.version == 1 => (document.messages, None),
+            Ok(document) if document.version == 1 => {
+                let warning = tighten_private_file(&path);
+                AttachmentSidecarLoadResult {
+                    attachments: document.messages,
+                    status: LoadStatus::Loaded,
+                    warning,
+                }
+            }
             _ => {
                 preserve_corrupt_file(&path);
-                (
-                    BTreeMap::new(),
-                    Some(
+                AttachmentSidecarLoadResult {
+                    attachments: BTreeMap::new(),
+                    status: LoadStatus::Corrupt,
+                    warning: Some(
                         "Attachment metadata was invalid or unsupported and has been reset. The original file was preserved."
                             .to_owned(),
                     ),
-                )
+                }
             }
         }
+    }
+
+    fn prepare_dirs(&self) -> Option<String> {
+        let mut warning = None;
+        if let Err(error) = prepare_private_dir(&self.history_dir) {
+            warning = Some(combine_warning(
+                warning,
+                format!(
+                    "The history directory {} could not be made private. ({error})",
+                    self.history_dir.display()
+                ),
+            ));
+        }
+        warning
     }
 
     pub fn session_document(
@@ -374,33 +517,70 @@ pub fn serialize_document<T: Serialize>(document: &T) -> Result<Vec<u8>, String>
 
 /// Writes pre-serialized document bytes atomically.
 pub fn write_document(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    write_file_atomic(path, bytes, None).map_err(|error| error.to_string())
+    write_file_atomic(path, bytes, Some(0o600)).map_err(|error| error.to_string())
 }
 
-fn parse_index(raw: &str) -> Result<HistoryIndex, String> {
+fn combine_warning(existing: Option<String>, next: String) -> String {
+    match existing {
+        Some(existing) => format!("{existing} {next}"),
+        None => next,
+    }
+}
+
+pub fn prepare_private_dir(directory: &Path) -> io::Result<()> {
+    crate::storage::atomic_file::prepare_private_dir(directory)
+}
+
+/// Corrects an existing world-readable history file, returning a warning if it cannot be fixed.
+pub fn tighten_private_file(path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = fs::metadata(path).ok()?;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            if let Err(error) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
+                return Some(format!(
+                    "The history file {} is readable by other users and its permissions could not be corrected. ({error})",
+                    path.display()
+                ));
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn parse_index(raw: &str) -> Result<(HistoryIndex, usize), String> {
     let parsed: Value = serde_json::from_str(raw).map_err(|error| error.to_string())?;
     let document = parsed
         .as_object()
         .ok_or_else(|| "The history index is not an object.".to_owned())?;
 
-    let sessions: Vec<SessionSummary> = document
+    let raw_sessions = document
         .get("sessions")
         .and_then(Value::as_array)
-        .map(|sessions| {
-            sessions
-                .iter()
-                .filter(|value| is_session_summary(value))
-                .filter(|value| {
-                    value
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .is_some_and(is_safe_session_id)
-                })
-                .filter_map(|value| serde_json::from_value(value.clone()).ok())
-                .collect()
-        })
+        .cloned()
         .unwrap_or_default();
-
+    let mut dropped = 0usize;
+    let mut sessions = Vec::with_capacity(raw_sessions.len());
+    for value in &raw_sessions {
+        let valid_id = value
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(is_safe_session_id);
+        if !is_session_summary(value) || !valid_id {
+            dropped += 1;
+            continue;
+        }
+        match serde_json::from_value::<SessionSummary>(value.clone()) {
+            Ok(session) => sessions.push(session),
+            Err(_) => dropped += 1,
+        }
+    }
     let active_session_id = document
         .get("activeSessionId")
         .and_then(Value::as_str)
@@ -408,10 +588,13 @@ fn parse_index(raw: &str) -> Result<HistoryIndex, String> {
         .map(ToOwned::to_owned)
         .or_else(|| sessions.first().map(|session| session.id.clone()));
 
-    Ok(HistoryIndex {
-        active_session_id,
-        sessions,
-    })
+    Ok((
+        HistoryIndex {
+            active_session_id,
+            sessions,
+        },
+        dropped,
+    ))
 }
 
 fn parse_session(raw: &str) -> Result<Vec<StoredMessage>, String> {
@@ -620,6 +803,32 @@ fn parse_stored_error(value: &Value) -> Option<StoredError> {
     Some(StoredError { code, message })
 }
 
+/// Reads a history file as UTF-8. Invalid UTF-8 is a corruption (preserved and reset),
+/// not an unreadable file that blocks saving forever.
+fn read_history_text(path: &Path) -> io::Result<Option<String>> {
+    match fs::read(path) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => Ok(Some(text)),
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the file is not valid UTF-8",
+            )),
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn preserve_corrupt_copy(path: &Path) {
+    let suffix = Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "history".to_owned());
+    let target = path.with_file_name(format!("{file_name}.corrupt-{suffix}"));
+    let _ = fs::copy(path, target);
+}
+
 fn preserve_corrupt_file(path: &Path) {
     let suffix = Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
     let file_name = path
@@ -739,8 +948,34 @@ mod tests {
         let loaded = store.load_index();
 
         assert!(loaded.index.sessions.is_empty());
+        assert_eq!(loaded.status, LoadStatus::Corrupt);
         assert!(loaded.warning.is_some());
         assert!(fs::read_dir(&directory)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-")));
+    }
+
+    #[test]
+    fn reports_an_unreadable_index_without_moving_it() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        fs::create_dir_all(&directory).expect("history dir");
+        fs::create_dir(store.index_path()).expect("unreadable index");
+
+        let loaded = store.load_index();
+
+        assert_eq!(loaded.status, LoadStatus::Unreadable);
+        assert!(loaded.index.sessions.is_empty());
+        assert!(loaded
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("left unchanged")));
+        assert!(
+            store.index_path().is_dir(),
+            "the original path is preserved"
+        );
+        assert!(!fs::read_dir(&directory)
             .expect("dir")
             .filter_map(Result::ok)
             .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-")));
@@ -756,7 +991,147 @@ mod tests {
         let loaded = store.load_session("session-1");
 
         assert_eq!(loaded.messages, messages);
+        assert_eq!(loaded.status, LoadStatus::Loaded);
+        assert_eq!(loaded.sidecar_status, LoadStatus::Loaded);
         assert!(loaded.warning.is_none());
+    }
+
+    #[test]
+    fn reports_an_unreadable_transcript_as_unreadable_not_corrupt() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        fs::create_dir_all(&directory).expect("history dir");
+        fs::create_dir(store.session_path("session-1")).expect("unreadable transcript");
+
+        let loaded = store.load_session("session-1");
+
+        assert_eq!(loaded.status, LoadStatus::Unreadable);
+        assert!(loaded.messages.is_empty());
+        assert!(loaded
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("left unchanged")));
+        assert!(store.session_path("session-1").is_dir());
+        assert!(!fs::read_dir(&directory)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-")));
+    }
+
+    #[test]
+    fn treats_invalid_utf8_as_corruption_not_unreadable_history() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        fs::create_dir_all(&directory).expect("history dir");
+        fs::write(store.index_path(), [0xff, 0xfe, 0xfd]).expect("index bytes");
+        fs::write(store.session_path("session-1"), [0xff, 0xfe]).expect("transcript bytes");
+
+        let index = store.load_index();
+        assert_eq!(index.status, LoadStatus::Corrupt);
+        assert!(index
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("UTF-8")));
+        let session = store.load_session("session-1");
+        assert_eq!(session.status, LoadStatus::Corrupt);
+        assert!(fs::read_dir(&directory)
+            .expect("dir")
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".corrupt-")));
+    }
+
+    #[test]
+    fn keeps_an_unreadable_sidecar_and_loads_the_transcript() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        store
+            .save_session("session-1", &[message("message-1")])
+            .expect("save");
+        fs::remove_file(store.attachment_sidecar_path("session-1")).expect("remove sidecar");
+        fs::create_dir(store.attachment_sidecar_path("session-1")).expect("unreadable sidecar");
+
+        let loaded = store.load_session("session-1");
+
+        assert_eq!(loaded.status, LoadStatus::Loaded);
+        assert_eq!(loaded.sidecar_status, LoadStatus::Unreadable);
+        assert_eq!(loaded.messages, vec![message("message-1")]);
+        assert!(store.attachment_sidecar_path("session-1").is_dir());
+        assert!(loaded
+            .warning
+            .as_deref()
+            .is_some_and(|warning| warning.contains("Attachment metadata")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writes_private_history_files_and_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        store
+            .save_index(&HistoryIndex {
+                active_session_id: Some("session-1".to_owned()),
+                sessions: vec![summary("session-1")],
+            })
+            .expect("index");
+        store
+            .save_session("session-1", &[message("message-1")])
+            .expect("session");
+        store
+            .write_attachment("session-1", "attachment-1", b"data")
+            .expect("attachment");
+
+        for path in [
+            store.index_path(),
+            store.session_path("session-1"),
+            store.attachment_sidecar_path("session-1"),
+            store
+                .attachment_path("session-1", "attachment-1")
+                .expect("attachment path"),
+        ] {
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", path.display());
+        }
+        for path in [
+            directory.clone(),
+            directory.join("attachments"),
+            directory.join("attachments").join("session-1"),
+        ] {
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", path.display());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrects_a_world_readable_history_file_on_load() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        fs::create_dir_all(&directory).expect("history dir");
+        fs::write(
+            store.session_path("session-1"),
+            r#"{"version":1,"sessionId":"session-1","messages":[]}"#,
+        )
+        .expect("seed");
+        fs::set_permissions(
+            store.session_path("session-1"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .expect("public");
+
+        let loaded = store.load_session("session-1");
+
+        assert_eq!(loaded.status, LoadStatus::Loaded);
+        assert!(loaded.warning.is_none());
+        let mode = fs::metadata(store.session_path("session-1"))
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

@@ -99,9 +99,7 @@ export default function App() {
   const pickerCatalog = state.modelPicker.sessionId
     ? state.modelCatalogs[state.modelPicker.sessionId] ?? null
     : null
-  const sidebar = useSidebarState(compact)  // Live previews are maintained by the reducer from the prompt stream and
-  // server snapshots; sessions without messages have no entry.
-  const sessionPreviews = state.sessionPreviews
+  const sidebar = useSidebarState(compact)
   const settingsButtonRef = useRef<HTMLButtonElement>(null)
   const settingsHeadingRef = useRef<HTMLHeadingElement>(null)
   const sidebarToggleRef = useRef<HTMLButtonElement>(null)
@@ -240,6 +238,7 @@ export default function App() {
     (id: string): void => {
       closePalette()
       focusIntentRef.current = 'composer'
+      setActiveView('chat')
       void chat.activateSession(id).then(() => requestFocus('composer'))
     },
     [closePalette, chat, requestFocus],
@@ -263,7 +262,6 @@ export default function App() {
         sessions={state.sessions}
         activeSessionId={state.activeSessionId}
         workingSessionIds={workingSessionIds}
-        previews={sessionPreviews}
         version={version}
         status={state.connection}
         toggleRef={sidebarToggleRef}

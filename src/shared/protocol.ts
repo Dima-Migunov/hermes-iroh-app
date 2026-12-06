@@ -247,6 +247,7 @@ export interface SessionSnapshot {
 export interface SessionDeletionResult {
   sessions: SessionSummary[]
   activeSession: SessionSnapshot
+  agentSessionDeleted: boolean
 }
 
 export interface ClientPromptFrame {

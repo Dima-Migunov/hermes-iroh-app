@@ -2,7 +2,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SessionDeletionResult, SessionSummary } from '@shared/protocol'
-import { SessionList } from '@renderer/components/SessionList'
+import { resolvePopoverPlacement, SessionList } from '@renderer/components/SessionList'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -63,6 +63,10 @@ function element<T extends Element>(selector: string): T {
   return found
 }
 
+function stubRect(target: Element, top: number, bottom: number): void {
+  target.getBoundingClientRect = () => ({ top, bottom, height: bottom - top }) as DOMRect
+}
+
 function rows(): HTMLLIElement[] {
   return [...(container?.querySelectorAll<HTMLLIElement>('.session-row') ?? [])]
 }
@@ -82,7 +86,7 @@ function deletionResult(
   sessions: SessionSummary[],
   active: SessionSummary,
 ): SessionDeletionResult {
-  return { sessions, activeSession: { session: active, messages: [] } }
+  return { sessions, activeSession: { session: active, messages: [] }, agentSessionDeleted: true }
 }
 
 afterEach(async () => {
@@ -177,17 +181,76 @@ describe('session delete confirmation', () => {
     expect(document.activeElement).toBe(rows()[0]?.querySelector('.session-button'))
   })
 
-  it('keeps the row and active session when the deletion fails', async () => {
-    const onDelete = vi.fn(async () => null)
-    await render({ onDelete })
+  it('keeps the row title and actions mounted while confirming', async () => {
+    await render()
 
     await openDelete()
-    await click(element('.session-delete-confirm-button'))
 
-    expect(onDelete).toHaveBeenCalledWith('session-a')
+    const row = rows()[0]!
+    expect(row.querySelector('.session-title')?.textContent).toBe('Session A')
+    expect(row.querySelector('.session-time')?.textContent).not.toBe('')
+    expect(row.querySelector('.session-actions--open')).not.toBeNull()
+    expect(row.querySelector('.session-delete-confirm')).not.toBeNull()
+  })
+
+  it('opens the popover below the Delete action when there is room', async () => {
+    await render()
+    await click(element('.session-actions-trigger'))
+    stubRect(element('.session-list'), 0, 600)
+    stubRect(element('[aria-label="Delete session"]'), 100, 116)
+
+    await click(element('[aria-label="Delete session"]'))
+
+    expect(element('.session-delete-confirm').getAttribute('data-placement')).toBe('below')
+  })
+
+  it('opens the popover above the Delete action when room below is insufficient', async () => {
+    await render()
+    await click(element('.session-actions-trigger'))
+    stubRect(element('.session-list'), 0, 120)
+    stubRect(element('[aria-label="Delete session"]'), 100, 116)
+
+    await click(element('[aria-label="Delete session"]'))
+
+    expect(element('.session-delete-confirm').getAttribute('data-placement')).toBe('above')
+  })
+
+  it('restores the trigger when Escape cancels the confirmation', async () => {
+    await render()
+    await openDelete()
+
+    expect(rows()[0]!.querySelector('.session-actions-trigger')).not.toBeNull()
+
+    await act(async () => {
+      element('.session-delete-confirm').dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+      )
+    })
+
     expect(container?.querySelector('.session-delete-confirm')).toBeNull()
-    expect(rows()).toHaveLength(2)
-    expect(rows()[0]?.querySelector('.session-button--active')).not.toBeNull()
-    expect(document.activeElement).toBe(rows()[0]?.querySelector('.session-actions-trigger'))
+    expect(document.activeElement).toBe(rows()[0]!.querySelector('.session-actions-trigger'))
+  })
+})
+
+describe('delete popover placement', () => {
+  it('opens below when the popover fits under the button', () => {
+    expect(resolvePopoverPlacement({ top: 100, bottom: 114 }, 60, { top: 0, bottom: 300 })).toBe(
+      'below',
+    )
+  })
+
+  it('opens above when the room below is insufficient', () => {
+    expect(resolvePopoverPlacement({ top: 200, bottom: 214 }, 100, { top: 0, bottom: 300 })).toBe(
+      'above',
+    )
+  })
+
+  it('uses the roomier side when neither side fits', () => {
+    expect(resolvePopoverPlacement({ top: 30, bottom: 44 }, 300, { top: 0, bottom: 300 })).toBe(
+      'below',
+    )
+    expect(resolvePopoverPlacement({ top: 260, bottom: 274 }, 300, { top: 0, bottom: 300 })).toBe(
+      'above',
+    )
   })
 })

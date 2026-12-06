@@ -126,6 +126,7 @@ describe('UpdateNotice', () => {
 
     expect(element.textContent).toContain('The update could not be installed.')
     expect(element.textContent).toContain('Try again')
+    expect(element.querySelector('.notice-dismiss')).toBeNull()
   })
 
   it('requires confirmation before restarting into the installed version', async () => {
@@ -135,6 +136,7 @@ describe('UpdateNotice', () => {
     })
 
     expect(element.textContent).toContain('Version 0.15.0 is installed. Restart to finish.')
+    expect(element.querySelector('.notice-dismiss')).toBeNull()
     click('Restart')
     expect(api.restartForUpdate).not.toHaveBeenCalled()
     expect(element.textContent).toContain('Restart now?')

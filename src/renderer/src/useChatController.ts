@@ -5,6 +5,7 @@ import type {
   SessionDeletionResult,
 } from '@shared/protocol'
 import { bridge } from './bridge'
+import { clearAttachmentPreviewCache, clearDownloadPreviewCache } from './components/MessageItem'
 import { chatReducer, initialChatState, type ChatState } from './state/chatReducer'
 
 function messageOf(error: unknown): string {
@@ -43,7 +44,11 @@ export function useChatController(): ChatController {
   const listSeq = useRef(0)
   const noticeTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>())
   const modelFetchSeq = useRef(new Map<string, number>())
+  const modelCatalogRequests = useRef(new Map<string, Promise<void>>())
   const pickerSeq = useRef(0)
+  const modelSwitchSeq = useRef(0)
+  const bootstrapSeq = useRef(0)
+  const deletedDuringBootstrap = useRef(new Set<string>())
 
   const nextModelFetch = (sessionId: string): number => {
     const sequence = (modelFetchSeq.current.get(sessionId) ?? 0) + 1
@@ -52,18 +57,32 @@ export function useChatController(): ChatController {
   }
 
   const refreshModelCatalog = useCallback(async (sessionId: string): Promise<void> => {
+    // Startup can request the same catalog from two paths; each fetch opens two gateway
+    // streams and the per-node budget is small, so join the request already in flight.
+    const pending = modelCatalogRequests.current.get(sessionId)
+    if (pending) return pending
     const sequence = nextModelFetch(sessionId)
+    const request = (async () => {
+      try {
+        const catalog = await bridge.modelsCatalog(sessionId)
+        if (sequence !== modelFetchSeq.current.get(sessionId)) return
+        dispatch({ type: 'model/catalog-loaded', sessionId, catalog })
+      } catch (error) {
+        if (sequence !== modelFetchSeq.current.get(sessionId)) return
+        if (
+          error instanceof Error &&
+          (error as Error & { code?: string }).code === 'not-found'
+        ) {
+          dispatch({ type: 'model/catalog-unsupported', sessionId })
+        }
+      }
+    })()
+    modelCatalogRequests.current.set(sessionId, request)
     try {
-      const catalog = await bridge.modelsCatalog(sessionId)
-      if (sequence !== modelFetchSeq.current.get(sessionId)) return
-      dispatch({ type: 'model/catalog-loaded', sessionId, catalog })
-    } catch (error) {
-      if (sequence !== modelFetchSeq.current.get(sessionId)) return
-      if (
-        error instanceof Error &&
-        (error as Error & { code?: string }).code === 'not-found'
-      ) {
-        dispatch({ type: 'model/catalog-unsupported', sessionId })
+      await request
+    } finally {
+      if (modelCatalogRequests.current.get(sessionId) === request) {
+        modelCatalogRequests.current.delete(sessionId)
       }
     }
   }, [])
@@ -72,6 +91,7 @@ export function useChatController(): ChatController {
     const api = bridge
 
     let cancelled = false
+    const bootstrapGeneration = ++bootstrapSeq.current
     const refreshSessions = (): void => {
       const sequence = ++listSeq.current
       void api
@@ -84,6 +104,7 @@ export function useChatController(): ChatController {
     }
 
     const unsubscribeStatus = api.onConnectionStatus((status) => {
+      bootstrapSeq.current += 1
       const wasConnected = stateRef.current.connection.state === 'connected'
       dispatch({ type: 'connection/set', status })
       if (status.state === 'connected' && !wasConnected) {
@@ -132,23 +153,57 @@ export function useChatController(): ChatController {
         dispatch({ type: 'notice/add', notice: { level: 'warning', message } })
       }
 
-      if (snapshot.status === 'rejected') return
-
       if (downloads.status === 'fulfilled') {
         dispatch({ type: 'downloads/set', downloads: downloads.value })
       }
+      const fetchedConnection =
+        connection.status === 'fulfilled' ? connection.value : initialChatState.connection
+      const fetchedSessions = (sessions.status === 'fulfilled' ? sessions.value : []).filter(
+        (session) => !deletedDuringBootstrap.current.has(session.id),
+      )
+      const fetchedNotices = notices.status === 'fulfilled' ? notices.value : []
+      const identityNodeId =
+        identity.status === 'fulfilled' ? identity.value.nodeId : null
+      const fetchedConfig = config.status === 'fulfilled' ? config.value : null
+      if (snapshot.status === 'rejected') {
+        // Read-only startup (for example an unreadable index) has no active session,
+        // but its recovery notice must still reach the UI.
+        dispatch({
+          type: 'bootstrap/deferred',
+          identityNodeId,
+          config: fetchedConfig,
+          sessions: fetchedSessions,
+          notices: fetchedNotices,
+        })
+        return
+      }
+      const current = stateRef.current
+      const superseded = bootstrapGeneration !== bootstrapSeq.current
+      if (superseded && current.activeSessionId !== null) {
+        // A session was selected while startup was loading; keep it and merge only
+        // the startup metadata that does not override newer UI state.
+        dispatch({
+          type: 'bootstrap/deferred',
+          identityNodeId,
+          config: fetchedConfig,
+          sessions: fetchedSessions,
+          notices: fetchedNotices,
+        })
+        return
+      }
+      const confirmedConnection = superseded ? current.connection : fetchedConnection
       dispatch({
         type: 'bootstrap',
-        identityNodeId: identity.status === 'fulfilled' ? identity.value.nodeId : null,
-        config: config.status === 'fulfilled' ? config.value : null,
-        connection:
-          connection.status === 'fulfilled'
-            ? connection.value
-            : initialChatState.connection,
-        sessions: sessions.status === 'fulfilled' ? sessions.value : [],
+        identityNodeId,
+        config: fetchedConfig,
+        connection: confirmedConnection,
+        sessions: fetchedSessions,
         snapshot: snapshot.value,
-        notices: notices.status === 'fulfilled' ? notices.value : [],
+        notices: fetchedNotices,
       })
+      if (confirmedConnection.state === 'connected') {
+        void refreshModelCatalog(current.activeSessionId ?? snapshot.value.session.id)
+      }
     })()
 
     return () => {
@@ -198,33 +253,35 @@ export function useChatController(): ChatController {
     async (sessionId: string, model: string, provider: string): Promise<void> => {
       const picker = stateRef.current.modelPicker
       if (picker.sessionId !== sessionId || picker.selecting) return
-      const sequence = pickerSeq.current
+      // A picker close must not cancel a confirmed switch. Only a newer switch
+      // for the same gesture supersedes this one.
+      const sequence = ++modelSwitchSeq.current
       dispatch({ type: 'model/selecting', selecting: true })
       try {
         const reply = await bridge.selectModel(sessionId, model, provider)
-        if (sequence !== pickerSeq.current) return
+        if (sequence !== modelSwitchSeq.current) return
         const catalog = await bridge.modelsCatalog(sessionId)
-        if (sequence !== pickerSeq.current) return
+        if (sequence !== modelSwitchSeq.current) return
         const providerMatches =
           provider.length === 0 ||
           catalog.currentProvider.length === 0 ||
           catalog.currentProvider === provider
         if (catalog.currentModel !== model || !providerMatches) {
-          dispatch({
-            type: 'model/picker-error',
-            sessionId,
-            message: reply.trim() || 'The gateway did not switch models.',
-          })
+          const message = reply.trim() || 'The gateway did not switch models.'
+          dispatch({ type: 'model/picker-error', sessionId, message })
+          dispatch({ type: 'notice/add', notice: { level: 'warning', message } })
           return
         }
         dispatch({ type: 'model/selected', sessionId, catalog })
       } catch (error) {
-        if (sequence !== pickerSeq.current) return
+        if (sequence !== modelSwitchSeq.current) return
+        const message = messageOf(error)
         dispatch({
           type: 'model/picker-error',
           sessionId,
-          message: messageOf(error),
+          message,
         })
+        dispatch({ type: 'notice/add', notice: { level: 'warning', message } })
       }
     },
     [],
@@ -264,6 +321,7 @@ export function useChatController(): ChatController {
     try {
       const session = await api.createSession()
       if (sequence !== selectionSeq.current) return
+      bootstrapSeq.current += 1
       dispatch({ type: 'session/created', session })
       void refreshModelCatalog(session.id)
     } catch (error) {
@@ -278,6 +336,7 @@ export function useChatController(): ChatController {
     try {
       const snapshot = await api.activateSession(id)
       if (sequence !== selectionSeq.current) return
+      bootstrapSeq.current += 1
       dispatch({ type: 'session/activated', snapshot })
       void refreshModelCatalog(id)
     } catch (error) {
@@ -290,6 +349,7 @@ export function useChatController(): ChatController {
     listSeq.current += 1
     try {
       const session = await api.renameSession(id, title)
+      bootstrapSeq.current += 1
       dispatch({ type: 'session/renamed', session })
       return true
     } catch (error) {
@@ -305,7 +365,19 @@ export function useChatController(): ChatController {
       listSeq.current += 1
       try {
         const result = await api.deleteSession(id)
+        bootstrapSeq.current += 1
+        deletedDuringBootstrap.current.add(id)
+        clearAttachmentPreviewCache(id)
         dispatch({ type: 'session/deleted', result })
+        if (!result.agentSessionDeleted) {
+          dispatch({
+            type: 'notice/add',
+            notice: {
+              level: 'warning',
+              message: 'Session deleted locally. Its Hermes Agent copy was not removed.',
+            },
+          })
+        }
         return result
       } catch (error) {
         dispatch({ type: 'notice/add', notice: { level: 'warning', message: messageOf(error) } })
@@ -319,6 +391,7 @@ export function useChatController(): ChatController {
     async (config: ClientConfig): Promise<ClientConfig> => {
       const api = bridge
       const saved = await api.saveConfig(config)
+      bootstrapSeq.current += 1
       dispatch({ type: 'config/saved', config: saved })
       const status = await api.connect()
       dispatch({ type: 'connection/set', status })
@@ -367,7 +440,10 @@ export function useChatController(): ChatController {
     [applyDownloadState],
   )
   const deleteDownload = useCallback(
-    (fileId: string) => applyDownloadState(bridge.deleteDownload(fileId)),
+    (fileId: string) => {
+      clearDownloadPreviewCache(fileId)
+      return applyDownloadState(bridge.deleteDownload(fileId))
+    },
     [applyDownloadState],
   )
   const openDownload = useCallback(async (fileId: string): Promise<void> => {

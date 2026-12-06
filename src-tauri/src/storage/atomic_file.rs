@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub fn write_file_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        prepare_private_dir(parent)?;
     }
 
     let file_name = path
@@ -20,10 +20,8 @@ pub fn write_file_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> io::Res
         options.write(true).create_new(true);
         #[cfg(unix)]
         {
-            if let Some(mode) = mode {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(mode);
-            }
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode.unwrap_or(0o600));
         }
         #[cfg(not(unix))]
         let _ = mode;
@@ -32,7 +30,11 @@ pub fn write_file_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> io::Res
         file.write_all(data)?;
         file.sync_all()?;
         drop(file);
-        fs::rename(&temporary_path, path)
+        fs::rename(&temporary_path, path)?;
+        if let Some(parent) = path.parent() {
+            sync_parent_dir(parent)?;
+        }
+        Ok(())
     })();
 
     if result.is_err() {
@@ -40,6 +42,31 @@ pub fn write_file_atomic(path: &Path, data: &[u8], mode: Option<u32>) -> io::Res
     }
 
     result
+}
+
+pub fn prepare_private_dir(directory: &Path) -> io::Result<()> {
+    fs::create_dir_all(directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(directory)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
+}
+
+pub fn sync_parent_dir(directory: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(directory)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -86,5 +113,33 @@ mod tests {
             let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn defaults_to_private_files_and_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = temporary_directory();
+        let path = directory.join("nested/data.json");
+
+        write_file_atomic(&path, b"data", None).expect("write");
+
+        let file_mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+        let dir_mode = fs::metadata(directory.join("nested"))
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(dir_mode, 0o700);
+    }
+
+    #[test]
+    fn syncs_the_parent_directory_after_a_write() {
+        let directory = temporary_directory();
+        let path = directory.join("nested/data.json");
+        write_file_atomic(&path, b"data", None).expect("write");
+
+        sync_parent_dir(path.parent().expect("parent")).expect("sync parent");
     }
 }

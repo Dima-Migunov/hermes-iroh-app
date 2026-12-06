@@ -242,6 +242,98 @@ describe('useChatController bootstrap', () => {
       'startup notice',
     ])
   })
+
+  it('keeps a newer connected status across a slow bootstrap', async () => {
+    api.getConnectionStatus.mockResolvedValue({ state: 'disconnected' })
+    const bootstrap = deferred<SessionSnapshot>()
+    api.getActiveSession.mockReturnValue(bootstrap.promise)
+    await mount()
+    expect(controller.state.connection.state).toBe('disconnected')
+
+    await act(async () => {
+      statusHandlers[0]?.({ state: 'connected' })
+    })
+    await act(async () => {
+      bootstrap.resolve(snapshotOf(sessionA))
+    })
+    await flush()
+
+    expect(controller.state.connection.state).toBe('connected')
+    expect(controller.state.activeSessionId).toBe('session-a')
+  })
+
+  it('does not resurrect a session deleted during bootstrap', async () => {
+    const bootstrap = deferred<SessionSnapshot>()
+    api.getActiveSession.mockReturnValue(bootstrap.promise)
+    api.deleteSession.mockResolvedValue({ sessions: [sessionA], activeSession: snapshotOf(sessionA), agentSessionDeleted: true })
+    await mount()
+
+    await act(async () => {
+      await controller.deleteSession(sessionB.id)
+    })
+    await act(async () => {
+      bootstrap.resolve(snapshotOf(sessionA))
+    })
+    await flush()
+
+    expect(controller.state.sessions.map((session) => session.id)).not.toContain(
+      sessionB.id,
+    )
+  })
+
+  it('still shows backend recovery notices when no active session loads', async () => {
+    api.getActiveSession.mockRejectedValue(new Error('No active session is available.'))
+    api.getNotices.mockResolvedValue([
+      { level: 'warning', message: 'Chat history could not be loaded: index.json' },
+    ])
+    await mount()
+
+    expect(controller.state.activeSessionId).toBeNull()
+    expect(controller.state.notices.map((notice) => notice.message)).toContain(
+      'Chat history could not be loaded: index.json',
+    )
+  })
+
+  it('keeps a session selected while bootstrap is still loading', async () => {
+    const bootstrap = deferred<SessionSnapshot>()
+    api.getActiveSession.mockReturnValue(bootstrap.promise)
+    api.activateSession.mockResolvedValue(snapshotOf(sessionB))
+    await mount()
+
+    await act(async () => {
+      await controller.activateSession('session-b')
+    })
+    await act(async () => {
+      bootstrap.resolve(snapshotOf(sessionA))
+    })
+    await flush()
+
+    expect(controller.state.activeSessionId).toBe('session-b')
+    expect(controller.state.transcripts['session-b']).toBeDefined()
+  })
+
+  it('fetches the model catalog once per session during startup', async () => {
+    await mount()
+
+    expect(api.modelsCatalog.mock.calls.filter(([id]) => id === 'session-a')).toHaveLength(1)
+  })
+
+  it('refreshes the catalog for the real session when the connection arrives first', async () => {
+    api.getConnectionStatus.mockResolvedValue({ state: 'disconnected' })
+    const bootstrap = deferred<SessionSnapshot>()
+    api.getActiveSession.mockReturnValue(bootstrap.promise)
+    await mount()
+
+    await act(async () => {
+      statusHandlers[0]?.({ state: 'connected' })
+    })
+    await act(async () => {
+      bootstrap.resolve(snapshotOf(sessionA))
+    })
+    await flush()
+
+    expect(api.modelsCatalog).toHaveBeenCalledWith('session-a')
+  })
 })
 
 describe('useChatController notice timeouts', () => {
@@ -469,6 +561,7 @@ describe('useChatController session mutations', () => {
     api.deleteSession.mockResolvedValue({
       sessions: [sessionB],
       activeSession: snapshotOf(sessionB),
+      agentSessionDeleted: true,
     })
 
     let deleted = false
@@ -488,6 +581,39 @@ describe('useChatController session mutations', () => {
 
     expect(controller.state.activeSessionId).toBe('session-b')
     expect(controller.state.sessions.map((session) => session.id)).toEqual(['session-b'])
+  })
+
+  it('warns when the Hermes Agent copy was not removed', async () => {
+    await mount()
+    api.deleteSession.mockResolvedValue({
+      sessions: [sessionB],
+      activeSession: snapshotOf(sessionB),
+      agentSessionDeleted: false,
+    })
+
+    await act(async () => {
+      await controller.deleteSession('session-a')
+    })
+
+    expect(controller.state.sessions.map((session) => session.id)).toEqual(['session-b'])
+    expect(controller.state.notices.map((notice) => notice.message)).toEqual([
+      'Session deleted locally. Its Hermes Agent copy was not removed.',
+    ])
+  })
+
+  it('does not warn when the Hermes Agent copy was deleted', async () => {
+    await mount()
+    api.deleteSession.mockResolvedValue({
+      sessions: [sessionB],
+      activeSession: snapshotOf(sessionB),
+      agentSessionDeleted: true,
+    })
+
+    await act(async () => {
+      await controller.deleteSession('session-a')
+    })
+
+    expect(controller.state.notices).toEqual([])
   })
 
   it('keeps the session list when a deletion fails', async () => {
@@ -526,6 +652,33 @@ describe('useChatController model picker', () => {
     await flush()
 
     expect(api.modelsCatalog).toHaveBeenCalledWith('session-a')
+  })
+
+  it('applies a confirmed switch even when the picker closes mid-flight', async () => {
+    await mount()
+    await act(async () => {
+      await controller.openModelPicker('session-a')
+    })
+    const switchReply = deferred<string>()
+    api.selectModel.mockReturnValue(switchReply.promise)
+    api.modelsCatalog.mockResolvedValue(catalogB)
+
+    let switching: Promise<void> = Promise.resolve()
+    await act(async () => {
+      switching = controller.selectModel('session-a', 'claude-sonnet', 'anthropic')
+      await Promise.resolve()
+    })
+    await act(async () => {
+      controller.closeModelPicker()
+    })
+    await act(async () => {
+      switchReply.resolve('')
+      await switching
+    })
+    await flush()
+
+    expect(controller.state.modelCatalogs['session-a']?.currentModel).toBe('claude-sonnet')
+    expect(controller.state.modelPicker.sessionId).toBeNull()
   })
 
   it('loads the active catalog and keeps catalogs isolated per session', async () => {

@@ -1,11 +1,11 @@
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use iroh::SecretKey;
 
 use crate::errors::AppError;
-use crate::storage::atomic_file::write_file_atomic;
+use crate::storage::atomic_file::prepare_private_dir;
 
 pub const KEY_BYTES: usize = 32;
 
@@ -64,15 +64,75 @@ impl KeyStore {
     fn create(&self) -> Result<ClientIdentity, AppError> {
         let secret_key = SecretKey::generate();
         let bytes = secret_key.to_bytes();
-
-        write_file_atomic(&self.file_path, &bytes, Some(0o600)).map_err(|error| {
+        let parent = self
+            .file_path
+            .parent()
+            .ok_or_else(|| AppError::identity("The client key path has no parent directory."))?;
+        prepare_private_dir(parent).map_err(|error| {
             AppError::identity(format!(
                 "A new client key could not be written to {}. Check the directory permissions. ({error})",
                 self.file_path.display()
             ))
         })?;
 
-        Ok(to_identity(secret_key))
+        // Create-new semantics: write a private temporary file and hard-link it into place.
+        // If another launch won the race, hard_link fails with AlreadyExists and we load the
+        // winner instead of replacing it.
+        let temporary_path = self
+            .file_path
+            .with_file_name(format!("client.key.{}.tmp", uuid::Uuid::new_v4()));
+        let write_result = (|| -> io::Result<()> {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temporary_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            drop(file);
+            match fs::hard_link(&temporary_path, &self.file_path) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(_) => {
+                    // Filesystems without hard links still get create-new at the final path.
+                    let mut fallback = OpenOptions::new();
+                    fallback.write(true).create_new(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        fallback.mode(0o600);
+                    }
+                    match fallback.open(&self.file_path) {
+                        Ok(mut file) => {
+                            file.write_all(&bytes)?;
+                            file.sync_all()?;
+                            Ok(())
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                        Err(error) => Err(error),
+                    }
+                }
+            }
+        })();
+        let _ = fs::remove_file(&temporary_path);
+        write_result.map_err(|error| {
+            AppError::identity(format!(
+                "A new client key could not be written to {}. Check the directory permissions. ({error})",
+                self.file_path.display()
+            ))
+        })?;
+
+        // Read the file that won, whether this launch wrote it or adopted another's.
+        let existing = fs::read(&self.file_path).map_err(|error| {
+            AppError::identity(format!(
+                "The client key at {} could not be read after creation. ({error})",
+                self.file_path.display()
+            ))
+        })?;
+        self.load_existing(&existing)
     }
 }
 
@@ -183,5 +243,31 @@ mod tests {
             first.node_id,
             SecretKey::from_bytes(&expected).public().to_string()
         );
+    }
+
+    #[test]
+    fn two_first_launches_create_exactly_one_key() {
+        use std::sync::{Arc, Barrier};
+
+        let directory = temporary_directory();
+        let file_path = directory.join("client.key");
+        let barrier = Arc::new(Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let file_path = file_path.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    KeyStore::new(&file_path).load().expect("identity").node_id
+                })
+            })
+            .collect();
+        let identities: Vec<String> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread"))
+            .collect();
+
+        assert_eq!(identities[0], identities[1]);
+        assert_eq!(fs::read(&file_path).expect("read").len(), KEY_BYTES);
     }
 }

@@ -53,6 +53,13 @@ export function formatAttachmentSize(bytes: number): string {
 
 export interface PendingAttachment extends AttachmentPayload {
   previewUrl?: string
+  /** Local identity used to ignore the same file added twice. */
+  sourceKey?: string
+}
+
+/** Stable identity for one local file, including duplicates from two clipboard lists. */
+export function fileIdentity(file: File): string {
+  return `${file.name}:${file.size}:${file.lastModified}:${file.type}`
 }
 
 const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])

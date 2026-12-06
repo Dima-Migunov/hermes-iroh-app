@@ -103,6 +103,13 @@ export type ChatAction =
       snapshot: SessionSnapshot
       notices: AppNotice[]
     }
+  | {
+      type: 'bootstrap/deferred'
+      identityNodeId: string | null
+      config: ClientConfig | null
+      sessions: SessionSummary[]
+      notices: AppNotice[]
+    }
   | { type: 'connection/set'; status: ConnectionStatus }
   | { type: 'config/saved'; config: ClientConfig }
   | { type: 'sessions/set'; sessions: SessionSummary[] }
@@ -190,6 +197,21 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         sessionRevision: state.sessionRevision + 1,
         transcripts: cached.transcripts,
         transcriptOrder: cached.transcriptOrder,
+        notices: mergeNotices(state.notices, action.notices),
+      }
+    }
+
+    case 'bootstrap/deferred': {
+      const known = new Set(state.sessions.map((session) => session.id))
+      const sessions = [
+        ...state.sessions,
+        ...action.sessions.filter((session) => !known.has(session.id)),
+      ]
+      return {
+        ...state,
+        identityNodeId: action.identityNodeId,
+        config: state.config ?? action.config,
+        sessions,
         notices: mergeNotices(state.notices, action.notices),
       }
     }

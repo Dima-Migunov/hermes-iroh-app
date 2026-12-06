@@ -382,6 +382,147 @@ describe('present generative UI', () => {
     })
   })
 
+  it('answers two pending prompts independently and resets a reused id in a later run', async () => {
+    const respond = vi.fn(async () => true)
+    const { toolkit: liveToolkit } = createGenerativeToolkit({
+      respond,
+      recordResult: () => undefined,
+    })
+    const prompt = (id: string, question: string): ToolCall => ({
+      id,
+      name: 'prompt_user',
+      mode: 'prompt_user',
+      arguments: {
+        question,
+        components: [
+          {
+            _type: 'Form',
+            _action: { type: 'answer' },
+            children: [{ _type: 'Button', label: 'Send', submit: true }],
+          },
+        ],
+      },
+      lineIndex: -1,
+    })
+    const message: StoredMessage = {
+      id: 'assistant-1',
+      role: 'assistant',
+      content: '',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      status: 'streaming',
+      toolCalls: [prompt('prompt-1', 'First?'), prompt('prompt-2', 'Second?')],
+    }
+    if (!root) {
+      container = document.createElement('div')
+      document.body.append(container)
+      root = createRoot(container)
+    }
+    const render = (pending: string[]): void => {
+      act(() => {
+        root?.render(
+          <MessageItem
+            message={message}
+            pendingUiIds={new Set(pending)}
+            toolkit={liveToolkit}
+            onCopy={noop}
+          />,
+        )
+      })
+    }
+    render(['prompt-1', 'prompt-2'])
+
+    const first = container!.querySelectorAll('form[data-aui="form"]')[0]!
+    await act(async () => {
+      first.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(respond).toHaveBeenCalledWith('prompt-1', 'answer', { value: {} })
+
+    const second = container!.querySelectorAll('form[data-aui="form"]')[1]!
+    await act(async () => {
+      second.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(respond).toHaveBeenCalledWith('prompt-2', 'answer', { value: {} })
+
+    // The run ended and a later run reuses the first id: it is answerable again.
+    render([])
+    render(['prompt-1'])
+    const reused = container!.querySelector('form[data-aui="form"]')!
+    await act(async () => {
+      reused.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(respond).toHaveBeenCalledTimes(3)
+    expect(respond).toHaveBeenLastCalledWith('prompt-1', 'answer', { value: {} })
+  })
+
+  it('keeps a failed send pending and retries the same correlation ids', async () => {
+    const respond = vi
+      .fn<(toolCallId: string, type: string, payload: Record<string, unknown>) => Promise<boolean>>()
+      .mockRejectedValueOnce(new Error('connection dropped'))
+      .mockResolvedValueOnce(true)
+    const onRespondError = vi.fn()
+    const { toolkit: retryToolkit } = createGenerativeToolkit({
+      respond,
+      recordResult: () => undefined,
+      onRespondError,
+    })
+    const message: StoredMessage = {
+      id: 'assistant-1',
+      role: 'assistant',
+      content: '',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      status: 'streaming',
+      toolCalls: [
+        {
+          id: 'prompt-1',
+          name: 'prompt_user',
+          mode: 'prompt_user',
+          arguments: {
+            question: 'Retry?',
+            components: [
+              {
+                _type: 'Form',
+                _action: { type: 'answer' },
+                children: [{ _type: 'Button', label: 'Send', submit: true }],
+              },
+            ],
+          },
+          lineIndex: -1,
+        },
+      ],
+    }
+    if (!root) {
+      container = document.createElement('div')
+      document.body.append(container)
+      root = createRoot(container)
+    }
+    act(() => {
+      root?.render(
+        <MessageItem
+          message={message}
+          pendingUiIds={new Set(['prompt-1'])}
+          toolkit={retryToolkit}
+          onCopy={noop}
+        />,
+      )
+    })
+
+    const form = container!.querySelector('form[data-aui="form"]')!
+    await act(async () => {
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(respond).toHaveBeenCalledTimes(1)
+    expect(onRespondError).toHaveBeenCalledWith('prompt-1', 'connection dropped')
+    expect(container!.querySelector('form[data-aui="form"]')).not.toBeNull()
+
+    await act(async () => {
+      container!
+        .querySelector('form[data-aui="form"]')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(respond).toHaveBeenCalledTimes(2)
+    expect(respond).toHaveBeenNthCalledWith(2, 'prompt-1', 'answer', { value: {} })
+  })
+
   it('renders a registered custom component and contains an unregistered one', () => {
     const library = createGenerativeLibrary({
       Rating: {

@@ -123,7 +123,7 @@ export function UpdateNotice({ android = runningOnAndroid() }: UpdateNoticeProps
             Restart
           </Button>
         ) : null}
-        {phase !== 'downloading' ? (
+        {phase === 'available' ? (
           <Button
             type="button"
             className="notice-dismiss"

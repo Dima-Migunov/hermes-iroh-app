@@ -38,6 +38,8 @@ interface SessionWorkspaceProps {
   onOpenModelPicker?: (sessionId: string) => void
 }
 
+export const MAX_QUEUED_DRAFTS = 8
+
 function addPendingUiId(ids: ReadonlySet<string>, id: string): ReadonlySet<string> {
   if (ids.has(id)) return ids
   return new Set(ids).add(id)
@@ -57,11 +59,13 @@ function draftContent(text: string, attachments: PendingAttachment[]) {
       attachment.kind === 'image' && attachment.previewUrl
         ? {
             type: 'image' as const,
+            id: attachment.id,
             image: attachment.previewUrl,
             filename: attachment.name,
           }
         : {
             type: 'file' as const,
+            id: attachment.id,
             data: attachment.data,
             mimeType: attachment.mime,
             filename: attachment.name,
@@ -87,6 +91,11 @@ export function SessionWorkspace({
 }: SessionWorkspaceProps) {
   const pendingUiRef = useRef(new Map<string, { requestId: string; runId: string }>())
   const [pendingUiIds, setPendingUiIds] = useState<ReadonlySet<string>>(() => new Set())
+  const [uiRespondError, setUiRespondError] = useState<string | null>(null)
+  const dismissUiRespondError = useCallback(() => setUiRespondError(null), [])
+  const handleUiRespondError = useCallback((_toolCallId: string, message: string) => {
+    setUiRespondError(message)
+  }, [])
   const chatModel = useMemo(
     () =>
       createChatModelAdapter(bridge, sessionId, {
@@ -98,6 +107,8 @@ export function SessionWorkspace({
           setPendingUiIds((ids) => addPendingUiId(ids, event.toolCallId))
         },
         onToolResult(event) {
+          const pending = pendingUiRef.current.get(event.toolCallId)
+          if (!pending || pending.runId !== event.requestId) return
           pendingUiRef.current.delete(event.toolCallId)
           setPendingUiIds((ids) => removePendingUiId(ids, event.toolCallId))
         },
@@ -119,22 +130,27 @@ export function SessionWorkspace({
         respond: async (toolCallId, responseType, payload) => {
           const pending = pendingUiRef.current.get(toolCallId)
           if (!pending) return false
-          try {
-            const ok = await bridge.respondToPrompt({
-              requestId: pending.requestId,
-              toolCallId,
-              responseType,
-              payload,
-            })
-            return ok
-          } finally {
+          const ok = await bridge.respondToPrompt({
+            requestId: pending.requestId,
+            toolCallId,
+            responseType,
+            payload,
+          })
+          // A resolved answer is definitive: success, or an inactive/duplicate call
+          // that must become read-only. A transport failure throws and keeps the
+          // pending entry so the user can retry.
+          const current = pendingUiRef.current.get(toolCallId)
+          if (current?.requestId === pending.requestId && current.runId === pending.runId) {
             pendingUiRef.current.delete(toolCallId)
             setPendingUiIds((ids) => removePendingUiId(ids, toolCallId))
           }
+          if (ok) setUiRespondError(null)
+          return ok
         },
         recordResult: (toolCallId, result) => chatModel.recordToolResult(toolCallId, result),
+        onRespondError: handleUiRespondError,
       }),
-    [chatModel],
+    [chatModel, handleUiRespondError],
   )
   useEffect(() => dispose, [dispose])
   const runtimeConfig = useMemo(() => AuiConfig({ tools: Tools({ toolkit }) }), [toolkit])
@@ -143,6 +159,15 @@ export function SessionWorkspace({
   const messages = useMemo(() => fromThreadMessages(threadState.messages), [threadState.messages])
   const generating = threadState.isRunning
   const [queued, setQueued] = useState<QueuedDraft[]>([])
+  const queuedRef = useRef<QueuedDraft[]>([])
+  const updateQueued = useCallback(
+    (updater: (current: QueuedDraft[]) => QueuedDraft[]) => {
+      const next = updater(queuedRef.current)
+      queuedRef.current = next
+      setQueued(next)
+    },
+    [],
+  )
 
   const latestMetadata = useMemo(() => {
     for (let index = messages.length - 1; index >= 0; index -= 1) {
@@ -160,7 +185,7 @@ export function SessionWorkspace({
   )
   const [dismissedErrorId, setDismissedErrorId] = useState<string | null>(null)
   const errorMessage =
-    failedMessage && connection !== 'connected' && failedMessage.id !== dismissedErrorId
+    failedMessage && failedMessage.id !== dismissedErrorId
       ? failedMessage.error?.message ?? 'The request failed.'
       : null
 
@@ -219,12 +244,17 @@ export function SessionWorkspace({
     (text: string, attachments: PendingAttachment[] = []): boolean => {
       if (text.trim().length === 0 && attachments.length === 0) return false
       if (runtime.thread.getState().isRunning) {
-        setQueued((current) => [...current, { id: crypto.randomUUID(), text, attachments }])
+        if (queuedRef.current.length >= MAX_QUEUED_DRAFTS) {
+          throw new Error(
+            `The prompt queue is full. Wait for a response to finish before adding more than ${MAX_QUEUED_DRAFTS} drafts.`,
+          )
+        }
+        updateQueued((current) => [...current, { id: crypto.randomUUID(), text, attachments }])
         return true
       }
       return startDraft(text, attachments)
     },
-    [runtime, startDraft],
+    [runtime, startDraft, updateQueued],
   )
 
   const drainedIdRef = useRef<string | null>(null)
@@ -236,7 +266,7 @@ export function SessionWorkspace({
     // The id guard makes the drain StrictMode-safe; the running check prevents a
     // second draft from starting while the first startRun is settling.
     drainedIdRef.current = next.id
-    setQueued((current) => current.filter((draft) => draft.id !== next.id))
+    updateQueued((current) => current.filter((draft) => draft.id !== next.id))
     startDraft(next.text, next.attachments)
   }, [generating, queued, runtime, startDraft])
 
@@ -254,8 +284,8 @@ export function SessionWorkspace({
     [inputRef],
   )
   const removeQueued = useCallback((id: string) => {
-    setQueued((current) => current.filter((draft) => draft.id !== id))
-  }, [])
+    updateQueued((current) => current.filter((draft) => draft.id !== id))
+  }, [updateQueued])
   const dismissError = useCallback(() => {
     if (failedMessage) setDismissedErrorId(failedMessage.id)
   }, [failedMessage])
@@ -267,6 +297,14 @@ export function SessionWorkspace({
           <div className="error-banner" role="alert">
             <span>{errorMessage}</span>
             <Button type="button" className="secondary-button" onClick={dismissError}>
+              Dismiss
+            </Button>
+          </div>
+        ) : null}
+        {uiRespondError ? (
+          <div className="error-banner" role="alert">
+            <span>{uiRespondError}</span>
+            <Button type="button" className="secondary-button" onClick={dismissUiRespondError}>
               Dismiss
             </Button>
           </div>

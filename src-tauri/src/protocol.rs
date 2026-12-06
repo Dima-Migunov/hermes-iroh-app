@@ -104,6 +104,7 @@ pub struct ServerFeatures {
     pub attachments: bool,
     pub blobs_out: bool,
     pub models: bool,
+    pub session_delete: bool,
     pub commands: Vec<SlashCommand>,
 }
 
@@ -500,6 +501,7 @@ pub struct SessionSnapshot {
 pub struct SessionDeletionResult {
     pub sessions: Vec<SessionSummary>,
     pub active_session: SessionSnapshot,
+    pub agent_session_deleted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -649,7 +651,7 @@ impl UiToolMetadata {
         let title = record
             .get("title")
             .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
+            .filter(|value| !value.is_empty() && value.chars().count() <= 200)
             .map(str::to_owned);
         let display = record
             .get("display")
@@ -785,6 +787,10 @@ struct ClientAttachmentFrame<'a> {
 
 const ATTACHMENT_CHUNK_BYTES: usize = 36 * 1024;
 
+pub const MAX_PROMPT_LINE_BYTES: usize = 65_536;
+pub const MAX_NON_DELTA_FRAME_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_NON_DELTA_FRAMES: usize = 1_024;
+
 pub fn serialize_prompt(session_id: &str, text: &str, attachments: &[AttachmentPayload]) -> String {
     let frame = ClientPromptFrame {
         kind: "prompt",
@@ -844,6 +850,69 @@ pub fn serialize_models_request(session_id: &str) -> String {
         "{}\n",
         serde_json::to_string(&frame).expect("the models frame is serializable")
     )
+}
+
+#[derive(Serialize)]
+struct ClientDeleteSessionFrame<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    session_id: &'a str,
+}
+
+/// One read-only agent session deletion request line.
+pub fn serialize_delete_session_request(session_id: &str) -> String {
+    let frame = ClientDeleteSessionFrame {
+        kind: "delete_session",
+        session_id,
+    };
+    format!(
+        "{}\n",
+        serde_json::to_string(&frame).expect("the delete_session frame is serializable")
+    )
+}
+
+/// Parses the single `delete_session` reply. `false` means no agent session existed.
+pub fn parse_delete_session_response(
+    line: &str,
+    session_id: &str,
+) -> Result<bool, crate::errors::AppError> {
+    use crate::errors::AppError;
+    use crate::errors::ErrorCode;
+
+    let response: Value = serde_json::from_str(line)
+        .map_err(|_| AppError::protocol("The server returned an invalid deletion response."))?;
+    match response.get("type").and_then(Value::as_str) {
+        Some("delete_session") => {}
+        Some("error") => {
+            let message = response
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("The server could not delete the agent session.");
+            if message == "session_busy" {
+                return Err(AppError::new(
+                    ErrorCode::Busy,
+                    "Hermes Agent is still handling a response for this session. Wait for it to finish before deleting.",
+                ));
+            }
+            return Err(AppError::new(ErrorCode::Server, message));
+        }
+        _ => {
+            return Err(AppError::protocol(
+                "The server returned an invalid deletion response.",
+            ))
+        }
+    }
+    if response.get("session_id").and_then(Value::as_str) != Some(session_id) {
+        return Err(AppError::protocol(
+            "The server answered for a different session.",
+        ));
+    }
+    response
+        .get("deleted")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            AppError::protocol("The server deletion response is missing the deleted flag.")
+        })
 }
 
 fn bounded_model_current(value: Option<&Value>) -> String {
@@ -944,7 +1013,9 @@ fn tool_call_id(record: &serde_json::Map<String, Value>) -> Option<String> {
     record
         .get("tool_call_id")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|value| {
+            !value.is_empty() && value.chars().count() <= FILE_REF_TOOL_CALL_ID_MAX_CHARS
+        })
         .map(str::to_owned)
 }
 
@@ -952,7 +1023,9 @@ fn ui_request_id(record: &serde_json::Map<String, Value>) -> Option<String> {
     record
         .get("request_id")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
+        .filter(|value| {
+            !value.is_empty() && value.chars().count() <= FILE_REF_TOOL_CALL_ID_MAX_CHARS
+        })
         .map(str::to_owned)
 }
 
@@ -1087,8 +1160,12 @@ pub fn parse_server_frame(line: &str) -> Result<Option<ServerFrame>, crate::erro
                 return Ok(None);
             }
             Ok(Some(ServerFrame::Tool {
-                id: record.get("id").and_then(Value::as_str).map(str::to_owned),
-                name: name.to_owned(),
+                id: record
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|value| value.chars().count() <= FILE_REF_TOOL_CALL_ID_MAX_CHARS)
+                    .map(str::to_owned),
+                name: name.chars().take(128).collect(),
                 arguments: arguments.clone(),
                 truncated: record
                     .get("truncated")
@@ -1168,6 +1245,8 @@ pub struct PromptStateMachine<'a> {
     file_ref_ids: HashSet<String>,
     line_count: usize,
     at_line_start: bool,
+    control_bytes: usize,
+    control_frames: usize,
 }
 
 const MAX_PENDING_TOOLS: usize = 64;
@@ -1195,7 +1274,18 @@ impl<'a> PromptStateMachine<'a> {
             file_ref_ids: HashSet::new(),
             line_count: 0,
             at_line_start: true,
+            control_bytes: 0,
+            control_frames: 0,
         }
+    }
+
+    /// Counts one non-delta frame against the per-turn control budget.
+    /// Returns false once the budget is exhausted.
+    pub fn count_control_frame(&mut self, encoded_bytes: usize) -> bool {
+        self.control_frames += 1;
+        self.control_bytes = self.control_bytes.saturating_add(encoded_bytes);
+        self.control_frames <= MAX_NON_DELTA_FRAMES
+            && self.control_bytes <= MAX_NON_DELTA_FRAME_BYTES
     }
 
     pub fn is_settled(&self) -> bool {
@@ -1617,10 +1707,65 @@ mod tests {
                 session: summary,
                 messages: Vec::new(),
             },
+            agent_session_deleted: true,
         };
         let value = serde_json::to_value(&result).expect("serialize result");
         assert!(value.get("activeSession").is_some());
         assert!(value.get("active_session").is_none());
+        assert_eq!(value["agentSessionDeleted"], true);
+    }
+
+    #[test]
+    fn serializes_and_parses_the_deletion_frames() {
+        assert_eq!(
+            serialize_delete_session_request("session-1"),
+            "{\"type\":\"delete_session\",\"session_id\":\"session-1\"}\n"
+        );
+        assert!(parse_delete_session_response(
+            "{\"type\":\"delete_session\",\"session_id\":\"session-1\",\"deleted\":true}",
+            "session-1"
+        )
+        .expect("deleted"));
+        assert!(!parse_delete_session_response(
+            "{\"type\":\"delete_session\",\"session_id\":\"session-1\",\"deleted\":false}",
+            "session-1"
+        )
+        .expect("absent"));
+
+        for line in [
+            "not json",
+            "{\"type\":\"models\",\"session_id\":\"session-1\",\"deleted\":true}",
+            "{\"type\":\"delete_session\",\"session_id\":\"session-2\",\"deleted\":true}",
+            "{\"type\":\"delete_session\",\"session_id\":\"session-1\"}",
+            "{\"type\":\"delete_session\",\"session_id\":\"session-1\",\"deleted\":\"yes\"}",
+        ] {
+            assert_eq!(
+                parse_delete_session_response(line, "session-1")
+                    .expect_err("invalid response")
+                    .code,
+                crate::errors::ErrorCode::Protocol,
+                "unexpected parse for {line}"
+            );
+        }
+
+        assert_eq!(
+            parse_delete_session_response(
+                "{\"type\":\"error\",\"message\":\"session_busy\"}",
+                "session-1"
+            )
+            .expect_err("busy")
+            .code,
+            crate::errors::ErrorCode::Busy
+        );
+        assert_eq!(
+            parse_delete_session_response(
+                "{\"type\":\"error\",\"message\":\"session_delete_unavailable\"}",
+                "session-1"
+            )
+            .expect_err("refused")
+            .code,
+            crate::errors::ErrorCode::Server
+        );
     }
 
     #[test]
@@ -2200,6 +2345,44 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn bounds_the_per_turn_control_frame_budget() {
+        let mut machine = PromptStateMachine::new("request-1", "session-1", |_| {});
+        for _ in 0..MAX_NON_DELTA_FRAMES {
+            assert!(machine.count_control_frame(1));
+        }
+        assert!(!machine.count_control_frame(1));
+    }
+
+    #[test]
+    fn bounds_the_per_turn_control_byte_budget() {
+        let mut machine = PromptStateMachine::new("request-1", "session-1", |_| {});
+        assert!(machine.count_control_frame(MAX_NON_DELTA_FRAME_BYTES));
+        assert!(!machine.count_control_frame(1));
+    }
+
+    #[test]
+    fn drops_oversized_tool_ids_names_and_titles() {
+        let line = serde_json::json!({
+            "type": "tool",
+            "id": "x".repeat(300),
+            "name": "n".repeat(300),
+            "arguments": {},
+            "mode": "prompt_user",
+            "title": "t".repeat(300),
+        })
+        .to_string();
+        let frame = parse_server_frame(&line).expect("parse").expect("frame");
+        match frame {
+            ServerFrame::Tool { id, name, ui, .. } => {
+                assert!(id.is_none());
+                assert_eq!(name.chars().count(), 128);
+                assert!(ui.expect("ui").title.is_none());
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
     }
 
     #[test]

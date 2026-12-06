@@ -191,6 +191,14 @@ describe('session action reveal', () => {
     expect(element('[aria-label="Delete session"]')).toBeTruthy()
     expect(element('[aria-label="Session actions"]')).toBeTruthy()
   })
+
+  it('renders the actions trigger as a vertical ellipsis', () => {
+    const dots = [...element('.session-actions-trigger').querySelectorAll('circle')]
+
+    expect(dots).toHaveLength(3)
+    expect(new Set(dots.map((dot) => dot.getAttribute('cx'))).size).toBe(1)
+    expect(new Set(dots.map((dot) => dot.getAttribute('cy'))).size).toBe(3)
+  })
 })
 
 describe('working session actions', () => {

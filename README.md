@@ -298,7 +298,8 @@ The 37 commands are `identity_get`, `config_get`, `config_save`, `connection_sta
 or read a PNG clipboard image; none accepts a filesystem path. `commands_catalog` returns the
 bounded slash-command catalog; it never carries filesystem paths or tickets. `models_catalog`
 returns the bounded per-session model catalog, and `model_select` runs the gateway's `/model`
-switch without adding transcript entries.
+switch without adding transcript entries. `sessions_delete` removes the local transcript and,
+when the gateway advertises `session-delete`, the matching Hermes session first.
 
 On desktop, the window is 1180×780 with a 360×600 minimum and the background `#101418`. It
 stays hidden until the page finishes loading. The native title follows the connection state,
@@ -478,6 +479,14 @@ wait a moment and send it again. The client lock is already free; only the serve
 is still settling. Deletion is rejected only while the named session is generating; idle sessions
 can be deleted even when another session is streaming.
 
+### Deleting a session
+
+Deleting a session removes its transcript from this device. When the configured gateway is
+reachable and advertises `session-delete`, the app first asks Hermes Agent to delete the matching
+session. A busy agent or a refused request cancels the deletion and keeps the session. When the
+gateway is offline or runs an older plugin, only the local copy is removed and a warning says
+that the Hermes Agent copy was not removed.
+
 ### Appearance
 
 The interface follows the operating system color scheme by default. Change it from the sidebar
@@ -512,13 +521,14 @@ Files live in these per-user or app-private directories:
 userData/
   client.key                 # raw 32-byte Ed25519 secret key (mode 0600 where supported)
   config.json                # server target, optional relay URL, version
+  instance.lock              # single-instance lock, held while the app runs
   history/
     index.json               # active session + session metadata
     <sessionId>.json         # per-session messages, unchanged legacy format
     <sessionId>.attachments.json  # {version:1, messages:{<messageId>:[metadata]}}
     attachments/<sessionId>/<attachmentId>  # raw attachment bytes, no extension
   downloads.json             # ticket-free download records
-  downloads/                 # completed originals
+  downloads/                 # completed originals, named <fileId>.<display name>
     thumbnails/<fileId>-v1.jpg  # generated JPEG previews, safe to delete
 ```
 
@@ -539,7 +549,22 @@ saved again.
 **`client.key` is the client identity.** Back it up if the machine is replaced. Deleting or
 losing it creates a new NodeId that must be allowlisted again. If the file exists but is
 unreadable or not exactly 32 bytes, the app reports an actionable identity error and never
-overwrites it. Remove the file deliberately to reset the identity.
+overwrites it. Remove the file deliberately to reset the identity. First launch creates the key
+with create-new/hard-link semantics and adopts an existing winner, so two simultaneous launches
+cannot replace it.
+
+The application holds `instance.lock` for its whole lifetime. A second instance started against
+the same data directory exits before touching the key or history with an actionable
+"another window is already running" message. To verify the lock manually, launch the app twice;
+the second launch must show that message and no new window. Deleting `instance.lock` while the
+app runs is harmless: the lock is tied to the open file handle, not the path.
+
+History, index, attachment-sidecar, and attachment files are private (`0600` on Unix) and their
+directories are created or corrected to `0700`. Existing world-readable files are tightened on
+load; if that fails the app reports it in the startup notice. Unreadable history is never
+replaced: the app preserves the file, opens that session read-only with a recovery notice, and
+resumes saving after the file becomes readable (fix the permissions, then reopen the chat or
+restart the app). Invalid JSON is still preserved as `*.corrupt-<timestamp>`.
 
 History is grouped per session and written atomically. Streaming responses are debounced while
 they grow, flushed on terminal outcomes and on quit, and any message still marked `streaming`
@@ -554,6 +579,18 @@ that session has a prompt in flight, not when another session is generating. If 
 the most recently updated remaining session becomes active; deleting the last session creates a
 fresh empty one, so history always keeps at least one session. A failed index write restores the
 previous in-memory state and leaves the transcript intact.
+
+Downloads treat the `file_ref` size as a hard budget: a transfer that receives more than the
+offer (or more than the 256 GiB cap) is stopped and its partial export is removed. Each attempt
+uses its own `*.part-<attempt>` file, so pausing, resuming, or cancelling cannot delete a file
+completed by a newer attempt. Transfers fail after 60 seconds without progress or after the
+overall transfer budget, release their concurrency slot, and stay retryable. Stored names are
+`<fileId>.<display name>`, truncated to 255 bytes on a UTF-8 boundary; reserved Windows device
+names are prefixed. **Save As** copies to a unique sibling, syncs it, and renames it over the
+chosen path, so a failed copy leaves the destination untouched and a successful copy replaces it
+atomically. **Open** asks for native confirmation showing the full path and refuses executable
+and script extensions, executable MIME types, and executable/script content signatures; the same
+dialog offers **Show in folder** instead.
 
 ## Security model
 
@@ -678,7 +715,9 @@ same stream before the write side is finished:
   `prompt_too_large`.
 - The initial prompt line allows 30 seconds; attachment data allows 30 seconds of idle time
   between chunks and 120 seconds total. Validation completes before session state, `start`, or
-  the agent turn, and the upload holds the session's one-in-flight slot.
+  the agent turn, and the upload holds the session's one-in-flight slot. The client measures the
+  serialized prompt line (including attachment metadata) and rejects anything over 65,536 bytes
+  locally before writing it or appending the user message.
 
 Protocol 3 is intentionally incompatible with protocol 2. A server that predates protocol 3
 answers the hello with `invalid_prompt`; the app then reports that a synchronized server upgrade
@@ -1128,14 +1167,18 @@ git tag --delete v0.2.1
     at the top and disappears without user action after 7 seconds, while the manual dismiss control
     removes it immediately. The card replaces its **Open** button with a bounded JPEG preview and
     keeps **Save As** available.
-29. Click the preview, then focus it with `Tab` and press `Enter`. Expected: the operating system
-    opens the full downloaded image both times, the focused preview shows a visible focus ring, and
-    a completed non-image download, an image larger than 16 MiB, or an image beyond the preview
-    decode limits still shows the **Open** button. Restart the app and reopen the session: the
-    preview appears from the on-disk cache without downloading the image again. The **Save As**
-    button keeps its normal height beside the preview, and **Delete** asks for confirmation before
-    removing the saved file and its cached thumbnail; the card then shows `Deleted` and no download
-    actions, while **Cancel** or `Escape` keeps the file.
+29. Click the preview, then focus it with `Tab` and press `Enter`. Expected: a native dialog shows
+    the full path and offers **Open**, **Show in folder**, and **Cancel**; **Open** launches the
+    full downloaded image once, **Show in folder** reveals it, and **Cancel** leaves it untouched.
+    The focused preview shows a visible focus ring, and a completed non-image download, an image
+    larger than 16 MiB, or an image beyond the preview decode limits still shows the **Open**
+    button. A download whose stored name ends in `.exe`, `.sh`, `.bat`, and similar script or
+    executable types is refused with an actionable message and is never launched. Restart the app
+    and reopen the session: the preview appears from the on-disk cache without downloading the
+    image again. The **Save As** button keeps its normal height beside the preview; saving to an
+    existing file replaces it atomically, and cancelling the picker changes nothing. **Delete**
+    asks for confirmation before removing the saved file and its cached thumbnail; the card then
+    shows `Deleted` and no download actions, while **Cancel** or `Escape` keeps the file.
 
 ### Android end-to-end checklist
 

@@ -12,8 +12,9 @@ use crate::errors::{AppError, ErrorCode};
 use crate::events::EventSink;
 use crate::iroh::client::{IrohClient, PromptStreamRequest};
 use crate::protocol::{
-    serialize_ui_response, AttachmentPayload, PromptEvent, PromptSubmissionResult, ServerFeatures,
-    StoredFileRef, ToolCall, UiResponseFrame, UiResponseType,
+    serialize_prompt, serialize_ui_response, AttachmentPayload, PromptEvent,
+    PromptSubmissionResult, ServerFeatures, StoredFileRef, ToolCall, UiResponseFrame,
+    UiResponseType, MAX_PROMPT_LINE_BYTES,
 };
 use crate::sessions::{IdFactory, SessionStore};
 
@@ -26,6 +27,14 @@ pub trait PromptTransport: Send + Sync {
     fn negotiate_features<'a>(
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<ServerFeatures, AppError>> + Send + 'a>>;
+    /// A capability probe that stops when the triggering request is cancelled.
+    fn negotiate_features_with_cancel<'a>(
+        &'a self,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<ServerFeatures, AppError>> + Send + 'a>> {
+        let _ = cancel;
+        self.negotiate_features()
+    }
     fn stream_prompt<'a>(
         &'a self,
         request: PromptStreamRequest,
@@ -43,6 +52,13 @@ impl PromptTransport for IrohClient {
         &'a self,
     ) -> Pin<Box<dyn Future<Output = Result<ServerFeatures, AppError>> + Send + 'a>> {
         Box::pin(IrohClient::negotiate_features(self))
+    }
+
+    fn negotiate_features_with_cancel<'a>(
+        &'a self,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<ServerFeatures, AppError>> + Send + 'a>> {
+        Box::pin(IrohClient::negotiate_features_with_cancel(self, cancel))
     }
 
     fn stream_prompt<'a>(
@@ -211,6 +227,12 @@ impl PromptCoordinator {
         if input.text.trim().is_empty() && input.attachments.is_empty() {
             return Err(AppError::configuration("The prompt is empty."));
         }
+        let prompt_line = serialize_prompt(&input.session_id, &input.text, &input.attachments);
+        if prompt_line.len() > MAX_PROMPT_LINE_BYTES {
+            return Err(AppError::configuration(format!(
+                "The prompt exceeds the server's {MAX_PROMPT_LINE_BYTES}-byte line limit. Shorten the message or its attachment metadata and try again."
+            )));
+        }
 
         let (control, control_rx) = tokio::sync::mpsc::unbounded_channel();
         let request = {
@@ -236,7 +258,11 @@ impl PromptCoordinator {
 
         // A hello on the current connection opts this node in to `blobs-out` on the
         // server; without it a later `serve_files` call is rejected as incapable.
-        let features = match self.client.negotiate_features().await {
+        let features = match self
+            .client
+            .negotiate_features_with_cancel(request.cancellation().clone())
+            .await
+        {
             Ok(features) => Some(features),
             Err(error) => {
                 if !input.attachments.is_empty() {
@@ -253,6 +279,13 @@ impl PromptCoordinator {
                 "Update the Hermes Iroh-channel server to a version that supports attachments.",
             ));
         }
+        if request.cancellation().is_cancelled() {
+            release_request(&self.active, &request).await;
+            return Err(AppError::new(
+                ErrorCode::ConnectionClosed,
+                "The prompt was cancelled before it was sent.",
+            ));
+        }
 
         if let Err(error) = self
             .sessions
@@ -261,6 +294,13 @@ impl PromptCoordinator {
         {
             release_request(&self.active, &request).await;
             return Err(error);
+        }
+        if request.cancellation().is_cancelled() {
+            release_request(&self.active, &request).await;
+            return Err(AppError::new(
+                ErrorCode::ConnectionClosed,
+                "The prompt was cancelled before it was sent.",
+            ));
         }
 
         let result = PromptSubmissionResult {
@@ -512,17 +552,27 @@ pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 struct DeltaAccumulator {
     pending: std::sync::Mutex<String>,
     signal: tokio::sync::Notify,
+    overflowed: std::sync::atomic::AtomicBool,
 }
 
 impl DeltaAccumulator {
     fn push(&self, content: &str) {
-        if content.is_empty() {
+        use std::sync::atomic::Ordering;
+        if content.is_empty() || self.overflowed.load(Ordering::SeqCst) {
             return;
         }
-        self.pending
+        let mut pending = self
+            .pending
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push_str(content);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending.len().saturating_add(content.len()) > MAX_RESPONSE_BYTES {
+            self.overflowed.store(true, Ordering::SeqCst);
+            drop(pending);
+            self.signal.notify_one();
+            return;
+        }
+        pending.push_str(content);
+        drop(pending);
         self.signal.notify_one();
     }
 
@@ -532,6 +582,10 @@ impl DeltaAccumulator {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::mem::take(&mut *pending)
+    }
+
+    fn is_overflowed(&self) -> bool {
+        self.overflowed.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -627,6 +681,12 @@ async fn run_prompt(
     }
 
     loop {
+        if deltas.is_overflowed() {
+            overflowed = true;
+            terminal_seen = true;
+            request.cancellation().cancel();
+            break;
+        }
         // Control frames are consumed first: the emitter always drains the accumulator and
         // flushes a boundary Delta before sending a control frame, so nothing older can be
         // left in the accumulator when a control frame is available.
@@ -639,6 +699,7 @@ async fn run_prompt(
                     if streamed_bytes > MAX_RESPONSE_BYTES {
                         overflowed = true;
                         terminal_seen = true;
+                        request.cancellation().cancel();
                         break;
                     }
                     emit_buffered(
@@ -885,6 +946,7 @@ async fn run_prompt(
                 if streamed_bytes > MAX_RESPONSE_BYTES {
                     overflowed = true;
                     terminal_seen = true;
+                    request.cancellation().cancel();
                     break;
                 }
                 emit_buffered(
@@ -958,6 +1020,7 @@ async fn run_prompt(
             streamed_bytes = streamed_bytes.saturating_add(buffered.len());
             if streamed_bytes > MAX_RESPONSE_BYTES {
                 overflowed = true;
+                request.cancellation().cancel();
             } else if request.is_cancelled() {
                 if assistant_message_id.is_none() {
                     if let Ok(message) = sessions.begin_assistant_message(&request.session_id).await
@@ -1059,8 +1122,8 @@ pub mod tests {
     use super::*;
     use crate::events::EventSink;
     use crate::protocol::{
-        AppNotice, ConnectionStatus, MessageRole, PromptEvent, ResponseMetadata, ToolCall,
-        UiResponseType, UiToolMetadata, UiToolMode,
+        AppNotice, AttachmentKind, ConnectionStatus, MessageRole, PromptEvent, ResponseMetadata,
+        ToolCall, UiResponseType, UiToolMetadata, UiToolMode,
     };
     use crate::sessions::{SessionStore, SessionStoreOptions};
     use crate::storage::history::HistoryStore;
@@ -1139,6 +1202,7 @@ pub mod tests {
                     attachments,
                     blobs_out: attachments,
                     models: false,
+                    session_delete: false,
                     commands: Vec::new(),
                 })
             })
@@ -2496,6 +2560,7 @@ pub mod tests {
             &'a self,
             _offer: &'a FileOffer,
             _target: &'a std::path::Path,
+            _attempt: u64,
             cancel: CancellationToken,
             _progress: crate::downloads::ProgressSink,
         ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>> {
@@ -2906,6 +2971,132 @@ pub mod tests {
     }
 
     #[tokio::test]
+    async fn rejects_a_prompt_line_over_the_server_limit_before_persisting() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let handler: TransportFn = Arc::new(move |_request| {
+            handler_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {})
+        });
+        let harness = Harness::new(handler).await;
+
+        let too_long = "a".repeat(70_000);
+        let error = harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: too_long,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("the prompt line is too long");
+
+        assert_eq!(error.code, ErrorCode::Configuration);
+        assert!(error.message.contains("65536"), "{}", error.message);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let snapshot = harness
+            .sessions
+            .get_active_snapshot()
+            .await
+            .expect("snapshot");
+        assert!(snapshot.messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn measures_the_prompt_limit_in_encoded_bytes_not_characters() {
+        let handler: TransportFn = Arc::new(|request| {
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::Done {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    metadata: None,
+                });
+            })
+        });
+        let harness = Harness::new(handler).await;
+
+        let multibyte = "é".repeat(40_000);
+        assert!(multibyte.chars().count() < MAX_PROMPT_LINE_BYTES);
+        assert!(multibyte.len() > MAX_PROMPT_LINE_BYTES);
+        let error = harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: multibyte,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect_err("multibyte text exceeds the byte limit");
+        assert_eq!(error.code, ErrorCode::Configuration);
+    }
+
+    #[tokio::test]
+    async fn accepts_a_prompt_line_at_the_exact_limit() {
+        let handler: TransportFn = Arc::new(|request| {
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                (request.emit)(PromptEvent::Done {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                    metadata: None,
+                });
+            })
+        });
+        let harness = Harness::new(handler).await;
+
+        let overhead = serialize_prompt(&harness.session_id, "", &[]).len();
+        let text = "a".repeat(MAX_PROMPT_LINE_BYTES - overhead);
+        assert_eq!(
+            serialize_prompt(&harness.session_id, &text, &[]).len(),
+            MAX_PROMPT_LINE_BYTES
+        );
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text,
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("the exact boundary is accepted");
+        harness.wait_until_idle().await;
+    }
+
+    #[tokio::test]
+    async fn counts_attachment_metadata_against_the_prompt_limit() {
+        let handler: TransportFn = Arc::new(|_request| Box::pin(async move {}));
+        let harness = Harness::new(handler).await;
+        let attachment = AttachmentPayload {
+            id: "a".repeat(64),
+            kind: AttachmentKind::File,
+            name: "n".repeat(255),
+            mime: "application/pdf".to_owned(),
+            size: 1,
+            data: "AA==".to_owned(),
+        };
+        let overhead = serialize_prompt(&harness.session_id, "", &[]).len();
+        let text = "a".repeat(MAX_PROMPT_LINE_BYTES - overhead);
+
+        let error = harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text,
+                attachments: vec![attachment],
+            })
+            .await
+            .expect_err("metadata pushes the line over the limit");
+        assert_eq!(error.code, ErrorCode::Configuration);
+    }
+
+    #[tokio::test]
     async fn a_response_over_the_byte_cap_becomes_a_protocol_error() {
         let chunk = "x".repeat(1024 * 1024);
         let handler_chunk = chunk.clone();
@@ -3002,6 +3193,63 @@ pub mod tests {
             assert_eq!(assistant.status, crate::protocol::MessageStatus::Failed);
         }
 
+        let _ = std::fs::remove_dir_all(&harness.directory);
+    }
+
+    #[tokio::test]
+    async fn overflow_cancels_a_transport_that_keeps_streaming() {
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let handler_cancelled = Arc::clone(&cancelled);
+        let handler: TransportFn = Arc::new(move |request| {
+            let cancelled = Arc::clone(&handler_cancelled);
+            Box::pin(async move {
+                (request.emit)(PromptEvent::Start {
+                    request_id: request.request_id.clone(),
+                    session_id: request.session_id.clone(),
+                });
+                let chunk = "x".repeat(1024 * 1024);
+                loop {
+                    if request.cancel.is_cancelled() {
+                        cancelled.fetch_add(1, Ordering::SeqCst);
+                        return;
+                    }
+                    (request.emit)(PromptEvent::Delta {
+                        request_id: request.request_id.clone(),
+                        content: chunk.clone(),
+                    });
+                    tokio::task::yield_now().await;
+                }
+            })
+        });
+        let harness = Harness::new(handler).await;
+
+        harness
+            .coordinator
+            .send_prompt(PromptSubmission {
+                session_id: harness.session_id.clone(),
+                text: "overflow".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await
+            .expect("prompt");
+        tokio::time::timeout(Duration::from_secs(5), harness.wait_until_idle())
+            .await
+            .expect("the overflow must stop the transport");
+        for _ in 0..200 {
+            if cancelled.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(cancelled.load(Ordering::SeqCst), 1);
+
+        let errors = harness
+            .sink
+            .events()
+            .into_iter()
+            .filter(|event| matches!(event, PromptEvent::Error { .. }))
+            .count();
+        assert_eq!(errors, 1);
         let _ = std::fs::remove_dir_all(&harness.directory);
     }
 

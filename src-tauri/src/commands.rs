@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{State, WebviewWindow};
 use tauri_plugin_clipboard_manager::ClipboardExt;
-use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogResult};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::attachments::{
@@ -16,6 +16,7 @@ use crate::attachments::{
 };
 use crate::downloads::DownloadState;
 use crate::errors::{AppError, ErrorCode};
+use crate::iroh::client::AgentSessionDeletion;
 use crate::prompt::PromptSubmission;
 use crate::protocol::{
     AppNotice, AttachmentPayload, ClientConfig, ConnectionStatus, ModelCatalog,
@@ -589,6 +590,19 @@ pub async fn sessions_rename(
     state.sessions.rename(&session_id, &title).await
 }
 
+/// The agent copy must be gone (or confirmed absent) before local history is removed.
+/// Unsupported and unreachable targets permit a local-only deletion with a warning;
+/// every other refusal aborts and keeps the row and transcript.
+fn local_deletion_after_agent(
+    outcome: Result<AgentSessionDeletion, AppError>,
+) -> Result<bool, AppError> {
+    match outcome {
+        Ok(AgentSessionDeletion::Deleted | AgentSessionDeletion::NotFound) => Ok(true),
+        Ok(AgentSessionDeletion::Unsupported | AgentSessionDeletion::Unreachable) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[tauri::command]
 pub async fn sessions_delete(
     window: WebviewWindow,
@@ -603,7 +617,21 @@ pub async fn sessions_delete(
             "A response is in progress. Wait for it to finish before deleting a session.",
         ));
     }
-    state.sessions.delete(&session_id).await
+    let agent_deleted = if state.has_server_target() {
+        local_deletion_after_agent(state.client.delete_agent_session(&session_id).await)?
+    } else {
+        false
+    };
+    // A prompt may have started during the agent request; it still owns the transcript.
+    if state.coordinator.is_session_busy(&session_id).await {
+        return Err(AppError::new(
+            ErrorCode::Busy,
+            "A response is in progress. Wait for it to finish before deleting a session.",
+        ));
+    }
+    let mut result = state.sessions.delete(&session_id).await?;
+    result.agent_session_deleted = agent_deleted;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -796,12 +824,73 @@ pub async fn download_open(
 ) -> Result<(), AppError> {
     ensure_main_window(&window)?;
     let file_id = parse_file_id(payload)?;
-    let path = state.downloads.completed_path(&file_id)?;
-    state
+    let (path, mime, name) = state.downloads.completed_file(&file_id)?;
+    let executable = crate::downloads::is_executable_download(&path, &mime, &name);
+    let choice = state
         .app
-        .opener()
-        .open_path(path.to_string_lossy().into_owned(), None::<&str>)
-        .map_err(|_| AppError::internal("The downloaded file could not be opened."))
+        .dialog()
+        .message(if executable {
+            format!(
+                "This file looks like an executable or script, so the app will not open it.\n\n{}\n\nYou can still show it in its folder if you trust it.",
+                path.display()
+            )
+        } else {
+            format!(
+                "Open this downloaded file?\n\n{}\n\nOnly open files you trust.",
+                path.display()
+            )
+        })
+        .title(if executable {
+            "Executable download refused"
+        } else {
+            "Open downloaded file"
+        })
+        .buttons(if executable {
+            MessageDialogButtons::OkCancelCustom(
+                "Show in folder".to_owned(),
+                "Cancel".to_owned(),
+            )
+        } else {
+            MessageDialogButtons::YesNoCancelCustom(
+                "Open".to_owned(),
+                "Show in folder".to_owned(),
+                "Cancel".to_owned(),
+            )
+        })
+        .blocking_show_with_result();
+    match choice {
+        MessageDialogResult::Yes if !executable => state
+            .app
+            .opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|_| AppError::internal("The downloaded file could not be opened.")),
+        MessageDialogResult::Ok if !executable => state
+            .app
+            .opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|_| AppError::internal("The downloaded file could not be opened.")),
+        MessageDialogResult::Custom(label) if label == "Open" && !executable => state
+            .app
+            .opener()
+            .open_path(path.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|_| AppError::internal("The downloaded file could not be opened.")),
+        MessageDialogResult::Ok if executable => state
+            .app
+            .opener()
+            .reveal_item_in_dir(&path)
+            .map_err(|_| AppError::internal("The download folder could not be opened.")),
+        MessageDialogResult::No => state
+            .app
+            .opener()
+            .reveal_item_in_dir(&path)
+            .map_err(|_| AppError::internal("The download folder could not be opened.")),
+        MessageDialogResult::Custom(label) if label == "Show in folder" => state
+            .app
+            .opener()
+            .reveal_item_in_dir(&path)
+            .map_err(|_| AppError::internal("The download folder could not be opened.")),
+        _ => Ok(()),
+    }
 }
 
 #[tauri::command]
@@ -829,9 +918,10 @@ pub async fn download_save_as(
     let target = target
         .into_path()
         .map_err(|_| AppError::configuration("The selected save location is invalid."))?;
-    std::fs::copy(&path, &target)
-        .map_err(|_| AppError::internal("The downloaded file could not be saved."))?;
-    Ok(true)
+    tokio::task::spawn_blocking(move || crate::downloads::save_as(&path, &target))
+        .await
+        .map_err(|error| AppError::internal(format!("The file copy failed. ({error})")))?
+        .map(|()| true)
 }
 
 #[tauri::command]
@@ -1038,6 +1128,43 @@ mod tests {
 
         assert!(handlers.contains("commands::sessions_rename"));
         assert!(handlers.contains("commands::sessions_delete"));
+    }
+
+    #[test]
+    fn maps_agent_deletion_outcomes_to_local_deletion() {
+        use crate::iroh::client::AgentSessionDeletion as Outcome;
+
+        for outcome in [Outcome::Deleted, Outcome::NotFound] {
+            assert!(
+                local_deletion_after_agent(Ok(outcome)).expect("agent copy gone"),
+                "{outcome:?} permits local deletion"
+            );
+        }
+        for outcome in [Outcome::Unsupported, Outcome::Unreachable] {
+            assert!(
+                !local_deletion_after_agent(Ok(outcome)).expect("local fallback"),
+                "{outcome:?} deletes locally with a warning"
+            );
+        }
+
+        for code in [ErrorCode::Busy, ErrorCode::Server] {
+            let error = local_deletion_after_agent(Err(AppError::new(code, "refused")))
+                .expect_err("refusal aborts");
+            assert_eq!(error.code, code);
+        }
+    }
+
+    #[test]
+    fn requests_agent_deletion_before_local_history() {
+        let source = include_str!("commands.rs");
+        let agent = source
+            .find(concat!("delete_agent_session", "(&session_id)"))
+            .expect("agent deletion call");
+        let local = source
+            .find(concat!("state.sessions.delete", "(&session_id)"))
+            .expect("local deletion call");
+        assert!(agent < local, "the agent copy must be deleted first");
+        assert!(source.contains("result.agent_session_deleted = agent_deleted"));
     }
 
     #[test]

@@ -509,44 +509,71 @@ export interface GenerativeToolkitOptions {
     payload: Record<string, unknown>,
   ): Promise<boolean>
   recordResult(toolCallId: string, result: unknown): void
+  /** Surfaces a retryable send failure next to the prompt form. */
+  onRespondError?(toolCallId: string, message: string): void
 }
 
 export function createGenerativeToolkit(options: GenerativeToolkitOptions): {
   toolkit: Record<string, ToolDefinition>
   dispose(): void
 } {
-  let activeToolCallId: string | null = null
   const submitted = new Set<string>()
   const library = options.library ?? generativeLibrary
   const presentGenerative = new JSONGenerativeUI({ library })
-  const answer = async ({ payload }: { payload: Record<string, unknown> }) => {
-    const toolCallId = activeToolCallId
-    if (!toolCallId || submitted.has(toolCallId)) return undefined
+
+  const answerFor = (toolCallId: string) => async ({
+    payload,
+  }: {
+    payload: Record<string, unknown>
+  }) => {
+    if (submitted.has(toolCallId)) return undefined
     submitted.add(toolCallId)
     const value = Object.hasOwn(payload, '$input') ? payload.$input : payload.value
     const body = { value: value === undefined ? null : value }
     try {
       if (!(await options.respond(toolCallId, 'answer', body))) {
-        submitted.delete(toolCallId)
+        // A definitive rejection is not retried; keep the submitted marker so the
+        // form becomes read-only instead of inviting another attempt.
         return undefined
       }
       options.recordResult(toolCallId, body)
       return body
     } catch (error) {
+      // Keep the prompt usable: a transport failure is retryable.
       submitted.delete(toolCallId)
-      throw error
+      options.onRespondError?.(
+        toolCallId,
+        error instanceof Error ? error.message : 'The answer could not be sent. Try again.',
+      )
+      return undefined
     }
   }
-  const promptGenerative = new JSONGenerativeUI({
-    library,
-    // Models may use assistant-ui's `resume` action name for prompt forms.
-    actions: createActionRegistry({ answer, resume: answer }),
-  })
+
+  // Each rendered prompt owns its registry, bound to its own tool-call id. Forms are
+  // memoized per id so re-rendering does not remount them, and a later run that reuses
+  // an id gets a fresh instance once the old prompt becomes inactive.
+  const promptInstances = new Map<
+    string,
+    ReturnType<InstanceType<typeof JSONGenerativeUI>['promptUser']>
+  >()
+  const promptFor = (toolCallId: string) => {
+    let instance = promptInstances.get(toolCallId)
+    if (!instance) {
+      const answer = answerFor(toolCallId)
+      const generative = new JSONGenerativeUI({
+        library,
+        // Models may use assistant-ui's `resume` action name for prompt forms.
+        actions: createActionRegistry({ answer, resume: answer }),
+      })
+      instance = generative.promptUser()
+      promptInstances.set(toolCallId, instance)
+    }
+    return instance
+  }
 
   const present = presentGenerative.present()
-  const promptUser = promptGenerative.promptUser()
+  const promptTool = presentGenerative.promptUser()
   const renderPresent = present.render
-  const renderPrompt = promptUser.render
   const toolkit: Record<string, ToolDefinition> = {
     present: {
       ...(present as unknown as ToolDefinition),
@@ -625,11 +652,15 @@ export function createGenerativeToolkit(options: GenerativeToolkitOptions): {
       },
     },
     prompt_user: {
-      ...(promptUser as unknown as ToolDefinition),
+      ...(promptTool as unknown as ToolDefinition),
       render: (props) => {
         const availability = useContext(GenerativeUiAvailabilityContext)
         const interactive = availability === null || availability.has(props.toolCallId)
-        if (interactive) activeToolCallId = props.toolCallId
+        if (!interactive) {
+          submitted.delete(props.toolCallId)
+          promptInstances.delete(props.toolCallId)
+        }
+        const promptUser = promptFor(props.toolCallId)
         const payload = normalizePromptPayload(props.args)
         const summary = promptSummary(payload)
         const prepared = prepareGenerativePayload(
@@ -645,7 +676,7 @@ export function createGenerativeToolkit(options: GenerativeToolkitOptions): {
             <StaticPrompt prompt={summary} answer={answerSummary(props.result)} />
           ) : (
             <>
-              {createElement(renderPrompt as ComponentType<any>, {
+              {createElement(promptUser.render as ComponentType<any>, {
                 ...props,
                 args: withPromptSubmit(prepared.node),
               })}
@@ -679,7 +710,7 @@ export function createGenerativeToolkit(options: GenerativeToolkitOptions): {
     toolkit,
     dispose: () => {
       submitted.clear()
-      activeToolCallId = null
+      promptInstances.clear()
     },
   }
 }

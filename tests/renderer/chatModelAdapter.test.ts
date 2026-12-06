@@ -418,7 +418,7 @@ describe('createChatModelAdapter', () => {
       text: 'look',
       attachments: [
         {
-          id: 'attachment-1',
+          id: 'attachment-user-1-1',
           kind: 'image',
           name: 'shot.png',
           mime: 'image/png',

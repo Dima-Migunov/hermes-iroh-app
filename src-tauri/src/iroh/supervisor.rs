@@ -14,6 +14,18 @@ const RTT_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const RTT_REFRESH_INTERVAL: Duration = Duration::from_millis(50);
 
+/// A connection counts as successful for backoff only after it stays usable this long.
+#[cfg(not(test))]
+const STABLE_CONNECTION: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const STABLE_CONNECTION: Duration = Duration::from_millis(100);
+
+/// How often an unstable connection re-checks for a completed prompt.
+#[cfg(not(test))]
+const STABILITY_POLL: Duration = Duration::from_millis(250);
+#[cfg(test)]
+const STABILITY_POLL: Duration = Duration::from_millis(10);
+
 /// Counts consecutive failed attempts for one supervising loop.
 #[derive(Debug, Default)]
 struct Backoff {
@@ -31,6 +43,44 @@ impl Backoff {
 
     fn record_connected(&mut self) {
         self.failures = 0;
+    }
+}
+
+/// Whether the current connection has proved usable: five seconds connected or one
+/// completed prompt. A short-lived connection must not reset the backoff.
+#[derive(Debug, Default)]
+struct Stability {
+    started: Option<std::time::Instant>,
+    prompt_baseline: usize,
+    stable: bool,
+}
+
+impl Stability {
+    /// Returns true when the connection has just become stable.
+    fn observe(&mut self, now: std::time::Instant, prompt_count: usize) -> bool {
+        if self.stable {
+            return false;
+        }
+        let started = match self.started {
+            Some(started) => started,
+            None => {
+                self.started = Some(now);
+                self.prompt_baseline = prompt_count;
+                now
+            }
+        };
+        if prompt_count > self.prompt_baseline || now >= started + STABLE_CONNECTION {
+            self.stable = true;
+            return true;
+        }
+        false
+    }
+
+    /// Ends the current connection. Returns true when it was too short to count.
+    fn disconnected(&mut self) -> bool {
+        let short_lived = self.started.is_some() && !self.stable;
+        *self = Self::default();
+        short_lived
     }
 }
 
@@ -169,6 +219,13 @@ async fn run_loop(
 ) {
     let mut statuses = client.subscribe_status();
     let mut backoff = Backoff::default();
+    let mut stability = Stability::default();
+    let mut short_lived_connection = false;
+    let mut rtt_refresh = tokio::time::interval_at(
+        tokio::time::Instant::now() + RTT_REFRESH_INTERVAL,
+        RTT_REFRESH_INTERVAL,
+    );
+    rtt_refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         if token.is_cancelled() {
@@ -176,9 +233,18 @@ async fn run_loop(
         }
 
         let status = statuses.borrow_and_update().clone();
+        if status.state != ConnectionState::Connected && stability.disconnected() {
+            short_lived_connection = true;
+        }
         match status.state {
             ConnectionState::Connected => {
-                backoff.record_connected();
+                if short_lived_connection {
+                    backoff.record_failure();
+                    short_lived_connection = false;
+                }
+                if stability.observe(std::time::Instant::now(), client.successful_prompt_count()) {
+                    backoff.record_connected();
+                }
                 tokio::select! {
                     _ = token.cancelled() => return,
                     result = statuses.changed() => {
@@ -186,7 +252,8 @@ async fn run_loop(
                             return;
                         }
                     }
-                    _ = tokio::time::sleep(RTT_REFRESH_INTERVAL) => {
+                    _ = tokio::time::sleep(STABILITY_POLL) => {}
+                    _ = rtt_refresh.tick() => {
                         client.refresh_rtt().await;
                     }
                 }
@@ -209,6 +276,13 @@ async fn run_loop(
                 }
 
                 let delay = backoff.delay(&policy);
+                if short_lived_connection {
+                    // The delay above is the first step; this failed connection is
+                    // counted only after it, so a short accept-then-close still
+                    // advances the following attempt.
+                    backoff.record_failure();
+                    short_lived_connection = false;
+                }
                 if status.state == ConnectionState::Error {
                     client.report_automatic_retry(delay);
                     // The retry sentence is our own update; mark it seen before sleeping.
@@ -231,12 +305,12 @@ async fn run_loop(
                 if client
                     .ensure_connection_with(Some(token.clone()))
                     .await
-                    .is_ok()
+                    .is_err()
                 {
-                    backoff.record_connected();
-                } else {
                     backoff.record_failure();
                 }
+                // A successful attempt is not stable yet: the Connected branch decides
+                // whether it resets the backoff.
             }
         }
     }
@@ -382,6 +456,36 @@ mod tests {
         async fn close(self) {
             self.endpoint.close().await;
         }
+    }
+
+    #[test]
+    fn an_unstable_connection_does_not_reset_the_backoff() {
+        let mut stability = Stability::default();
+        let start = Instant::now();
+        assert!(!stability.observe(start, 0));
+        assert!(!stability.observe(start + STABLE_CONNECTION - Duration::from_millis(1), 0));
+        assert!(
+            stability.disconnected(),
+            "a short connection counts as a failure"
+        );
+    }
+
+    #[test]
+    fn a_stable_connection_resets_the_backoff() {
+        let mut stability = Stability::default();
+        let start = Instant::now();
+        assert!(!stability.observe(start, 0));
+        assert!(stability.observe(start + STABLE_CONNECTION, 0));
+        assert!(!stability.disconnected());
+    }
+
+    #[test]
+    fn a_completed_prompt_makes_a_connection_stable_early() {
+        let mut stability = Stability::default();
+        let start = Instant::now();
+        assert!(!stability.observe(start, 7));
+        assert!(stability.observe(start + Duration::from_millis(1), 8));
+        assert!(!stability.disconnected());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
