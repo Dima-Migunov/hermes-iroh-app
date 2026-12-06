@@ -298,6 +298,27 @@ fn is_newer(current: &str, candidate: &str) -> bool {
     }
 }
 
+#[cfg(any(mobile, test))]
+fn bundled_root_store() -> rustls::RootCertStore {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots
+}
+
+/// Android's system verifier requires a Kotlin component and JNI initialization. The update
+/// check uses bundled Mozilla roots instead so it never depends on that setup.
+#[cfg(any(mobile, test))]
+fn update_tls_config() -> Result<rustls::ClientConfig, String> {
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|error| error.to_string())?
+    .with_root_certificates(bundled_root_store())
+    .with_no_client_auth();
+    Ok(config)
+}
+
 #[cfg(mobile)]
 #[derive(Debug, serde::Deserialize)]
 struct UpdateManifest {
@@ -306,10 +327,12 @@ struct UpdateManifest {
 
 #[cfg(mobile)]
 async fn fetch_android_version() -> Result<Option<String>, String> {
-    let response = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(update_tls_config()?)
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?;
+    let response = client
         .get(UPDATE_MANIFEST_URL)
         .send()
         .await
@@ -339,6 +362,12 @@ mod tests {
         assert!(!is_newer("0.15.0", "0.14.0"));
         assert!(!is_newer("0.14.0", "not-a-version"));
         assert!(!is_newer("not-a-version", "0.15.0"));
+    }
+
+    #[test]
+    fn android_update_tls_config_uses_bundled_roots() {
+        assert!(!bundled_root_store().is_empty());
+        assert!(update_tls_config().is_ok());
     }
 
     #[test]

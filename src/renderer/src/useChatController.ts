@@ -57,8 +57,9 @@ export function useChatController(): ChatController {
   }
 
   const refreshModelCatalog = useCallback(async (sessionId: string): Promise<void> => {
-    // Startup can request the same catalog from two paths; each fetch opens two gateway
-    // streams and the per-node budget is small, so join the request already in flight.
+    // Only called after the connection is live; a request before that can wedge the Android
+    // IPC path. Each fetch opens two gateway streams, so join one already in flight.
+    if (stateRef.current.modelCatalogs[sessionId]) return
     const pending = modelCatalogRequests.current.get(sessionId)
     if (pending) return pending
     const sequence = nextModelFetch(sessionId)
@@ -105,12 +106,7 @@ export function useChatController(): ChatController {
 
     const unsubscribeStatus = api.onConnectionStatus((status) => {
       bootstrapSeq.current += 1
-      const wasConnected = stateRef.current.connection.state === 'connected'
       dispatch({ type: 'connection/set', status })
-      if (status.state === 'connected' && !wasConnected) {
-        const sessionId = stateRef.current.activeSessionId
-        if (sessionId) void refreshModelCatalog(sessionId)
-      }
     })
     const unsubscribeHistory = api.onHistoryChanged(refreshSessions)
     const unsubscribeNotice = api.onNotice((notice) =>
@@ -125,19 +121,19 @@ export function useChatController(): ChatController {
 
     void (async () => {
       const activeSession = api.getActiveSession()
-      // Start the model catalog as soon as the active session is known, in
-      // parallel with the rest of startup, so the composer can name the model.
-      void activeSession
-        .then((snapshot) => {
-          if (!cancelled) void refreshModelCatalog(snapshot.session.id)
+      const connectionStatus = api.getConnectionStatus()
+      void Promise.all([activeSession, connectionStatus])
+        .then(([snapshot, status]) => {
+          if (!cancelled && status.state === 'connected') {
+            void refreshModelCatalog(snapshot.session.id)
+          }
         })
         .catch(() => undefined)
-
       const [identity, config, connection, sessions, snapshot, notices, downloads] =
         await Promise.allSettled([
           api.getIdentity(),
           api.getConfig(),
-          api.getConnectionStatus(),
+          connectionStatus,
           api.listSessions(),
           activeSession,
           api.getNotices(),
@@ -201,9 +197,6 @@ export function useChatController(): ChatController {
         snapshot: snapshot.value,
         notices: fetchedNotices,
       })
-      if (confirmedConnection.state === 'connected') {
-        void refreshModelCatalog(current.activeSessionId ?? snapshot.value.session.id)
-      }
     })()
 
     return () => {
@@ -216,6 +209,13 @@ export function useChatController(): ChatController {
     }
   }, [refreshModelCatalog])
 
+  useEffect(() => {
+    if (state.connection.state !== 'connected') return
+    const sessionId = state.activeSessionId
+    if (!sessionId) return
+    void refreshModelCatalog(sessionId)
+  }, [refreshModelCatalog, state.activeSessionId, state.connection.state])
+
   const trackPromptSend = useCallback((sessionId: string, text: string): void => {
     dispatch({ type: 'preview/sent', sessionId, text })
   }, [])
@@ -223,6 +223,14 @@ export function useChatController(): ChatController {
   const openModelPicker = useCallback(async (sessionId: string): Promise<void> => {
     const sequence = ++pickerSeq.current
     dispatch({ type: 'model/picker-open', sessionId })
+    if (stateRef.current.connection.state !== 'connected') {
+      dispatch({
+        type: 'model/picker-error',
+        sessionId,
+        message: 'Connect to the server to choose a model.',
+      })
+      return
+    }
     try {
       const catalog = await bridge.modelsCatalog(sessionId)
       if (sequence !== pickerSeq.current) return
@@ -323,7 +331,6 @@ export function useChatController(): ChatController {
       if (sequence !== selectionSeq.current) return
       bootstrapSeq.current += 1
       dispatch({ type: 'session/created', session })
-      void refreshModelCatalog(session.id)
     } catch (error) {
       dispatch({ type: 'notice/add', notice: { level: 'warning', message: messageOf(error) } })
     }
@@ -338,7 +345,6 @@ export function useChatController(): ChatController {
       if (sequence !== selectionSeq.current) return
       bootstrapSeq.current += 1
       dispatch({ type: 'session/activated', snapshot })
-      void refreshModelCatalog(id)
     } catch (error) {
       dispatch({ type: 'notice/add', notice: { level: 'warning', message: messageOf(error) } })
     }

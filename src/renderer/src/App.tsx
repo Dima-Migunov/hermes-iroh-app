@@ -92,7 +92,9 @@ export default function App() {
   }, [])
 
   const [activeView, setActiveView] = useState<ActiveView>('chat')
-  const [version, setVersion] = useState<string | null>(null)
+  const [version, setVersion] = useState<string | null>(() =>
+    isMobileRuntime() && typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : null,
+  )
   const [paletteOpen, setPaletteOpen] = useState(false)
   const paletteSupported = useMemo(() => !isMobileRuntime(), [])
   const compact = useMediaQuery(COMPACT_BREAKPOINT)
@@ -125,6 +127,9 @@ export default function App() {
   }, [])
 
   useEffect(() => {
+    // The Android app plugin's version getter uses Wry's main pipe, which can abort the
+    // process when the UI thread is busy (wry#1903). The title is desktop-only anyway.
+    if (isMobileRuntime()) return
     let active = true
     void getVersion()
       .then((value) => {
