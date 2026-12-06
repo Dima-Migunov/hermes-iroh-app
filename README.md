@@ -278,7 +278,7 @@ src-tauri/src/       Rust backend:
   sessions.rs        session and transcript store
   attachments.rs     shared attachment limits, payload validation, and clipboard PNG encoding
   storage/           atomic files, key, config, history, attachment sidecar and byte stores
-  commands.rs        the 37 registered commands and their validation
+  commands.rs        the 38 registered commands and their validation
   events.rs          prompt, connection, history, and notice events
   state.rs, lib.rs   application wiring, window, menu, and shutdown
 src-tauri/gen/android/
@@ -286,9 +286,10 @@ src-tauri/gen/android/
 src-tauri/tests/     Rust unit and integration tests, plus the legacy data fixture
 ```
 
-The 37 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
+The 38 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
 `connection_connect`, `connection_disconnect`, `sessions_list`, `sessions_create`,
-`sessions_activate`, `sessions_get`, `sessions_get_active`, `sessions_rename`, `sessions_delete`,
+`sessions_activate`, `sessions_get`, `sessions_get_active`, `prompt_history`, `sessions_rename`,
+`sessions_delete`,
 `prompt_send`, `prompt_cancel`, `prompt_respond`, `clipboard_write`, `attachment_supported`,
 `commands_catalog`, `models_catalog`, `model_select`, `attachment_read`, `downloads_list`,
 `download_start`, `download_pause`,
@@ -599,7 +600,7 @@ dialog offers **Show in folder** instead.
 - The only bridge is one frozen typed object (`src/renderer/src/bridge.ts`) over Tauri
   `invoke`/`listen`. It contains only the documented operations; there is no generic command
   surface, and `window.__TAURI__` is not exposed (`withGlobalTauri: false`).
-- The backend registers exactly 37 commands, checks that the caller is the `main` window, and
+- The backend registers exactly 38 commands, checks that the caller is the `main` window, and
   validates every payload and its length before touching keys, configuration, storage, or the
   network. Invalid requests fail without side effects.
 - Only locally packaged renderer content is loaded. The production CSP disallows remote scripts

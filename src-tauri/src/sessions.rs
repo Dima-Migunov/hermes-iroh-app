@@ -355,6 +355,24 @@ impl SessionStore {
         self.get_snapshot(&session_id).await
     }
 
+    pub async fn prompt_history(&self) -> Vec<String> {
+        let (history, session_ids) = {
+            let inner = self.inner.lock().await;
+            (
+                inner.history.clone(),
+                inner
+                    .index
+                    .sessions
+                    .iter()
+                    .map(|session| session.id.clone())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        tokio::task::spawn_blocking(move || history.prompt_history(&session_ids))
+            .await
+            .unwrap_or_default()
+    }
+
     pub async fn read_attachment(
         &self,
         session_id: &str,
@@ -1556,6 +1574,28 @@ mod tests {
         let snapshot = reopened.get_active_snapshot().await.expect("snapshot");
         assert_eq!(snapshot.messages.len(), 1);
         assert_eq!(snapshot.messages[0].content, "hello there");
+    }
+
+    #[tokio::test]
+    async fn prompt_history_observes_prompts_from_multiple_sessions() {
+        let harness = harness(5);
+        harness.store.initialize().await.expect("initialize");
+        let first = harness.store.get_active_session_id().await.expect("active");
+        harness
+            .store
+            .append_user_message(&first, "first prompt", &[])
+            .await
+            .expect("append first");
+        let second = harness.store.create().await.expect("create");
+        harness
+            .store
+            .append_user_message(&second.id, "second prompt", &[])
+            .await
+            .expect("append second");
+
+        let history = harness.store.prompt_history().await;
+
+        assert_eq!(history, vec!["second prompt", "first prompt"]);
     }
 
     #[tokio::test]

@@ -48,6 +48,7 @@ export interface IpcApi {
   deleteSession(id: string): Promise<SessionDeletionResult>
   getSession(id: string): Promise<SessionSnapshot>
   getActiveSession(): Promise<SessionSnapshot>
+  promptHistory(): Promise<string[]>
   getNotices(): Promise<AppNotice[]>
   sendPrompt(input: PromptSubmission): Promise<PromptSubmissionResult>
   cancelPrompt(target?: PromptCancelTarget): Promise<boolean>

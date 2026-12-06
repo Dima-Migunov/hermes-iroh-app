@@ -52,6 +52,7 @@ interface ComposerProps {
   inputRef?: RefObject<HTMLTextAreaElement | null>
   inputId?: string
   draftFill?: { text: string; nonce: number } | null
+  promptHistory?: IpcApi['promptHistory']
 }
 
 export function Composer({
@@ -71,6 +72,7 @@ export function Composer({
   inputRef,
   inputId = 'composer-input',
   draftFill,
+  promptHistory,
 }: ComposerProps) {
   const [text, setText] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -88,11 +90,49 @@ export function Composer({
   const attachmentsRef = useRef<PendingAttachment[]>([])
   const additionQueue = useRef<Promise<void>>(Promise.resolve())
   const draftGeneration = useRef(0)
+  const historyEntries = useRef<string[]>([])
+  const historyIndex = useRef<number | null>(null)
+  const historyLoading = useRef(false)
+  const historyRequest = useRef(0)
+
+  const resetHistory = (): void => {
+    historyEntries.current = []
+    historyIndex.current = null
+    historyLoading.current = false
+    historyRequest.current += 1
+  }
+
+  const startHistory = (): void => {
+    if (!promptHistory || historyLoading.current) return
+    historyLoading.current = true
+    const request = ++historyRequest.current
+    void promptHistory()
+      .then((entries) => {
+        if (request !== historyRequest.current) return
+        historyLoading.current = false
+        if (entries.length === 0 || attachmentsRef.current.length > 0) return
+        historyEntries.current = entries
+        historyIndex.current = 0
+        setText(entries[0] ?? '')
+      })
+      .catch(() => {
+        if (request === historyRequest.current) historyLoading.current = false
+      })
+  }
+
+  useEffect(
+    () => () => {
+      // Drop an in-flight read when the composer unmounts.
+      historyRequest.current += 1
+    },
+    [],
+  )
 
   // Suggestion chips fill the draft from outside; the nonce re-triggers the
   // effect even when the text is unchanged.
   useEffect(() => {
     if (!draftFill) return
+    resetHistory()
     setText(draftFill.text)
   }, [draftFill])
 
@@ -134,6 +174,7 @@ export function Composer({
   }, [activeCommandIndex])
 
   const applyAttachments = (next: PendingAttachment[]): void => {
+    resetHistory()
     attachmentsRef.current = next
     setAttachments(next)
   }
@@ -263,6 +304,7 @@ export function Composer({
     setAttachments([])
     attachmentsRef.current = []
     draftGeneration.current += 1
+    resetHistory()
     setAttachmentError(null)
 
     let started = false
@@ -287,6 +329,7 @@ export function Composer({
   const insertCommand = (command: SlashCommand): void => {
     // Insertion never sends; the trailing space closes the menu and leaves the
     // caret at the end of the command token.
+    resetHistory()
     setText(`/${command.name} `)
     document.getElementById(inputId)?.focus()
   }
@@ -429,6 +472,7 @@ export function Composer({
             commandMenuOpen ? `${commandMenuId}-${activeCommandIndex}` : undefined
           }
           onChange={(event) => {
+            resetHistory()
             setText(event.target.value)
             setCommandMenuDismissed(false)
           }}
@@ -461,6 +505,43 @@ export function Composer({
                 event.preventDefault()
                 event.stopPropagation()
                 setCommandMenuDismissed(true)
+                return
+              }
+            }
+            const plainArrow =
+              (event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
+              !event.shiftKey &&
+              !event.altKey &&
+              !event.ctrlKey &&
+              !event.metaKey &&
+              !event.nativeEvent.isComposing
+            if (plainArrow && !disabled && !submitting) {
+              const index = historyIndex.current
+              if (index !== null) {
+                event.preventDefault()
+                const entries = historyEntries.current
+                if (event.key === 'ArrowUp') {
+                  const next = Math.min(index + 1, entries.length - 1)
+                  historyIndex.current = next
+                  setText(entries[next] ?? '')
+                } else if (index === 0) {
+                  resetHistory()
+                  setText('')
+                } else {
+                  const next = index - 1
+                  historyIndex.current = next
+                  setText(entries[next] ?? '')
+                }
+                return
+              }
+              if (
+                event.key === 'ArrowUp' &&
+                text.length === 0 &&
+                attachmentsRef.current.length === 0 &&
+                promptHistory
+              ) {
+                event.preventDefault()
+                startHistory()
                 return
               }
             }

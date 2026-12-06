@@ -1,5 +1,16 @@
 # Hermes Iroh App release notes
 
+## 0.22.0 — prompt history and transcript fixes
+
+- The composer recalls previously sent prompts from every session with `ArrowUp`/`ArrowDown`;
+  editing the draft or moving past the newest returns to normal caret movement.
+- The model catalog reuses features already negotiated on the live connection instead of opening
+  a second hello stream, so opening the model picker while a response is generating no longer
+  returns `too_many_streams`.
+- Assistant progress lines are replaced by their interactive tool row instead of being shown
+  twice.
+- Generative UI charts place axis ticks beside the plot and point labels underneath it.
+
 ## 0.21.1 — stream budget fix
 
 - Startup no longer requests the model catalog twice, and capability/control streams are

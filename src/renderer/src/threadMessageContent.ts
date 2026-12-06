@@ -1,10 +1,21 @@
 import type { ThreadAssistantMessagePart } from '@assistant-ui/react'
-import type { ToolCall } from '@shared/protocol'
+import type { ToolCall, UiToolMode } from '@shared/protocol'
 
 type ToolPart = Extract<ThreadAssistantMessagePart, { type: 'tool-call' }>
 type IdentifiedToolCall = ToolCall & { id: string; idMissing: boolean }
 
-function toolPart(call: IdentifiedToolCall): ToolPart {
+/** Tool names the toolkit renders as blocks instead of progress rows. */
+const INTERACTIVE_TOOL_NAMES: ReadonlySet<string> = new Set<UiToolMode>([
+  'present',
+  'prompt_user',
+  'render_spec',
+])
+
+function isInteractiveCall(call: ToolCall): boolean {
+  return call.mode !== undefined || INTERACTIVE_TOOL_NAMES.has(call.name)
+}
+
+function toolPart(call: IdentifiedToolCall, sourceLine?: string): ToolPart {
   return {
     type: 'tool-call',
     toolCallId: call.id,
@@ -18,6 +29,7 @@ function toolPart(call: IdentifiedToolCall): ToolPart {
     providerMetadata: {
       hermes: {
         lineIndex: call.lineIndex,
+        ...(sourceLine === undefined ? {} : { text: sourceLine }),
         ...(call.contentOffset === undefined ? {} : { contentOffset: call.contentOffset }),
         truncated: call.truncated ?? false,
         ...(call.idMissing ? { idMissing: true } : {}),
@@ -48,37 +60,53 @@ export function buildAssistantContent(
   })
 
   const lines = content.split('\n')
+  const lineStarts: number[] = []
   const lineEnds: number[] = []
   let lineEnd = 0
   for (const line of lines) {
-    lineEnd += line.length + 1
-    lineEnds.push(Math.min(lineEnd, content.length))
+    lineStarts.push(lineEnd)
+    lineEnd = Math.min(lineEnd + line.length + 1, content.length)
+    lineEnds.push(lineEnd)
   }
 
+  // A progress row shows its source line itself, so that line leaves the
+  // Markdown text. Interactive blocks keep their line as ordinary text.
+  const replacedLines = new Set<number>()
   const positioned = identified.map((call, order) => {
-    let position: number | undefined
-    if (typeof call.contentOffset === 'number' && Number.isFinite(call.contentOffset)) {
-      position = Math.min(Math.max(call.contentOffset, 0), content.length)
-    } else if (
+    const hasLine =
       Number.isInteger(call.lineIndex) &&
       call.lineIndex >= 0 &&
       call.lineIndex < lines.length &&
-      lines[call.lineIndex]?.trim()
-    ) {
-      position = lineEnds[call.lineIndex]
+      Boolean(lines[call.lineIndex]?.trim())
+
+    if (typeof call.contentOffset === 'number' && Number.isFinite(call.contentOffset)) {
+      const position = Math.min(Math.max(call.contentOffset, 0), content.length)
+      return { call, position, end: position, order, sourceLine: undefined }
     }
-    return { call, position: position ?? content.length, order }
+    if (hasLine && !isInteractiveCall(call) && !replacedLines.has(call.lineIndex)) {
+      const sourceLine = lines[call.lineIndex]
+      replacedLines.add(call.lineIndex)
+      return {
+        call,
+        position: lineStarts[call.lineIndex],
+        end: lineStarts[call.lineIndex] + sourceLine.length,
+        order,
+        sourceLine,
+      }
+    }
+    const position = hasLine ? lineEnds[call.lineIndex] : content.length
+    return { call, position, end: position, order, sourceLine: undefined }
   })
   positioned.sort((a, b) => a.position - b.position || a.order - b.order)
 
   const parts: ThreadAssistantMessagePart[] = []
   let cursor = 0
-  for (const { call, position } of positioned) {
+  for (const { call, position, end, sourceLine } of positioned) {
     if (position > cursor) {
       parts.push({ type: 'text', text: content.slice(cursor, position) })
     }
-    parts.push(toolPart(call))
-    cursor = Math.max(cursor, position)
+    parts.push(toolPart(call, sourceLine))
+    cursor = Math.max(cursor, end)
   }
   if (cursor < content.length) {
     parts.push({ type: 'text', text: content.slice(cursor) })

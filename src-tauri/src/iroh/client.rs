@@ -277,6 +277,9 @@ pub struct IrohClient {
     /// Serializes capability/control streams. The gateway caps streams per node, and a
     /// prompt's hello must not overlap a catalog or deletion stream.
     control: Mutex<()>,
+    /// Last negotiated features, keyed by the connection they came from. Reusing them
+    /// avoids a second stream per prompt and per catalog read.
+    features: Mutex<Option<(usize, ServerFeatures)>>,
     shared: Arc<Shared>,
     shutting_down: AtomicBool,
     successful_prompts: AtomicUsize,
@@ -312,6 +315,7 @@ impl IrohClient {
             capability: Mutex::new(None),
             command_catalog: Mutex::new(None),
             control: Mutex::new(()),
+            features: Mutex::new(None),
             shared: Arc::new(Shared {
                 status: std::sync::Mutex::new(ConnectionStatus::disconnected()),
                 status_tx,
@@ -459,7 +463,7 @@ impl IrohClient {
         let _control = self.control.lock().await;
         let deadline = tokio::time::Instant::now() + self.probe_timeout;
         let features = self
-            .probe_server_features_until(HelloFrame::current(), CancellationToken::new(), deadline)
+            .negotiate_features_locked(CancellationToken::new(), deadline)
             .await?;
         if !features.models {
             return Err(AppError::not_found(
@@ -667,8 +671,57 @@ impl IrohClient {
         cancel: CancellationToken,
     ) -> Result<ServerFeatures, AppError> {
         let _control = self.control.lock().await;
-        self.probe_server_features(HelloFrame::current(), cancel)
+        let features = self
+            .probe_server_features(HelloFrame::current(), cancel)
+            .await?;
+        self.remember_features(&features).await;
+        Ok(features)
+    }
+
+    async fn cached_features(&self) -> Option<ServerFeatures> {
+        let connection_id = self
+            .shared
+            .connection
+            .lock()
             .await
+            .as_ref()
+            .map(Connection::stable_id)?;
+        let cache = self.features.lock().await;
+        cache
+            .as_ref()
+            .filter(|(cached_id, _)| *cached_id == connection_id)
+            .map(|(_, features)| features.clone())
+    }
+
+    async fn remember_features(&self, features: &ServerFeatures) {
+        let Some(connection_id) = self
+            .shared
+            .connection
+            .lock()
+            .await
+            .as_ref()
+            .map(Connection::stable_id)
+        else {
+            return;
+        };
+        *self.features.lock().await = Some((connection_id, features.clone()));
+    }
+
+    /// Returns the features negotiated on the current connection, probing only when
+    /// the connection has not answered a hello yet.
+    async fn negotiate_features_locked(
+        &self,
+        cancel: CancellationToken,
+        deadline: tokio::time::Instant,
+    ) -> Result<ServerFeatures, AppError> {
+        if let Some(features) = self.cached_features().await {
+            return Ok(features);
+        }
+        let features = self
+            .probe_server_features_until(HelloFrame::current(), cancel, deadline)
+            .await?;
+        self.remember_features(&features).await;
+        Ok(features)
     }
 
     async fn probe_server_features(
@@ -802,6 +855,7 @@ impl IrohClient {
         }
 
         let connection = self.establish_connection(cancel.clone()).await?;
+        *self.features.lock().await = None;
         *slot = Some(connection.clone());
         drop(slot);
         self.watch_connection(connection.clone());
@@ -1346,7 +1400,7 @@ mod tests {
     use iroh::endpoint::{presets, RecvStream, SendStream};
     use iroh_tickets::endpoint::EndpointTicket;
     use std::future::Future;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex as StdMutex;
 
     async fn read_prompt_line(recv: &mut RecvStream) -> String {
@@ -2267,13 +2321,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn serializes_concurrent_control_streams() {
-        let first_catalog = Arc::new(AtomicBool::new(false));
-        let catalog_sent = Arc::clone(&first_catalog);
         let (server, ticket) =
             start_mock_server(move |connection, mut send, mut recv| async move {
                 let mut hellos = 0;
                 let mut current = Some((send, recv));
-                for _ in 0..4 {
+                for _ in 0..3 {
                     let (mut send, mut recv) = match current.take() {
                         Some(streams) => streams,
                         None => connection.accept_bi().await.expect("control stream"),
@@ -2281,10 +2333,7 @@ mod tests {
                     let line = read_prompt_line(&mut recv).await;
                     if line.contains("\"hello\"") {
                         hellos += 1;
-                        assert!(
-                            hellos < 2 || catalog_sent.load(Ordering::SeqCst),
-                            "a second hello opened before the first catalog finished"
-                        );
+                        assert_eq!(hellos, 1, "a second hello opened on the same connection");
                         write_line(
                             &mut send,
                             serde_json::json!({
@@ -2305,7 +2354,6 @@ mod tests {
                             }),
                         )
                         .await;
-                        catalog_sent.store(true, Ordering::SeqCst);
                     }
                     let _ = send.finish();
                 }

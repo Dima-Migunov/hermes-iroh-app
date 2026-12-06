@@ -45,6 +45,7 @@ const DOCUMENTED_MEMBERS = [
   'openReleasePage',
   'pauseDownload',
   'previewDownload',
+  'promptHistory',
   'renameSession',
   'respondToPrompt',
   'restartForUpdate',
@@ -76,6 +77,13 @@ describe('renderer bridge', () => {
       'connection_status',
       'sessions_list',
     ])
+  })
+
+  it('dispatches prompt history as a read-only command', async () => {
+    vi.mocked(invoke).mockResolvedValue(['one', 'two'])
+
+    await expect(bridge.promptHistory()).resolves.toEqual(['one', 'two'])
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('prompt_history', undefined)
   })
 
   it('dispatches session renames with trimmed titles and deletions by id', async () => {

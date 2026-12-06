@@ -578,6 +578,15 @@ pub async fn sessions_get_active(
 }
 
 #[tauri::command]
+pub async fn prompt_history(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, AppError> {
+    ensure_main_window(&window)?;
+    Ok(state.sessions.prompt_history().await)
+}
+
+#[tauri::command]
 pub async fn sessions_rename(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -1217,6 +1226,7 @@ mod tests {
         let source = include_str!("commands.rs");
 
         assert!(handlers.contains("commands::prompt_cancel"));
+        assert!(handlers.contains("commands::prompt_history"));
         assert!(handlers.contains("commands::prompt_respond"));
         assert!(handlers.contains("commands::sessions_delete"));
         assert!(handlers.contains("commands::attachment_supported"));
@@ -1238,7 +1248,7 @@ mod tests {
         assert!(handlers.contains("commands::updater_install"));
         assert!(handlers.contains("commands::updater_restart"));
         assert!(handlers.contains("commands::updater_open_release_page"));
-        assert_eq!(handlers.matches("commands::").count(), 37);
+        assert_eq!(handlers.matches("commands::").count(), 38);
         assert!(source.contains("is_session_busy(&session_id)"));
         assert!(source.contains("cancel_prompt(session_id.as_deref())"));
     }

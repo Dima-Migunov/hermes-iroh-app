@@ -345,6 +345,7 @@ export function SessionWorkspace({
           inputRef={inputRef}
           inputId={active ? 'composer-input' : `composer-input-${sessionId}`}
           draftFill={draftFill}
+          promptHistory={bridge.promptHistory}
         />
       </div>
     </AssistantRuntimeProvider>

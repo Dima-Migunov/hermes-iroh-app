@@ -357,6 +357,35 @@ impl HistoryStore {
         }
     }
 
+    /// Read-only scan of stored user prompts across the given sessions, newest
+    /// first. Corrupt or unreadable files are skipped rather than reset.
+    pub fn prompt_history(&self, session_ids: &[String]) -> Vec<String> {
+        let mut prompts = Vec::new();
+        for session_id in session_ids {
+            if !is_safe_session_id(session_id) {
+                continue;
+            }
+            let Ok(Some(raw)) = read_history_text(&self.session_path(session_id)) else {
+                continue;
+            };
+            let Ok(messages) = parse_session(&raw) else {
+                continue;
+            };
+            for message in messages {
+                if message.role == MessageRole::User && !message.content.trim().is_empty() {
+                    prompts.push((message.created_at, message.content));
+                }
+            }
+        }
+        // Stable sort keeps scan order for messages with the same timestamp.
+        prompts.sort_by(|left, right| right.0.cmp(&left.0));
+        prompts
+            .into_iter()
+            .take(PROMPT_HISTORY_LIMIT)
+            .map(|(_, content)| content)
+            .collect()
+    }
+
     pub fn load_attachment_sidecar(&self, session_id: &str) -> AttachmentSidecarLoadResult {
         let path = self.attachment_sidecar_path(session_id);
         let raw = match read_history_text(&path) {
@@ -618,6 +647,7 @@ fn parse_session(raw: &str) -> Result<Vec<StoredMessage>, String> {
 }
 
 const SESSION_ID_LIMIT: usize = 128;
+const PROMPT_HISTORY_LIMIT: usize = 50;
 
 /// Session ids become file names, so a persisted index may only name safe single components.
 fn is_safe_session_id(session_id: &str) -> bool {
@@ -1725,5 +1755,127 @@ mod tests {
         assert_eq!(call.result, None);
         assert_eq!(call.interactions, Some(json!("not-an-object")));
         assert_eq!(call.ui_state, Some(json!([])));
+    }
+
+    fn user_message(id: &str, content: &str, created_at: &str) -> StoredMessage {
+        StoredMessage {
+            id: id.to_owned(),
+            role: MessageRole::User,
+            content: content.to_owned(),
+            created_at: created_at.to_owned(),
+            status: MessageStatus::Complete,
+            tool_calls: None,
+            error: None,
+            metadata: None,
+            attachments: None,
+            files: None,
+        }
+    }
+
+    #[test]
+    fn prompt_history_orders_across_sessions_and_keeps_duplicates() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+
+        let attachment_only = StoredMessage {
+            attachments: Some(vec![StoredAttachment {
+                id: "a1".to_owned(),
+                kind: AttachmentKind::File,
+                name: "notes.txt".to_owned(),
+                mime: "text/plain".to_owned(),
+                size: 5,
+            }]),
+            ..user_message("a1", "", "2026-01-01T00:00:09.000Z")
+        };
+        store
+            .save_session(
+                "session-a",
+                &[
+                    user_message("a1", "first", "2026-01-01T00:00:01.000Z"),
+                    user_message("a2", "same", "2026-01-01T00:00:03.000Z"),
+                    attachment_only,
+                    message("a3"),
+                ],
+            )
+            .expect("save a");
+        store
+            .save_session(
+                "session-b",
+                &[
+                    user_message("b1", "second", "2026-01-01T00:00:02.000Z"),
+                    user_message("b2", "same", "2026-01-01T00:00:04.000Z"),
+                    user_message("b3", "   ", "2026-01-01T00:00:10.000Z"),
+                ],
+            )
+            .expect("save b");
+
+        let history = store.prompt_history(&["session-a".to_owned(), "session-b".to_owned()]);
+
+        assert_eq!(history, vec!["same", "same", "second", "first"]);
+    }
+
+    #[test]
+    fn prompt_history_caps_the_newest_fifty_prompts() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        let messages = (0..51)
+            .map(|index| {
+                user_message(
+                    &format!("m{index}"),
+                    &format!("prompt-{index}"),
+                    &format!("2026-01-01T00:00:{index:02}.000Z"),
+                )
+            })
+            .collect::<Vec<_>>();
+        store.save_session("session-a", &messages).expect("save");
+
+        let history = store.prompt_history(&["session-a".to_owned()]);
+
+        assert_eq!(history.len(), 50);
+        assert_eq!(history.first().map(String::as_str), Some("prompt-50"));
+        assert_eq!(history.last().map(String::as_str), Some("prompt-1"));
+    }
+
+    #[test]
+    fn prompt_history_skips_missing_corrupt_and_unreadable_files() {
+        let directory = temporary_directory();
+        let store = HistoryStore::new(&directory);
+        store
+            .save_session(
+                "good",
+                &[user_message("m1", "keep me", "2026-01-01T00:00:01.000Z")],
+            )
+            .expect("save good");
+        fs::write(store.session_path("corrupt"), "{not json").expect("corrupt");
+        fs::write(store.session_path("invalid-utf8"), [0xff, 0xfe]).expect("invalid utf8");
+        fs::create_dir(store.session_path("directory")).expect("directory");
+        fs::write(
+            store.session_path("bad-role"),
+            json!({
+                "version": 1,
+                "sessionId": "bad-role",
+                "messages": [{
+                    "id": "m1",
+                    "role": "system",
+                    "content": "not recalled",
+                    "createdAt": "2026-01-01T00:00:02.000Z",
+                    "status": "complete"
+                }]
+            })
+            .to_string(),
+        )
+        .expect("bad role");
+
+        let history = store.prompt_history(&[
+            "missing".to_owned(),
+            "corrupt".to_owned(),
+            "invalid-utf8".to_owned(),
+            "directory".to_owned(),
+            "bad-role".to_owned(),
+            "../escape".to_owned(),
+            "good".to_owned(),
+        ]);
+
+        assert_eq!(history, vec!["keep me"]);
     }
 }

@@ -132,6 +132,7 @@ describe('MessageItem tool progress rows', () => {
     expect(container!.querySelectorAll('.markdown')).toHaveLength(2)
     expect(container!.textContent).toContain('first line')
     expect(container!.textContent).toContain('last line')
+    expect(container!.textContent?.match(/searching the docs/g)).toHaveLength(1)
     expect(tooltip()).toBeNull()
   })
 

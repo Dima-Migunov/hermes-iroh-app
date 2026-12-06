@@ -72,6 +72,7 @@ pub fn run() {
             commands::sessions_activate,
             commands::sessions_get,
             commands::sessions_get_active,
+            commands::prompt_history,
             commands::sessions_rename,
             commands::sessions_delete,
             commands::prompt_send,

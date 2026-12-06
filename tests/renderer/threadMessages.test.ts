@@ -87,23 +87,22 @@ describe('toThreadMessages', () => {
     ])
 
     expect(result[0]?.content).toEqual([
-      { type: 'text', text: 'first\n' },
       {
         type: 'tool-call',
         toolCallId: 'call-first',
         toolName: 'first',
         args: { value: 1 },
         argsText: '{"value":1}',
-        providerMetadata: { hermes: { lineIndex: 0, truncated: true } },
+        providerMetadata: { hermes: { lineIndex: 0, truncated: true, text: 'first' } },
       },
-      { type: 'text', text: 'second\nthird' },
+      { type: 'text', text: '\nsecond\n' },
       {
         type: 'tool-call',
         toolCallId: 'call-third',
         toolName: 'third',
         args: { value: 3 },
         argsText: '{"value":3}',
-        providerMetadata: { hermes: { lineIndex: 2, truncated: false } },
+        providerMetadata: { hermes: { lineIndex: 2, truncated: false, text: 'third' } },
       },
     ])
   })
@@ -467,6 +466,35 @@ describe('toThreadMessages', () => {
 })
 
 describe('buildAssistantContent', () => {
+  it('replaces a progress line with its row instead of repeating it', () => {
+    const content = 'before\n⌨ Running the command\nafter'
+
+    expect(
+      buildAssistantContent(
+        content,
+        [
+          {
+            id: 'call-progress',
+            name: 'exec',
+            arguments: { command: 'hermes --version' },
+            truncated: false,
+            lineIndex: 1,
+          },
+        ],
+        'request-1',
+      ),
+    ).toEqual([
+      { type: 'text', text: 'before\n' },
+      expect.objectContaining({
+        type: 'tool-call',
+        providerMetadata: {
+          hermes: { lineIndex: 1, truncated: false, text: '⌨ Running the command' },
+        },
+      }),
+      { type: 'text', text: '\nafter' },
+    ])
+  })
+
   it('inserts an unbound UI call at its recorded content offset', () => {
     const content = 'Before\nAfter\n'
     const parts = buildAssistantContent(

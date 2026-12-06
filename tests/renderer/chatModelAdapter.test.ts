@@ -214,15 +214,15 @@ describe('createChatModelAdapter', () => {
     const updates = await updatesPromise
     expect(updates.at(-1)).toEqual({
       content: [
-        { type: 'text', text: 'before\n' },
         {
           type: 'tool-call',
           toolCallId: 'call-1',
           toolName: 'search',
           args: { query: 'docs' },
           argsText: '{"query":"docs"}',
-          providerMetadata: { hermes: { lineIndex: 0, truncated: false } },
+          providerMetadata: { hermes: { lineIndex: 0, truncated: false, text: 'before' } },
         },
+        { type: 'text', text: '\n' },
         {
           type: 'tool-call',
           toolCallId: 'call-2',

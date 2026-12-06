@@ -325,6 +325,8 @@ const api: IpcApi = {
 
   getActiveSession: async () => call<SessionSnapshot>('sessions_get_active'),
 
+  promptHistory: async () => call<string[]>('prompt_history'),
+
   getNotices: async () => call<AppNotice[]>('notices_get'),
 
   sendPrompt: async (input: PromptSubmission) =>

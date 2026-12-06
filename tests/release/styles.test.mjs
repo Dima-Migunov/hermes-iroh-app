@@ -351,6 +351,23 @@ describe('generative form styling', () => {
   })
 })
 
+describe('generative chart styling', () => {
+  it('lays axis ticks beside the plot and point labels underneath it', () => {
+    const frame = cssRule(".generative-ui [data-aui='chart-frame']")
+    expect(frame).toMatch(/display:\s*grid/)
+    expect(frame).toMatch(/'ticks plot'/)
+    expect(frame).toMatch(/grid-template-columns:\s*auto minmax\(0, 1fr\)/)
+
+    expect(cssRule(".generative-ui [data-aui='chart-frame'] [data-aui='chart']")).toMatch(
+      /height:\s*200px/,
+    )
+    expect(cssRule(".generative-ui [data-aui='chart-ticks']")).toMatch(
+      /justify-content:\s*space-between/,
+    )
+    expect(cssRule(".generative-ui [data-aui='chart-xlabels']")).toMatch(/display:\s*flex/)
+  })
+})
+
 describe('reduced motion styles', () => {
   it('disables the streaming caret animation', () => {
     const block = reducedMotionBlock()

@@ -355,7 +355,13 @@ export function fromThreadMessages(
     } else {
       for (const part of message.content) {
         if (part.type === 'text') text.push(part.text)
-        if (part.type === 'tool-call') toolCalls.push(toolCall(part))
+        if (part.type === 'tool-call') {
+          // A progress row's source line was split out of the text parts; put it
+          // back so the reconstructed content still matches the stored message.
+          const sourceLine = part.providerMetadata?.hermes?.text
+          if (typeof sourceLine === 'string') text.push(sourceLine)
+          toolCalls.push(toolCall(part))
+        }
       }
     }
 

@@ -1765,6 +1765,54 @@ textarea:disabled {
   height: auto;
 }
 
+/* The library emits the axis wrapper as bare structural markup. Lay the tick
+   column beside the plot and the point labels underneath it. */
+.generative-ui [data-aui='chart-frame'] {
+  display: grid;
+  grid-template-areas:
+    'ticks plot'
+    '. xlabels'
+    '. legend';
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 4px;
+  margin: 6px 0;
+}
+
+.generative-ui [data-aui='chart-frame'] [data-aui='chart'] {
+  grid-area: plot;
+  height: 200px;
+}
+
+.generative-ui [data-aui='chart-ticks'] {
+  display: flex;
+  flex-direction: column;
+  grid-area: ticks;
+  justify-content: space-between;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.generative-ui [data-aui='chart-xlabels'] {
+  display: flex;
+  grid-area: xlabels;
+  justify-content: space-between;
+  gap: 4px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.generative-ui [data-aui='chart-legend'] {
+  display: flex;
+  flex-wrap: wrap;
+  grid-area: legend;
+  gap: 12px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
 .generative-ui input:not([type='radio']):not([type='checkbox']):not([type='range']),
 .generative-ui select,
 .generative-ui textarea {
