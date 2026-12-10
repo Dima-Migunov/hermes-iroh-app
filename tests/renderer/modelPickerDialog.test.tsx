@@ -156,6 +156,48 @@ describe('ModelPicker', () => {
     expect(document.activeElement).toBe(input())
   })
 
+  it('does not draw a focus ring around the search field', async () => {
+    await mount()
+
+    const group = document.body.querySelector<HTMLElement>('[data-slot="input-group"]')
+    expect(group?.className).not.toMatch(/focus-visible\]:border-ring|focus-visible\]:ring-3/)
+  })
+
+  it('shows the in-field clear button only while the search has text', async () => {
+    await mount()
+
+    const clear = () => document.body.querySelector<HTMLButtonElement>('[aria-label="Clear search"]')
+    expect(clear()).toBeNull()
+
+    await type('gpt')
+    expect(clear()).not.toBeNull()
+    expect(clear()?.closest('.model-picker-search')).not.toBeNull()
+
+    await act(async () => {
+      clear()?.click()
+      await Promise.resolve()
+    })
+    await flush()
+
+    expect(input().value).toBe('')
+    expect(clear()).toBeNull()
+    expect(document.activeElement).toBe(input())
+  })
+
+  it('closes from the compact header cancel button', async () => {
+    const { onClose } = await mount()
+
+    const cancel = document.body.querySelector<HTMLButtonElement>('.model-picker-cancel')
+    expect(cancel?.textContent).toBe('Cancel')
+
+    await act(async () => {
+      cancel?.click()
+      await Promise.resolve()
+    })
+
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
   it('groups models by provider and marks the current model', async () => {
     await mount()
 

@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
+import { XIcon } from 'lucide-react'
 import type { ModelCatalog } from '@shared/protocol'
 import { filterModelProviders } from '../modelPicker'
+import { Button } from './ui/button'
 import {
   Command,
   CommandDialog,
@@ -65,13 +67,34 @@ export function ModelPicker({
       }}
     >
       <Command shouldFilter={false}>
-        <CommandInput
-          ref={inputRef}
-          value={query}
-          onValueChange={setQuery}
-          placeholder="Search models and providers…"
-          aria-label="Search models"
-        />
+        <div className="model-picker-header">
+          <p className="model-picker-title">Select model</p>
+          <Button type="button" className="model-picker-cancel" onClick={onClose}>
+            Cancel
+          </Button>
+        </div>
+        <div className="model-picker-search">
+          <CommandInput
+            ref={inputRef}
+            value={query}
+            onValueChange={setQuery}
+            placeholder="Search models and providers…"
+            aria-label="Search models"
+          />
+          {query ? (
+            <button
+              type="button"
+              className="model-picker-clear"
+              aria-label="Clear search"
+              onClick={() => {
+                setQuery('')
+                inputRef.current?.focus()
+              }}
+            >
+              <XIcon size={16} aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
         <CommandList>
           {loading && !catalog ? (
             <p className="model-picker-status" role="status">

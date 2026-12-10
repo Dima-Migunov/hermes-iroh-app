@@ -1,3 +1,5 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -152,6 +154,18 @@ enum OpenError {
     Cancelled,
     Failed(AppError),
 }
+
+type OpenStreamsFuture<'a> = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    (iroh::endpoint::SendStream, iroh::endpoint::RecvStream),
+                    OpenError,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
 
 /// What the gateway reported for one agent session deletion request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -514,7 +528,8 @@ impl IrohClient {
         let _ = send.finish();
 
         let mut decoder = LineDecoder::new();
-        let mut buffer = [0u8; READ_CHUNK_BYTES];
+        // Heap, not a 64 KiB array: Tauri builds command futures on the 1 MiB Android IPC thread.
+        let mut buffer = vec![0u8; READ_CHUNK_BYTES];
         let result = loop {
             let read = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {
@@ -614,7 +629,8 @@ impl IrohClient {
         let _ = send.finish();
 
         let mut decoder = LineDecoder::new();
-        let mut buffer = [0u8; READ_CHUNK_BYTES];
+        // Heap, not a 64 KiB array: Tauri builds command futures on the 1 MiB Android IPC thread.
+        let mut buffer = vec![0u8; READ_CHUNK_BYTES];
         let deleted = loop {
             let read = tokio::select! {
                 _ = tokio::time::sleep_until(deadline) => {
@@ -790,7 +806,8 @@ impl IrohClient {
         let _ = send.finish();
 
         let mut decoder = LineDecoder::new();
-        let mut buffer = [0u8; READ_CHUNK_BYTES];
+        // Heap, not a 64 KiB array: Tauri builds command futures on the 1 MiB Android IPC thread.
+        let mut buffer = vec![0u8; READ_CHUNK_BYTES];
         let result = loop {
             let read = tokio::select! {
                 _ = cancel.cancelled() => {
@@ -1152,38 +1169,39 @@ impl IrohClient {
         let _ = recv.stop(0u32.into());
     }
 
-    async fn open_with_reconnect(
-        &self,
-        cancel: &CancellationToken,
-    ) -> Result<(iroh::endpoint::SendStream, iroh::endpoint::RecvStream), OpenError> {
-        let connection = self.ensure_connection_with(Some(cancel.clone())).await;
-        let connection = match connection {
-            Ok(connection) => connection,
-            Err(error) => return Err(OpenError::Failed(error)),
-        };
+    /// Boxed because the inline QUIC handshake state is ~400 KiB: Tauri builds command futures
+    /// on the IPC thread, whose Android stack is only 1 MiB.
+    fn open_with_reconnect<'a>(&'a self, cancel: &'a CancellationToken) -> OpenStreamsFuture<'a> {
+        Box::pin(async move {
+            let connection = self.ensure_connection_with(Some(cancel.clone())).await;
+            let connection = match connection {
+                Ok(connection) => connection,
+                Err(error) => return Err(OpenError::Failed(error)),
+            };
 
-        let opened = tokio::select! {
-            _ = cancel.cancelled() => Err(OpenError::Cancelled),
-            result = connection.open_bi() => Ok(result),
-        }?;
-        let opened = match opened {
-            Ok(stream) => Ok(stream),
-            Err(_) => {
-                self.shared.connection.lock().await.take();
-                let reconnected = self.ensure_connection_with(Some(cancel.clone())).await;
-                match reconnected {
-                    Ok(connection) => tokio::select! {
-                        _ = cancel.cancelled() => Err(OpenError::Cancelled),
-                        result = connection.open_bi() => match result {
-                            Ok(stream) => Ok(stream),
-                            Err(error) => Err(OpenError::Failed(map_iroh_error_with(&error, true))),
+            let opened = tokio::select! {
+                _ = cancel.cancelled() => Err(OpenError::Cancelled),
+                result = connection.open_bi() => Ok(result),
+            }?;
+            let opened = match opened {
+                Ok(stream) => Ok(stream),
+                Err(_) => {
+                    self.shared.connection.lock().await.take();
+                    let reconnected = self.ensure_connection_with(Some(cancel.clone())).await;
+                    match reconnected {
+                        Ok(connection) => tokio::select! {
+                            _ = cancel.cancelled() => Err(OpenError::Cancelled),
+                            result = connection.open_bi() => match result {
+                                Ok(stream) => Ok(stream),
+                                Err(error) => Err(OpenError::Failed(map_iroh_error_with(&error, true))),
+                            },
                         },
-                    },
-                    Err(error) => Err(OpenError::Failed(error)),
+                        Err(error) => Err(OpenError::Failed(error)),
+                    }
                 }
-            }
-        };
-        opened
+            };
+            opened
+        })
     }
 
     async fn establish_connection(

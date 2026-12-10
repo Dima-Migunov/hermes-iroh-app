@@ -237,6 +237,13 @@ textarea {
   outline-offset: 2px;
 }
 
+/* Text controls show a caret; a second frame around them is visual noise. */
+input:not([type='checkbox']):not([type='radio']):not([type='range']):focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: none;
+}
+
 .app {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -542,11 +549,6 @@ textarea {
   background: var(--control-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
-}
-
-.settings-form input:focus-visible,
-.composer textarea:focus-visible {
-  border-color: var(--accent);
 }
 
 .field-help {
@@ -857,10 +859,6 @@ textarea:disabled {
   border-radius: 6px;
   background: var(--panel);
   font-size: 13px;
-}
-
-.session-rename-input:focus-visible {
-  border-color: var(--accent);
 }
 
 .session-rename-controls {
@@ -2710,10 +2708,6 @@ textarea:disabled {
   border-radius: 6px;
 }
 
-.composer-field:focus-within {
-  border-color: var(--accent);
-}
-
 .composer-field textarea {
   display: block;
   padding-right: 64px;
@@ -3019,6 +3013,11 @@ textarea:disabled {
   max-width: min(560px, calc(100vw - 2rem));
 }
 
+.model-picker-header,
+.model-picker-clear {
+  display: none;
+}
+
 .model-picker-status,
 .model-picker-empty {
   padding: 12px;
@@ -3209,8 +3208,72 @@ textarea:disabled {
     height: 100%;
     max-width: none;
     max-height: none;
-    transform: none;
+    /* Tailwind centres the dialog with `translate`, not `transform`. */
+    translate: none;
     border-radius: 0;
+    padding-top: calc(env(safe-area-inset-top) + 8px);
+    padding-bottom: calc(env(safe-area-inset-bottom) + 8px);
+  }
+
+  .model-picker-dialog [data-slot='dialog-close'] {
+    display: none;
+  }
+
+  .model-picker-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 8px 0;
+  }
+
+  .model-picker-title {
+    margin: 0;
+    color: var(--text-muted);
+    font-size: 13px;
+    font-weight: 600;
+  }
+
+  .model-picker-cancel {
+    min-height: 36px;
+    padding: 0 10px;
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .model-picker-search {
+    position: relative;
+  }
+
+  .model-picker-dialog [data-slot='command-input'] {
+    /* Keeps typed text clear of the in-field clear button. */
+    padding-right: 32px;
+  }
+
+  .model-picker-clear {
+    position: absolute;
+    /* Matches the 32px search field sitting 4px inside its wrapper. */
+    top: 4px;
+    right: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-full);
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+
+  .model-picker-clear:hover {
+    color: var(--text);
   }
 
   .model-picker-dialog [data-slot='command-list'] {
@@ -3219,6 +3282,10 @@ textarea:disabled {
 
   .model-picker-dialog [data-slot='command-item'] {
     min-height: 44px;
+  }
+
+  .model-picker-hint {
+    display: none;
   }
 
   .app--compact .composer-hint,

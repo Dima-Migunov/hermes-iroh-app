@@ -98,6 +98,26 @@ describe('model picker', () => {
       /\.model-picker-dialog\s*\{[^}]*width:\s*100%;[^}]*height:\s*100%/,
     )
     expect(block).toMatch(
+      /\.model-picker-dialog\s*\{[^}]*translate:\s*none/,
+    )
+    expect(block).toMatch(
+      /\.model-picker-dialog\s*\{[^}]*padding-top:\s*calc\(env\(safe-area-inset-top\) \+ 8px\)/,
+    )
+    expect(block).toMatch(
+      /\.model-picker-dialog\s*\{[^}]*padding-bottom:\s*calc\(env\(safe-area-inset-bottom\) \+ 8px\)/,
+    )
+    expect(block).toMatch(
+      /\.model-picker-dialog \[data-slot='dialog-close'\]\s*\{\s*display:\s*none/,
+    )
+    expect(block).toMatch(/\.model-picker-header\s*\{[^}]*display:\s*flex/)
+    expect(block).toMatch(
+      /\.model-picker-clear\s*\{[^}]*position:\s*absolute;[^}]*top:\s*4px/,
+    )
+    expect(block).toMatch(
+      /\.model-picker-dialog \[data-slot='command-input'\]\s*\{[^}]*padding-right:\s*32px/,
+    )
+    expect(block).toMatch(/\.model-picker-hint\s*\{\s*display:\s*none/)
+    expect(block).toMatch(
       /\.model-picker-dialog \[data-slot='command-item'\]\s*\{[^}]*min-height:\s*44px/,
     )
     expect(block).toMatch(
@@ -126,6 +146,17 @@ describe('compact session rows', () => {
     )
     expect(block).toMatch(
       /\.app--compact \.session-rename-input\s*\{[^}]*min-height:\s*44px/,
+    )
+  })
+})
+
+describe('text control focus', () => {
+  it('does not draw a frame around focused text controls', () => {
+    expect(css).not.toContain('.composer-field:focus-within')
+    expect(css).not.toContain('.settings-form input:focus-visible')
+    expect(css).not.toContain('.session-rename-input:focus-visible')
+    expect(css).toMatch(
+      /input:not\(\[type='checkbox'\]\):not\(\[type='radio'\]\):not\(\[type='range'\]\):focus-visible/,
     )
   })
 })
