@@ -101,10 +101,10 @@ describe('model picker', () => {
       /\.model-picker-dialog\s*\{[^}]*translate:\s*none/,
     )
     expect(block).toMatch(
-      /\.model-picker-dialog\s*\{[^}]*padding-top:\s*calc\(env\(safe-area-inset-top\) \+ 8px\)/,
+      /\.model-picker-dialog\s*\{[^}]*padding-top:\s*8px/,
     )
     expect(block).toMatch(
-      /\.model-picker-dialog\s*\{[^}]*padding-bottom:\s*calc\(env\(safe-area-inset-bottom\) \+ 8px\)/,
+      /\.model-picker-dialog\s*\{[^}]*padding-bottom:\s*8px/,
     )
     expect(block).toMatch(
       /\.model-picker-dialog \[data-slot='dialog-close'\]\s*\{\s*display:\s*none/,
@@ -233,10 +233,10 @@ describe('viewport resilience', () => {
     const block = compactBlock()
 
     expect(block).toMatch(
-      /\.app--compact \.notice,\s*\.app--compact \.error-banner\s*\{[^}]*padding-left:\s*max\(16px,\s*env\(safe-area-inset-left\)\);[^}]*padding-right:\s*max\(16px,\s*env\(safe-area-inset-right\)\)/,
+      /\.app--compact \.notice,\s*\.app--compact \.error-banner\s*\{[^}]*padding-left:\s*16px;[^}]*padding-right:\s*16px/,
     )
     expect(block).toMatch(
-      /\.app--compact \.settings-page\s*\{[^}]*padding-top:\s*max\(20px,\s*env\(safe-area-inset-top\)\);[^}]*padding-bottom:\s*max\(32px,\s*env\(safe-area-inset-bottom\)\)/,
+      /\.app--compact \.settings-page\s*\{[^}]*padding-top:\s*20px;[^}]*padding-bottom:\s*32px/,
     )
   })
 
@@ -263,7 +263,7 @@ describe('viewport resilience', () => {
 
     const block = css.slice(start, css.indexOf('@media (max-width: 720px)', start))
     expect(block).toMatch(
-      /\.composer\s*\{[^}]*gap:\s*6px;[^}]*padding-top:\s*8px;[^}]*padding-bottom:\s*max\(8px,\s*env\(safe-area-inset-bottom\)\)/,
+      /\.composer\s*\{[^}]*gap:\s*6px;[^}]*padding-top:\s*8px;[^}]*padding-bottom:\s*8px/,
     )
     expect(block).toMatch(
       /\.composer textarea\s*\{[^}]*min-height:\s*44px/,
@@ -723,5 +723,11 @@ describe('sidebar actions', () => {
     expect(cssRule('.sidebar-actions')).toMatch(/display:\s*flex/)
     expect(cssRule('.sidebar-actions')).toMatch(/gap:\s*4px/)
     expect(cssRule('.sidebar--rail .sidebar-actions')).toMatch(/flex-direction:\s*column/)
+  })
+})
+
+describe('system bar insets', () => {
+  it('leaves safe-area insets to the native content view', () => {
+    expect(css).not.toMatch(/env\(safe-area-inset-/)
   })
 })

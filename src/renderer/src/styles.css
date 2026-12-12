@@ -259,10 +259,10 @@ select:focus-visible {
   width: 300px;
   gap: 20px;
   padding: 16px;
-  padding-top: max(16px, env(safe-area-inset-top));
+  padding-top: 16px;
   padding-right: var(--sidebar-pad-right);
-  padding-bottom: max(16px, env(safe-area-inset-bottom));
-  padding-left: max(16px, env(safe-area-inset-left));
+  padding-bottom: 16px;
+  padding-left: 16px;
   border-right: 1px solid var(--border);
   overflow: hidden;
   background: var(--sidebar-bg);
@@ -277,8 +277,8 @@ select:focus-visible {
   align-items: center;
   gap: 16px;
   padding: 12px 8px;
-  padding-top: max(12px, env(safe-area-inset-top));
-  padding-bottom: max(12px, env(safe-area-inset-bottom));
+  padding-top: 12px;
+  padding-bottom: 12px;
 }
 
 .sidebar.sidebar--rail {
@@ -1282,7 +1282,7 @@ textarea:disabled {
    participates in scroll layout or creates a second scroll container. */
 .transcript-nav {
   position: absolute;
-  bottom: max(16px, env(safe-area-inset-bottom));
+  bottom: 16px;
   left: 0;
   right: 0;
   display: flex;
@@ -2352,9 +2352,9 @@ textarea:disabled {
   flex-direction: column;
   gap: 8px;
   padding: 14px clamp(16px, 4vw, 40px) 18px;
-  padding-bottom: max(18px, env(safe-area-inset-bottom));
-  padding-left: max(clamp(16px, 4vw, 40px), env(safe-area-inset-left));
-  padding-right: max(clamp(16px, 4vw, 40px), env(safe-area-inset-right));
+  padding-bottom: 18px;
+  padding-left: clamp(16px, 4vw, 40px);
+  padding-right: clamp(16px, 4vw, 40px);
 }
 
 .composer textarea {
@@ -3087,7 +3087,7 @@ textarea:disabled {
   .composer {
     gap: 6px;
     padding-top: 8px;
-    padding-bottom: max(8px, env(safe-area-inset-bottom));
+    padding-bottom: 8px;
   }
 
   .composer textarea {
@@ -3095,7 +3095,7 @@ textarea:disabled {
   }
 
   .transcript {
-    padding-top: max(8px, env(safe-area-inset-top));
+    padding-top: 8px;
     padding-bottom: 8px;
   }
 }
@@ -3106,16 +3106,16 @@ textarea:disabled {
   }
 
   .app--compact .transcript {
-    padding-top: max(14px, env(safe-area-inset-top));
-    padding-left: max(16px, env(safe-area-inset-left));
-    padding-right: max(16px, env(safe-area-inset-right));
+    padding-top: 14px;
+    padding-left: 16px;
+    padding-right: 16px;
   }
 
   .app--compact .settings-page {
-    padding-top: max(20px, env(safe-area-inset-top));
-    padding-bottom: max(32px, env(safe-area-inset-bottom));
-    padding-left: max(16px, env(safe-area-inset-left));
-    padding-right: max(16px, env(safe-area-inset-right));
+    padding-top: 20px;
+    padding-bottom: 32px;
+    padding-left: 16px;
+    padding-right: 16px;
   }
 
   .app--compact .sidebar-toggle,
@@ -3211,8 +3211,8 @@ textarea:disabled {
     /* Tailwind centres the dialog with `translate`, not `transform`. */
     translate: none;
     border-radius: 0;
-    padding-top: calc(env(safe-area-inset-top) + 8px);
-    padding-bottom: calc(env(safe-area-inset-bottom) + 8px);
+    padding-top: 8px;
+    padding-bottom: 8px;
   }
 
   .model-picker-dialog [data-slot='dialog-close'] {
@@ -3328,8 +3328,8 @@ textarea:disabled {
   .app--compact .error-banner {
     align-items: flex-start;
     gap: 8px;
-    padding-left: max(16px, env(safe-area-inset-left));
-    padding-right: max(16px, env(safe-area-inset-right));
+    padding-left: 16px;
+    padding-right: 16px;
   }
 
   .app--compact .notice > span,
