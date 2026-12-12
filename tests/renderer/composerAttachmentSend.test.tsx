@@ -52,8 +52,9 @@ async function selectFiles(files: File[]): Promise<void> {
   Object.defineProperty(input, 'files', { configurable: true, value: files })
   await act(async () => {
     input.dispatchEvent(new Event('change', { bubbles: true }))
-    await new Promise((resolve) => setTimeout(resolve, 10))
   })
+  // FileReader resolves asynchronously; wait for the row instead of racing Enter against it.
+  await vi.waitFor(() => expect(rows()).toHaveLength(files.length), { timeout: 5000 })
 }
 
 async function pressEnter(): Promise<void> {
@@ -140,8 +141,6 @@ describe('Composer attachment submission', () => {
       />,
     )
     await selectFiles([note()])
-    // Wait for the async attachment read to land instead of racing Enter against it.
-    await vi.waitFor(() => expect(rows()).toHaveLength(1))
 
     await pressEnter()
 
@@ -210,8 +209,6 @@ describe('Composer attachment submission', () => {
     )
     type('keep me')
     await selectFiles([note()])
-    // Wait for the async attachment read to land instead of racing Enter against it.
-    await vi.waitFor(() => expect(rows()).toHaveLength(1))
 
     await pressEnter()
 
