@@ -40,7 +40,7 @@ Rust with the Android target, JDK 21, and the Android SDK/NDK:
 ```bash
 docker build -t hermes-iroh-builder container
 mkdir -p .cache/home .cache/cargo .cache/target .cache/gradle
-docker run --rm --entrypoint npm -v "$PWD:/work" -w /work \
+docker run --rm --entrypoint npm --cpus=6 -v "$PWD:/work" -w /work \
   --user "$(id -u):$(id -g)" \
   -e HOME=/work/.cache/home \
   -e CARGO_HOME=/work/.cache/cargo \
