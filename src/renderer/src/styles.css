@@ -652,6 +652,8 @@ textarea:disabled {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  /* Fill the sidebar: a content-height list clips the delete popover to a sliver. */
+  flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
 }
