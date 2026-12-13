@@ -538,6 +538,10 @@ JSON shape stays compatible: an older build can load and rewrite a transcript wi
 the sidecar. The renderer never receives or sends attachment paths; it reads `File` objects and
 the backend validates, persists, and forwards the bytes.
 
+Transcript and index files are written as compact JSON (no indentation), which is the same JSON
+value as the older pretty-printed files: readers are whitespace-insensitive, so an upgrade only
+shrinks the on-disk bytes and an older release still loads a file this build wrote.
+
 The Rust backend resolves the desktop directory explicitly and never uses Tauri's default
 application-data path, which differs on Linux. On Android it resolves the storage root from the
 application's private data directory, without `HOME`, `XDG_CONFIG_HOME`, `APPDATA`, storage

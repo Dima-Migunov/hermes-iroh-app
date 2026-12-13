@@ -187,7 +187,20 @@ impl HistoryStore {
                 };
             }
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                preserve_corrupt_file(&path);
+                if let Err(error) = preserve_corrupt_file(&path) {
+                    return IndexLoadResult {
+                        index: HistoryIndex::default(),
+                        status: LoadStatus::Unreadable,
+                        warning: Some(combine_warning(
+                            warning,
+                            format!(
+                                "Chat history index could not be preserved at {}: {error}. The file was left unchanged and will not be saved over.",
+                                path.display()
+                            ),
+                        )),
+                        dropped_sessions: 0,
+                    };
+                }
                 return IndexLoadResult {
                     index: HistoryIndex::default(),
                     status: LoadStatus::Corrupt,
@@ -220,28 +233,55 @@ impl HistoryStore {
         match parse_index(&raw) {
             Ok((index, dropped)) => {
                 let mut warning = warning;
+                let mut status = LoadStatus::Loaded;
                 if dropped > 0 {
-                    preserve_corrupt_copy(&path);
-                    warning = Some(combine_warning(
-                        warning,
-                        format!(
-                            "The history index contained {dropped} invalid session entr{}; they were ignored. The original file was preserved.",
-                            if dropped == 1 { "y" } else { "ies" }
-                        ),
-                    ));
+                    if let Err(error) = preserve_corrupt_copy(&path) {
+                        // The parsed index stays visible, but the file must not be
+                        // rewritten while its invalid entries have no backup.
+                        status = LoadStatus::Unreadable;
+                        warning = Some(combine_warning(
+                            warning,
+                            format!(
+                                "The history index contained {dropped} invalid session entr{} and could not be preserved at {}: {error}. The file was left unchanged and will not be saved over.",
+                                if dropped == 1 { "y" } else { "ies" },
+                                path.display()
+                            ),
+                        ));
+                    } else {
+                        warning = Some(combine_warning(
+                            warning,
+                            format!(
+                                "The history index contained {dropped} invalid session entr{}; they were ignored. The original file was preserved.",
+                                if dropped == 1 { "y" } else { "ies" }
+                            ),
+                        ));
+                    }
                 }
                 if let Some(privacy) = tighten_private_file(&path) {
                     warning = Some(combine_warning(warning, privacy));
                 }
                 IndexLoadResult {
                     index,
-                    status: LoadStatus::Loaded,
+                    status,
                     warning,
                     dropped_sessions: dropped,
                 }
             }
             Err(error) => {
-                preserve_corrupt_file(&path);
+                if let Err(preserve_error) = preserve_corrupt_file(&path) {
+                    return IndexLoadResult {
+                        index: HistoryIndex::default(),
+                        status: LoadStatus::Unreadable,
+                        warning: Some(combine_warning(
+                            warning,
+                            format!(
+                                "Chat history index was invalid and could not be preserved at {}: {preserve_error}. The file was left unchanged and will not be saved over. ({error})",
+                                path.display()
+                            ),
+                        )),
+                        dropped_sessions: 0,
+                    };
+                }
                 IndexLoadResult {
                     index: HistoryIndex::default(),
                     status: LoadStatus::Corrupt,
@@ -292,7 +332,17 @@ impl HistoryStore {
                 };
             }
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                preserve_corrupt_file(&path);
+                if let Err(preserve_error) = preserve_corrupt_file(&path) {
+                    return SessionLoadResult {
+                        messages: Vec::new(),
+                        status: LoadStatus::Unreadable,
+                        sidecar_status: LoadStatus::Missing,
+                        warning: Some(format!(
+                            "Chat history for a session was not valid UTF-8 and could not be preserved at {}: {preserve_error}. The file was left unchanged and will not be saved over.",
+                            path.display()
+                        )),
+                    };
+                }
                 let sidecar = self.load_attachment_sidecar(session_id);
                 return SessionLoadResult {
                     messages: Vec::new(),
@@ -340,7 +390,17 @@ impl HistoryStore {
                 }
             }
             Err(error) => {
-                preserve_corrupt_file(&path);
+                if let Err(preserve_error) = preserve_corrupt_file(&path) {
+                    return SessionLoadResult {
+                        messages: Vec::new(),
+                        status: LoadStatus::Unreadable,
+                        sidecar_status: LoadStatus::Missing,
+                        warning: Some(format!(
+                            "Chat history for a session was invalid and could not be preserved at {}: {preserve_error}. The file was left unchanged and will not be saved over. ({error})",
+                            path.display()
+                        )),
+                    };
+                }
                 let sidecar = self.load_attachment_sidecar(session_id);
                 SessionLoadResult {
                     messages: Vec::new(),
@@ -398,7 +458,16 @@ impl HistoryStore {
                 };
             }
             Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                preserve_corrupt_file(&path);
+                if let Err(preserve_error) = preserve_corrupt_file(&path) {
+                    return AttachmentSidecarLoadResult {
+                        attachments: BTreeMap::new(),
+                        status: LoadStatus::Unreadable,
+                        warning: Some(format!(
+                            "Attachment metadata at {} could not be preserved: {preserve_error}. The file was left unchanged and will not be saved over.",
+                            path.display()
+                        )),
+                    };
+                }
                 return AttachmentSidecarLoadResult {
                     attachments: BTreeMap::new(),
                     status: LoadStatus::Corrupt,
@@ -429,7 +498,16 @@ impl HistoryStore {
                 }
             }
             _ => {
-                preserve_corrupt_file(&path);
+                if let Err(error) = preserve_corrupt_file(&path) {
+                    return AttachmentSidecarLoadResult {
+                        attachments: BTreeMap::new(),
+                        status: LoadStatus::Unreadable,
+                        warning: Some(format!(
+                            "Attachment metadata at {} could not be preserved: {error}. The file was left unchanged and will not be saved over.",
+                            path.display()
+                        )),
+                    };
+                }
                 AttachmentSidecarLoadResult {
                     attachments: BTreeMap::new(),
                     status: LoadStatus::Corrupt,
@@ -849,24 +927,27 @@ fn read_history_text(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-fn preserve_corrupt_copy(path: &Path) {
-    let suffix = Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "history".to_owned());
-    let target = path.with_file_name(format!("{file_name}.corrupt-{suffix}"));
-    let _ = fs::copy(path, target);
+/// Copies an invalid file aside. A failure means the original stays where it is; the
+/// caller must refuse to reset over it.
+fn preserve_corrupt_copy(path: &Path) -> io::Result<()> {
+    let target = corrupt_target(path);
+    fs::copy(path, target).map(|_| ())
 }
 
-fn preserve_corrupt_file(path: &Path) {
+/// Moves an invalid file aside. A failure leaves the file untouched, so overwriting it
+/// would destroy the only copy.
+fn preserve_corrupt_file(path: &Path) -> io::Result<()> {
+    let target = corrupt_target(path);
+    fs::rename(path, target)
+}
+
+fn corrupt_target(path: &Path) -> PathBuf {
     let suffix = Utc::now().format("%Y%m%d%H%M%S%3f").to_string();
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "history".to_owned());
-    let target = path.with_file_name(format!("{file_name}.corrupt-{suffix}"));
-    let _ = fs::rename(path, target);
+    path.with_file_name(format!("{file_name}.corrupt-{suffix}"))
 }
 
 #[cfg(test)]
@@ -878,11 +959,8 @@ mod tests {
     };
     use serde_json::json;
     use std::fs;
-    use std::path::PathBuf;
 
-    fn temporary_directory() -> PathBuf {
-        tempfile::tempdir().expect("temp dir").keep()
-    }
+    use crate::test_support::temporary_directory;
 
     fn summary(id: &str) -> SessionSummary {
         SessionSummary {

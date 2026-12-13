@@ -151,11 +151,8 @@ pub fn load_identity(data_dir: &Path) -> Result<ClientIdentity, AppError> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
 
-    fn temporary_directory() -> PathBuf {
-        tempfile::tempdir().expect("temp dir").keep()
-    }
+    use crate::test_support::temporary_directory;
 
     #[test]
     fn creates_a_32_byte_key_on_first_launch_with_owner_only_permissions() {

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getVersion } from '@tauri-apps/api/app'
 import type { StoredMessage } from '@shared/protocol'
 import { CommandPalette } from './components/CommandPalette'
+import type { ComposerDraft } from './components/Composer'
+import type { QueuedDraft } from './components/PromptQueue'
 import { ModelPicker } from './components/ModelPicker'
 import { SettingsPage } from './components/SettingsPage'
 import { SessionWorkspace } from './components/SessionWorkspace'
@@ -15,12 +17,19 @@ import { isMobileRuntime } from './runtime'
 import { useChatController } from './useChatController'
 import { useMediaQuery } from './useMediaQuery'
 import { useSidebarState } from './useSidebarState'
+import { promotedWorkspaces } from './workspacePool'
 
 type ActiveView = 'chat' | 'settings'
 type FocusTarget = 'toggle' | 'composer' | 'settings'
 
 const COMPACT_BREAKPOINT = '(max-width: 720px)'
 const NO_MESSAGES: StoredMessage[] = []
+
+/** Composer content kept for a workspace that is not mounted. */
+interface PreservedWorkspace {
+  draft?: ComposerDraft
+  queued?: QueuedDraft[]
+}
 
 export default function App() {
   const chat = useChatController()
@@ -34,23 +43,32 @@ export default function App() {
     openDownload,
     saveDownloadAs,
   } = chat
-  const [visitedSessionIds, setVisitedSessionIds] = useState<string[]>([])
+  const [mountedSessionIds, setMountedSessionIds] = useState<string[]>([])
   const [workingSessionIds, setWorkingSessionIds] = useState<ReadonlySet<string>>(() => new Set())
+  // Latest draft and queue per session, written by the workspace as they change and read
+  // when it remounts. A ref keeps per-keystroke updates from re-rendering the app.
+  const preserved = useRef(new Map<string, PreservedWorkspace>())
 
   useEffect(() => {
     const sessionId = state.activeSessionId
     if (!sessionId) return
-    setVisitedSessionIds((current) =>
-      current.includes(sessionId) ? current : [...current, sessionId],
-    )
+    setMountedSessionIds((current) => {
+      const next = promotedWorkspaces(current, sessionId)
+      return next.length === current.length && next.every((id, index) => id === current[index])
+        ? current
+        : next
+    })
   }, [state.activeSessionId])
 
   useEffect(() => {
     const existing = new Set(state.sessions.map((session) => session.id))
-    setVisitedSessionIds((current) => {
+    setMountedSessionIds((current) => {
       const next = current.filter((id) => existing.has(id))
       return next.length === current.length ? current : next
     })
+    for (const id of preserved.current.keys()) {
+      if (!existing.has(id)) preserved.current.delete(id)
+    }
   }, [state.sessions])
 
   const fileActions = useMemo<FileActions>(
@@ -80,6 +98,16 @@ export default function App() {
     }),
     [cancelDownload, deleteDownload, openDownload, pauseDownload, resumeDownload, saveDownloadAs, startDownload],
   )
+
+  const handleDraftChange = useCallback((sessionId: string, draft: ComposerDraft): void => {
+    const entry = preserved.current.get(sessionId)
+    preserved.current.set(sessionId, { ...entry, draft })
+  }, [])
+
+  const handleQueueChange = useCallback((sessionId: string, queued: QueuedDraft[]): void => {
+    const entry = preserved.current.get(sessionId)
+    preserved.current.set(sessionId, { ...entry, queued })
+  }, [])
 
   const handleWorkingChange = useCallback((sessionId: string, working: boolean): void => {
     setWorkingSessionIds((current) => {
@@ -112,7 +140,7 @@ export default function App() {
   const wasExpandedRef = useRef(sidebar.expanded)
 
   const existingSessionIds = new Set(state.sessions.map((session) => session.id))
-  const workspaceIds = visitedSessionIds.filter((id) => existingSessionIds.has(id))
+  const workspaceIds = mountedSessionIds.filter((id) => existingSessionIds.has(id))
   if (
     state.activeSessionId &&
     existingSessionIds.has(state.activeSessionId) &&
@@ -307,13 +335,16 @@ export default function App() {
             history={state.transcripts[sessionId] ?? NO_MESSAGES}
             inputRef={sessionId === state.activeSessionId ? composerInputRef : undefined}
             onWorkingChange={handleWorkingChange}
-            onPromptSend={chat.trackPromptSend}
             downloads={state.downloads}
             fileActions={fileActions}
             onCopy={chat.copyText}
             modelCatalog={state.modelCatalogs[sessionId]}
             modelUnsupported={state.modelCatalogUnsupported[sessionId]}
             onOpenModelPicker={chat.openModelPicker}
+            draft={preserved.current.get(sessionId)?.draft}
+            queued={preserved.current.get(sessionId)?.queued}
+            onDraftChange={handleDraftChange}
+            onQueueChange={handleQueueChange}
           />
         ))}
 

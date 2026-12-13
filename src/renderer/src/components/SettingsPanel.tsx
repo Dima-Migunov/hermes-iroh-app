@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { ClientConfig } from '@shared/protocol'
 import { CopyButton } from './CopyButton'
+import { messageOf } from '../errors'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -11,10 +12,6 @@ interface SettingsPanelProps {
   config: ClientConfig | null
   onSaveConnect: (config: ClientConfig) => Promise<ClientConfig>
   onCopy: (text: string) => Promise<void>
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
 }
 
 export function SettingsPanel({
@@ -48,7 +45,7 @@ export function SettingsPanel({
         relayUrl: relayUrl.trim() ? relayUrl.trim() : null,
       })
     } catch (saveError) {
-      setError(errorMessage(saveError))
+      setError(messageOf(saveError))
     } finally {
       setSaving(false)
     }

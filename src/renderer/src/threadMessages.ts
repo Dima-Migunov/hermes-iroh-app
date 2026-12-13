@@ -16,7 +16,9 @@ import {
   isValidAttachmentMime,
   isValidAttachmentSize,
   isValidTotalAttachmentSize,
+  readAttachmentFields,
 } from './attachments'
+import { isRecord } from './errors'
 
 const convertedMessages = new WeakMap<ThreadMessageLike, StoredMessage>()
 
@@ -57,10 +59,6 @@ function storedFiles(value: unknown): StoredFileRef[] {
   return files
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function storedAttachments(value: unknown): StoredAttachment[] {
   if (!Array.isArray(value)) return []
   const attachments: StoredAttachment[] = []
@@ -69,23 +67,17 @@ function storedAttachments(value: unknown): StoredAttachment[] {
 
   for (const item of value) {
     if (!isRecord(item)) continue
-    const { id, kind, name, mime, size } = item
-    if (typeof id !== 'string' || !isValidAttachmentId(id) || ids.has(id)) continue
-    if (kind !== 'image' && kind !== 'file') continue
-    if (typeof name !== 'string' || !isSafeAttachmentName(name)) continue
-    if (typeof mime !== 'string' || !isValidAttachmentMime(mime)) continue
-    if (typeof size !== 'number' || !Number.isSafeInteger(size) || !isValidAttachmentSize(size)) {
-      continue
-    }
-    const nextTotal = total + size
+    const fields = readAttachmentFields(item)
+    if (!fields || ids.has(fields.id)) continue
+    const nextTotal = total + fields.size
     if (
       !isValidAttachmentCount(attachments.length + 1) ||
       !isValidTotalAttachmentSize(nextTotal)
     ) {
       continue
     }
-    attachments.push({ id, kind, name, mime, size })
-    ids.add(id)
+    attachments.push(fields)
+    ids.add(fields.id)
     total = nextTotal
   }
 
@@ -289,6 +281,7 @@ function responseMetadata(value: Record<string, unknown> | undefined): ResponseM
   }
   const metadata = { ...value }
   delete metadata.hermesAttachments
+  delete metadata.hermesFiles
   return metadata as unknown as ResponseMetadata
 }
 

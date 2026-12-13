@@ -58,9 +58,7 @@ pub fn acquire(data_dir: &Path) -> Result<InstanceLock, AppError> {
 mod tests {
     use super::*;
 
-    fn temporary_directory() -> PathBuf {
-        tempfile::tempdir().expect("temp dir").keep()
-    }
+    use crate::test_support::temporary_directory;
 
     #[test]
     fn a_second_instance_cannot_take_the_lock() {

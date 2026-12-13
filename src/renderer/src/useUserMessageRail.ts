@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import type { StoredMessage } from '@shared/protocol'
 import { answerMessageSummary } from './answerMessage'
 import type { RailMarker } from './components/UserMessageRail'
+import { previewText } from './state/chatReducer'
 import {
   MESSAGE_TOP_INSET_PX,
   markerTopsForDestinations,
@@ -14,7 +15,6 @@ const MAX_SCROLLBAR_WIDTH_PX = 24
 // Overlay scrollbars report zero width, so reserve a fixed clearance to keep the
 // marker buttons out of the scrollbar hit area.
 const MIN_RAIL_RIGHT_PX = 16
-const PREVIEW_MAX_LENGTH = 80
 
 interface MeasuredRail {
   sessionId: string | null
@@ -27,12 +27,6 @@ interface UserMessageRailState {
   markers: RailMarker[]
   railRight: number
   railHeight: number
-}
-
-function previewOf(content: string): string {
-  const collapsed = content.replace(/\s+/g, ' ').trim()
-  if (collapsed.length <= PREVIEW_MAX_LENGTH) return collapsed
-  return `${collapsed.slice(0, PREVIEW_MAX_LENGTH).trimEnd()}…`
 }
 
 function emptyRail(sessionId: string | null): MeasuredRail {
@@ -52,7 +46,20 @@ export function useUserMessageRail(
 ): UserMessageRailState {
   const [state, setState] = useState<MeasuredRail>(() => emptyRail(null))
   const frameRef = useRef<number | null>(null)
-  const hasUserMessages = messages.some((message) => message.role === 'user')
+  const userMessagesRef = useRef<StoredMessage[]>([])
+  // Assistant deltas rebuild the transcript array but leave user messages identical by
+  // reference, so keep the previous list while it is unchanged: the rail only depends on
+  // the user messages, not on the streamed answer.
+  const userMessages = useMemo(() => {
+    const next = messages.filter((message) => message.role === 'user')
+    const previous = userMessagesRef.current
+    const unchanged =
+      previous.length === next.length && previous.every((message, index) => message === next[index])
+    if (unchanged) return previous
+    userMessagesRef.current = next
+    return next
+  }, [messages])
+  const hasUserMessages = userMessages.length > 0
 
   const measure = useCallback((): void => {
     const container = containerRef.current
@@ -64,7 +71,6 @@ export function useUserMessageRail(
 
     const viewportHeight = container.clientHeight
     const maxScroll = Math.max(0, container.scrollHeight - viewportHeight)
-    const userMessages = messages.filter((message) => message.role === 'user')
     if (userMessages.length === 0 || maxScroll <= 0 || viewportHeight <= 0) {
       setState(emptyRail(sessionId))
       return
@@ -87,7 +93,7 @@ export function useUserMessageRail(
       markers.push({
         id: message.id,
         ordinal: index + 1,
-        preview: previewOf(displayContent),
+        preview: previewText(displayContent),
         text: displayContent.trim(),
         top: 0,
       })
@@ -109,7 +115,7 @@ export function useUserMessageRail(
       railRight: Math.max(scrollbarWidth + RAIL_GAP_PX, MIN_RAIL_RIGHT_PX),
       railHeight: viewportHeight,
     })
-  }, [containerRef, contentRef, messages, sessionId])
+  }, [containerRef, contentRef, userMessages, sessionId])
 
   const scheduleMeasure = useCallback((): void => {
     if (frameRef.current !== null) return

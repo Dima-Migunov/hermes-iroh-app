@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -17,7 +18,7 @@ import { createChatModelAdapter } from '../chatModelAdapter'
 import { createGenerativeToolkit } from '../generativeUi'
 import { isCancelKey } from '../composer'
 import { fromThreadMessages, toThreadMessages } from '../threadMessages'
-import { Composer } from './Composer'
+import { Composer, type ComposerDraft } from './Composer'
 import { PromptQueue, type QueuedDraft } from './PromptQueue'
 import { Transcript } from './Transcript'
 import { Button } from '@/components/ui/button'
@@ -29,13 +30,17 @@ interface SessionWorkspaceProps {
   history: StoredMessage[]
   inputRef?: RefObject<HTMLTextAreaElement | null>
   onWorkingChange: (sessionId: string, working: boolean) => void
-  onPromptSend?: (sessionId: string, text: string) => void
   downloads?: DownloadMap
   fileActions?: FileActions
   onCopy: (text: string) => Promise<void>
   modelCatalog?: ModelCatalog
   modelUnsupported?: boolean
   onOpenModelPicker?: (sessionId: string) => void
+  /** Draft and queue preserved while this workspace was released. */
+  draft?: ComposerDraft
+  queued?: QueuedDraft[]
+  onDraftChange?: (sessionId: string, draft: ComposerDraft) => void
+  onQueueChange?: (sessionId: string, queued: QueuedDraft[]) => void
 }
 
 export const MAX_QUEUED_DRAFTS = 8
@@ -74,20 +79,25 @@ function draftContent(text: string, attachments: PendingAttachment[]) {
   ]
 }
 
-export function SessionWorkspace({
+// Memoized so a parent re-render (for example a sidebar preview update) does not
+// re-render a mounted workspace whose props are unchanged.
+export const SessionWorkspace = memo(function SessionWorkspace({
   sessionId,
   active,
   connection,
   history,
   inputRef,
   onWorkingChange,
-  onPromptSend,
   downloads,
   fileActions,
   onCopy,
   modelCatalog,
   modelUnsupported,
   onOpenModelPicker,
+  draft,
+  queued: restoredQueued,
+  onDraftChange,
+  onQueueChange,
 }: SessionWorkspaceProps) {
   const pendingUiRef = useRef(new Map<string, { requestId: string; runId: string }>())
   const [pendingUiIds, setPendingUiIds] = useState<ReadonlySet<string>>(() => new Set())
@@ -158,15 +168,16 @@ export function SessionWorkspace({
   const threadState = useSyncExternalStore(runtime.thread.subscribe, runtime.thread.getState)
   const messages = useMemo(() => fromThreadMessages(threadState.messages), [threadState.messages])
   const generating = threadState.isRunning
-  const [queued, setQueued] = useState<QueuedDraft[]>([])
-  const queuedRef = useRef<QueuedDraft[]>([])
+  const [queued, setQueued] = useState<QueuedDraft[]>(() => restoredQueued ?? [])
+  const queuedRef = useRef<QueuedDraft[]>(queued)
   const updateQueued = useCallback(
     (updater: (current: QueuedDraft[]) => QueuedDraft[]) => {
       const next = updater(queuedRef.current)
       queuedRef.current = next
       setQueued(next)
+      onQueueChange?.(sessionId, next)
     },
-    [],
+    [onQueueChange, sessionId],
   )
 
   const latestMetadata = useMemo(() => {
@@ -224,7 +235,6 @@ export function SessionWorkspace({
 
   const startDraft = useCallback(
     (text: string, attachments: PendingAttachment[]): boolean => {
-      onPromptSend?.(sessionId, text)
       runtime.thread.append({
         role: 'user',
         content: draftContent(text, attachments),
@@ -237,7 +247,7 @@ export function SessionWorkspace({
       void Promise.resolve(runtime.thread.startRun({ parentId })).catch(() => {})
       return true
     },
-    [onPromptSend, runtime, sessionId],
+    [runtime, sessionId],
   )
 
   const sendMessage = useCallback(
@@ -258,8 +268,14 @@ export function SessionWorkspace({
   )
 
   const drainedIdRef = useRef<string | null>(null)
+  // A queue restored on remount must not send itself: drain only after a run of this
+  // workspace finished, which is the same moment the queue was filled.
+  const ranSinceMount = useRef(false)
   useEffect(() => {
-    if (generating || queued.length === 0) return
+    if (generating) ranSinceMount.current = true
+  }, [generating])
+  useEffect(() => {
+    if (generating || queued.length === 0 || !ranSinceMount.current) return
     if (runtime.thread.getState().isRunning) return
     const next = queued[0]
     if (!next || drainedIdRef.current === next.id) return
@@ -346,8 +362,10 @@ export function SessionWorkspace({
           inputId={active ? 'composer-input' : `composer-input-${sessionId}`}
           draftFill={draftFill}
           promptHistory={bridge.promptHistory}
+          initialDraft={draft}
+          onDraftChange={(next) => onDraftChange?.(sessionId, next)}
         />
       </div>
     </AssistantRuntimeProvider>
   )
-}
+})

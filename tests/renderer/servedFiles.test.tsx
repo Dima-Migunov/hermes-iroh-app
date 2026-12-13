@@ -5,10 +5,8 @@ import { createRoot, type Root } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { DownloadState, StoredFileRef, StoredMessage, ToolCall } from '@shared/protocol'
-import {
-  MessageItem,
-  clearDownloadPreviewCache,
-} from '@renderer/components/MessageItem'
+import { MessageItem } from '@renderer/components/MessageItem'
+import { clearDownloadPreviewCache } from '@renderer/previewCache'
 import {
   PREVIEW_MAX_BYTES,
   previewMime,

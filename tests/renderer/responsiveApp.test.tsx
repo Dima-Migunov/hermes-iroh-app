@@ -935,8 +935,8 @@ describe('responsive app state', () => {
     expect(element.querySelector('button[aria-label="Stop"]')).not.toBeNull()
     expect(element.querySelector('.sidebar-status-label')?.textContent).toBe('Connecting…')
     expect(api.getActiveSession).toHaveBeenCalledTimes(1)
-    // One preview subscription; the runtime adapter adds its own per session.
-    expect(api.onPromptEvent).toHaveBeenCalledTimes(2)
+    // Only the runtime adapter subscribes; the app reducer no longer tracks previews.
+    expect(api.onPromptEvent).toHaveBeenCalledTimes(1)
 
     await act(async () => resize(721))
 
@@ -947,7 +947,7 @@ describe('responsive app state', () => {
     expect(element.querySelector('button[aria-label="Stop"]')).not.toBeNull()
     expect(element.querySelector('.sidebar-status-label')?.textContent).toBe('Connecting…')
     expect(api.getActiveSession).toHaveBeenCalledTimes(1)
-    expect(api.onPromptEvent).toHaveBeenCalledTimes(2)
+    expect(api.onPromptEvent).toHaveBeenCalledTimes(1)
   })
 
   it('keeps a streaming session alive while another session is active', async () => {

@@ -72,6 +72,34 @@ async function collect(
 }
 
 describe('createChatModelAdapter', () => {
+  it('finishes a run when animation frames never fire', async () => {
+    vi.useFakeTimers()
+    try {
+      const raf = vi.fn(() => 1)
+      vi.stubGlobal('requestAnimationFrame', raf)
+      const bridge = fakeBridge()
+      bridge.sendPrompt.mockResolvedValue({ requestId: 'request-1' })
+      const adapter = createChatModelAdapter(bridge.api, 'session-a')
+
+      const updates = collect(adapter.run(runOptions()))
+      bridge.emit({ requestId: 'request-1', type: 'start', sessionId: 'session-a' })
+      bridge.emit({ requestId: 'request-1', type: 'delta', content: 'still here' })
+      bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
+
+      // The frame callback never runs; the fallback timer must release the stream.
+      await vi.advanceTimersByTimeAsync(500)
+
+      expect(raf).toHaveBeenCalled()
+      expect((await updates).at(-1)).toEqual({
+        content: [{ type: 'text', text: 'still here' }],
+        status: { type: 'complete', reason: 'stop' },
+      })
+    } finally {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('subscribes before send and yields cumulative text through done', async () => {
     const bridge = fakeBridge()
     const submission = deferred<{ requestId: string }>()
@@ -92,9 +120,9 @@ describe('createChatModelAdapter', () => {
     for await (const update of stream) updates.push(update)
 
     expect(bridge.sendPrompt).toHaveBeenCalledWith({ sessionId: 'session-a', text: 'hello' })
+    // Two deltas queued before the first paint collapse into one update.
     expect(updates).toEqual([
       { content: [], status: { type: 'running' } },
-      { content: [{ type: 'text', text: 'hel' }], status: { type: 'running' } },
       { content: [{ type: 'text', text: 'hello' }], status: { type: 'running' } },
       {
         content: [{ type: 'text', text: 'hello' }],

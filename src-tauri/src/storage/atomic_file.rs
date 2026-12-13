@@ -73,11 +73,8 @@ pub fn sync_parent_dir(directory: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::path::PathBuf;
 
-    fn temporary_directory() -> PathBuf {
-        tempfile::tempdir().expect("temp dir").keep()
-    }
+    use crate::test_support::temporary_directory;
 
     #[test]
     fn writes_a_file_and_creates_parent_directories() {

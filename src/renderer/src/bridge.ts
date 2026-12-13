@@ -17,12 +17,11 @@ import type {
 } from '@shared/protocol'
 import {
   isValidAttachmentCount,
-  isValidAttachmentSize,
   isValidTotalAttachmentSize,
   isValidAttachmentId,
-  isSafeAttachmentName,
-  isValidAttachmentMime,
+  readAttachmentFields,
 } from './attachments'
+import { isRecord, toError } from './errors'
 
 const EVENTS = {
   promptEvent: 'prompt:event',
@@ -32,10 +31,6 @@ const EVENTS = {
   updaterState: 'updater:state',
   downloadState: 'download:state',
 } as const
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
 
 function requireString(value: unknown, name: string): string {
   if (typeof value !== 'string') {
@@ -97,43 +92,22 @@ function requireAttachments(value: unknown): AttachmentPayload[] {
       throw new TypeError(`prompt.attachments[${index}] must be an object.`)
     }
 
-    const id = requireNonEmptyString(entry.id, `prompt.attachments[${index}].id`)
-    if (!isValidAttachmentId(id) || ids.has(id)) {
+    const fields = readAttachmentFields(entry)
+    if (!fields) {
+      throw new TypeError(`prompt.attachments[${index}] is invalid.`)
+    }
+    if (ids.has(fields.id)) {
       throw new TypeError(`prompt.attachments[${index}].id is invalid or duplicated.`)
     }
-    ids.add(id)
-
-    const kind = entry.kind
-    if (kind !== 'image' && kind !== 'file') {
-      throw new TypeError(`prompt.attachments[${index}].kind is invalid.`)
-    }
-
-    const name = requireString(entry.name, `prompt.attachments[${index}].name`)
-    if (!isSafeAttachmentName(name)) {
-      throw new TypeError(`prompt.attachments[${index}].name is invalid.`)
-    }
-
-    const mime = requireString(entry.mime, `prompt.attachments[${index}].mime`)
-    if (!isValidAttachmentMime(mime)) {
-      throw new TypeError(`prompt.attachments[${index}].mime is invalid.`)
-    }
-
-    const size = entry.size
-    if (
-      typeof size !== 'number' ||
-      !Number.isSafeInteger(size) ||
-      !isValidAttachmentSize(size)
-    ) {
-      throw new TypeError(`prompt.attachments[${index}].size is invalid.`)
-    }
+    ids.add(fields.id)
 
     const data = requireString(entry.data, `prompt.attachments[${index}].data`)
-    totalSize += size
+    totalSize += fields.size
     if (!isValidTotalAttachmentSize(totalSize)) {
       throw new TypeError('prompt.attachments exceeds the total size limit.')
     }
 
-    return { id, kind, name, mime, size, data }
+    return { ...fields, data }
   })
 }
 
@@ -230,19 +204,6 @@ function requirePromptResponse(value: unknown): PromptResponse {
     throw new TypeError('ui response.payload exceeds the 256 KiB limit.')
   }
   return response
-}
-
-function toError(error: unknown): Error {
-  if (error instanceof Error) return new Error(error.message)
-  if (typeof error === 'string') return new Error(error)
-  if (isRecord(error) && typeof error.message === 'string') {
-    const converted = new Error(error.message)
-    if (typeof error.code === 'string') {
-      Object.assign(converted, { code: error.code })
-    }
-    return converted
-  }
-  return new Error('An unexpected error occurred.')
 }
 
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {

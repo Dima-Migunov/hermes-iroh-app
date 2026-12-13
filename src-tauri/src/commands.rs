@@ -770,14 +770,22 @@ pub async fn downloads_list(
     Ok(state.downloads.list())
 }
 
+/// Shared prologue of every download command that targets one file.
+fn download_file_id(
+    window: &WebviewWindow,
+    payload: DownloadTargetPayload,
+) -> Result<String, AppError> {
+    ensure_main_window(window)?;
+    parse_file_id(payload)
+}
+
 #[tauri::command]
 pub async fn download_start(
     window: WebviewWindow,
     state: State<'_, AppState>,
     payload: DownloadTargetPayload,
 ) -> Result<DownloadState, AppError> {
-    ensure_main_window(&window)?;
-    let file_id = parse_file_id(payload)?;
+    let file_id = download_file_id(&window, payload)?;
     state.downloads.start(&file_id)
 }
 
@@ -787,8 +795,7 @@ pub async fn download_pause(
     state: State<'_, AppState>,
     payload: DownloadTargetPayload,
 ) -> Result<DownloadState, AppError> {
-    ensure_main_window(&window)?;
-    let file_id = parse_file_id(payload)?;
+    let file_id = download_file_id(&window, payload)?;
     state.downloads.pause(&file_id)
 }
 
@@ -798,8 +805,7 @@ pub async fn download_resume(
     state: State<'_, AppState>,
     payload: DownloadTargetPayload,
 ) -> Result<DownloadState, AppError> {
-    ensure_main_window(&window)?;
-    let file_id = parse_file_id(payload)?;
+    let file_id = download_file_id(&window, payload)?;
     state.downloads.resume(&file_id)
 }
 
@@ -809,8 +815,7 @@ pub async fn download_cancel(
     state: State<'_, AppState>,
     payload: DownloadTargetPayload,
 ) -> Result<DownloadState, AppError> {
-    ensure_main_window(&window)?;
-    let file_id = parse_file_id(payload)?;
+    let file_id = download_file_id(&window, payload)?;
     state.downloads.cancel(&file_id)
 }
 
@@ -820,8 +825,7 @@ pub async fn download_delete(
     state: State<'_, AppState>,
     payload: DownloadTargetPayload,
 ) -> Result<DownloadState, AppError> {
-    ensure_main_window(&window)?;
-    let file_id = parse_file_id(payload)?;
+    let file_id = download_file_id(&window, payload)?;
     state.downloads.delete(&file_id)
 }
 
@@ -831,8 +835,7 @@ pub async fn download_open(
     state: State<'_, AppState>,
     payload: DownloadTargetPayload,
 ) -> Result<(), AppError> {
-    ensure_main_window(&window)?;
-    let file_id = parse_file_id(payload)?;
+    let file_id = download_file_id(&window, payload)?;
     let (path, mime, name) = state.downloads.completed_file(&file_id)?;
     let executable = crate::downloads::is_executable_download(&path, &mime, &name);
     let choice = state
@@ -908,8 +911,7 @@ pub async fn download_save_as(
     state: State<'_, AppState>,
     payload: DownloadTargetPayload,
 ) -> Result<bool, AppError> {
-    ensure_main_window(&window)?;
-    let file_id = parse_file_id(payload)?;
+    let file_id = download_file_id(&window, payload)?;
     let path = state.downloads.completed_path(&file_id)?;
     let name = path
         .file_name()
@@ -939,8 +941,7 @@ pub async fn download_preview(
     state: State<'_, AppState>,
     payload: DownloadTargetPayload,
 ) -> Result<String, AppError> {
-    ensure_main_window(&window)?;
-    let file_id = parse_file_id(payload)?;
+    let file_id = download_file_id(&window, payload)?;
     let _slot = PREVIEW_SLOT
         .acquire()
         .await

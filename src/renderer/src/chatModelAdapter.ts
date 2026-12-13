@@ -68,6 +68,31 @@ function waitForRetry(signal: AbortSignal): Promise<boolean> {
   })
 }
 
+// A hidden or throttled window may not get animation frames; streaming must not stall.
+const FRAME_FALLBACK_MS = 100
+
+/**
+ * Resolves on the next animation frame, so streamed content is published at most once
+ * per paint instead of once per token frame.
+ */
+function nextFrame(): Promise<void> {
+  if (typeof requestAnimationFrame !== 'function') return Promise.resolve()
+  if (typeof document !== 'undefined' && document.hidden) {
+    return new Promise((resolve) => setTimeout(resolve, 0))
+  }
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(finish, FRAME_FALLBACK_MS)
+    requestAnimationFrame(finish)
+  })
+}
+
 export function createChatModelAdapter(
   api: PromptBridge,
   sessionId: string,
@@ -252,6 +277,15 @@ export function createChatModelAdapter(
               break
             case 'delta':
               content += event.content
+              // Publish at most once per frame: fold in every delta already queued for
+              // this run, then let the paint decide. Order is preserved because only
+              // adjacent delta events are folded.
+              for (let queued = queue[0]; ; queued = queue[0]) {
+                if (!queued || typeof queued === 'symbol' || queued.type !== 'delta') break
+                queue.shift()
+                content += queued.content
+              }
+              await nextFrame()
               yield {
                 content: buildAssistantContent(content, toolCalls, runId),
                 status: waitingOnUi ? WAITING_ON_UI : RUNNING,

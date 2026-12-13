@@ -19,8 +19,13 @@ export function isValidTotalAttachmentSize(total: number): boolean {
   return Number.isSafeInteger(total) && total >= 0 && total <= MAX_TOTAL_ATTACHMENT_BYTES
 }
 
+// Built once: this runs on every attachment field the bridge validates.
+const ATTACHMENT_ID_PATTERN = new RegExp(
+  `^[A-Za-z0-9_-]{1,${MAX_ATTACHMENT_ID_LENGTH}}$`,
+)
+
 export function isValidAttachmentId(id: string): boolean {
-  return new RegExp(`^[A-Za-z0-9_-]{1,${MAX_ATTACHMENT_ID_LENGTH}}$`).test(id)
+  return ATTACHMENT_ID_PATTERN.test(id)
 }
 
 export function isSafeAttachmentName(name: string): boolean {
@@ -55,6 +60,29 @@ export interface PendingAttachment extends AttachmentPayload {
   previewUrl?: string
   /** Local identity used to ignore the same file added twice. */
   sourceKey?: string
+}
+
+/** The scalar fields a prompt payload and a stored attachment share. */
+export interface AttachmentFields {
+  id: string
+  kind: AttachmentKind
+  name: string
+  mime: string
+  size: number
+}
+
+/**
+ * Validates the scalar attachment fields once for both a renderer payload (which throws)
+ * and a stored attachment (which is skipped). `null` means at least one field is invalid.
+ */
+export function readAttachmentFields(entry: Record<string, unknown>): AttachmentFields | null {
+  const { id, kind, name, mime, size } = entry
+  if (typeof id !== 'string' || !isValidAttachmentId(id)) return null
+  if (kind !== 'image' && kind !== 'file') return null
+  if (typeof name !== 'string' || !isSafeAttachmentName(name)) return null
+  if (typeof mime !== 'string' || !isValidAttachmentMime(mime)) return null
+  if (typeof size !== 'number' || !isValidAttachmentSize(size)) return null
+  return { id, kind, name, mime, size }
 }
 
 /** Stable identity for one local file, including duplicates from two clipboard lists. */

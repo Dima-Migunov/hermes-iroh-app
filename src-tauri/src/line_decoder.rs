@@ -7,6 +7,8 @@ pub struct LineDecoder {
     /// Offset already scanned for a newline, so a long line is not rescanned per chunk.
     scanned: usize,
     max_line_bytes: usize,
+    #[cfg(test)]
+    scanned_bytes: usize,
 }
 
 impl LineDecoder {
@@ -19,11 +21,17 @@ impl LineDecoder {
             pending: Vec::new(),
             scanned: 0,
             max_line_bytes,
+            #[cfg(test)]
+            scanned_bytes: 0,
         }
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, AppError> {
         self.pending.extend_from_slice(chunk);
+        #[cfg(test)]
+        {
+            self.scanned_bytes += self.pending.len() - self.scanned;
+        }
 
         let mut lines = Vec::new();
         let mut start = 0usize;
@@ -43,10 +51,10 @@ impl LineDecoder {
 
         if start > 0 {
             self.pending.drain(..start);
-            self.scanned = 0;
-        } else {
-            self.scanned = self.pending.len();
         }
+        // Everything still buffered was already scanned; keep that offset so a partial
+        // line is not rescanned from byte 0 on the next chunk.
+        self.scanned = self.pending.len();
 
         if self.pending.len() > self.max_line_bytes {
             return Err(self.line_too_long());
@@ -86,6 +94,12 @@ impl LineDecoder {
             "A response line exceeded the {}-byte limit.",
             self.max_line_bytes
         ))
+    }
+
+    /// Test instrumentation: bytes examined for a newline across every `push`.
+    #[cfg(test)]
+    pub fn scanned_bytes(&self) -> usize {
+        self.scanned_bytes
     }
 }
 
@@ -202,5 +216,46 @@ mod tests {
         }
 
         assert_eq!(lines, vec![r#"{"type":"start"}"#, r#"{"type":"done"}"#]);
+    }
+
+    /// Measurement harness: one 1 MiB line arriving in 64 KiB reads, with a complete
+    /// frame in the first read so the buffer is drained mid-line.
+    #[test]
+    fn measures_one_mib_line_split_across_64_kib_reads() {
+        const CHUNK: usize = 64 * 1024;
+        let mut decoder = LineDecoder::with_max_line_bytes(2 * 1024 * 1024);
+
+        let mut first = b"{\"type\":\"delta\"}\n".to_vec();
+        first.resize(CHUNK, b'a');
+        assert_eq!(decoder.push(&first).expect("frame").len(), 1);
+
+        let line_bytes = 1024 * 1024;
+        let mut written = CHUNK;
+        while written < line_bytes {
+            assert!(decoder.push(&vec![b'a'; CHUNK]).expect("chunk").is_empty());
+            written += CHUNK;
+        }
+        let mut tail = vec![b'b'; 8];
+        tail.push(b'\n');
+        assert_eq!(decoder.push(&tail).expect("complete").len(), 1);
+
+        println!(
+            "line_decoder::push bytes scanned for a 1 MiB line in 64 KiB reads: {}",
+            decoder.scanned_bytes()
+        );
+        // One pass over the line plus the two short reads, no rescan of the buffered tail.
+        assert_eq!(decoder.scanned_bytes(), line_bytes + 9);
+    }
+
+    #[test]
+    fn keeps_the_scanned_offset_after_draining_a_complete_line() {
+        let mut decoder = LineDecoder::new();
+        assert_eq!(decoder.push(b"{}\nabc").expect("frame"), vec!["{}"]);
+        let after_first = decoder.scanned_bytes();
+
+        assert_eq!(decoder.push(b"def\n").expect("rest"), vec!["abcdef"]);
+
+        // Only "def\n" is examined; the buffered "abc" is not rescanned.
+        assert_eq!(decoder.scanned_bytes() - after_first, 4);
     }
 }

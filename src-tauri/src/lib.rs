@@ -14,6 +14,9 @@ pub mod storage;
 pub mod targets;
 pub mod updater;
 
+#[cfg(test)]
+mod test_support;
+
 #[cfg(desktop)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};

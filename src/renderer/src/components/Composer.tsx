@@ -32,6 +32,12 @@ function carriesFiles(event: DragEvent<HTMLFormElement>): boolean {
   return event.dataTransfer.types.includes('Files')
 }
 
+/** Unsent composer content, preserved when a workspace is released. */
+export interface ComposerDraft {
+  text: string
+  attachments: PendingAttachment[]
+}
+
 const ATTACHMENTS_UNSUPPORTED =
   'Update the Hermes Iroh-channel server to a version that supports attachments.'
 
@@ -53,6 +59,8 @@ interface ComposerProps {
   inputId?: string
   draftFill?: { text: string; nonce: number } | null
   promptHistory?: IpcApi['promptHistory']
+  initialDraft?: ComposerDraft
+  onDraftChange?: (draft: ComposerDraft) => void
 }
 
 export function Composer({
@@ -73,10 +81,14 @@ export function Composer({
   inputId = 'composer-input',
   draftFill,
   promptHistory,
+  initialDraft,
+  onDraftChange,
 }: ComposerProps) {
-  const [text, setText] = useState('')
+  const [text, setText] = useState(() => initialDraft?.text ?? '')
   const [submitting, setSubmitting] = useState(false)
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([])
+  const [attachments, setAttachments] = useState<PendingAttachment[]>(
+    () => initialDraft?.attachments ?? [],
+  )
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const [dragging, setDragging] = useState(false)
   const [commands, setCommands] = useState<SlashCommand[] | null>(null)
@@ -135,6 +147,11 @@ export function Composer({
     resetHistory()
     setText(draftFill.text)
   }, [draftFill])
+
+  // The owner keeps the latest draft so a released workspace can restore it.
+  useEffect(() => {
+    onDraftChange?.({ text, attachments })
+  }, [attachments, onDraftChange, text])
 
   const commandQuery = slashCommandQuery(text)
   const commandMatches =

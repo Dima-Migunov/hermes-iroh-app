@@ -181,11 +181,12 @@ afterEach(async () => {
 })
 
 describe('useChatController bootstrap', () => {
-  it('subscribes to prompt events once for sidebar previews only', async () => {
+  it('leaves prompt events to the runtime adapter', async () => {
     await mount()
 
-    expect(api.onPromptEvent).toHaveBeenCalledTimes(1)
-    // Previews never add runtime transcripts of their own.
+    // Sidebar previews have no rendering consumer, so the app reducer no longer
+    // subscribes to the stream and never re-renders per delta.
+    expect(api.onPromptEvent).not.toHaveBeenCalled()
     expect(Object.keys(controller.state.transcripts)).toEqual(['session-a'])
   })
 
@@ -638,6 +639,34 @@ describe('useChatController session mutations', () => {
 })
 
 describe('useChatController model picker', () => {
+  it('forgets an in-flight catalog request when its session is deleted', async () => {
+    // The prefetch for session-a never resolves, so its request is still tracked.
+    api.modelsCatalog.mockImplementationOnce(() => new Promise<ModelCatalog>(() => undefined))
+    await mount()
+    expect(api.modelsCatalog.mock.calls.filter(([id]) => id === 'session-a')).toHaveLength(1)
+
+    api.deleteSession.mockResolvedValue({
+      sessions: [sessionB],
+      activeSession: snapshotOf(sessionB),
+      agentSessionDeleted: true,
+    })
+    await act(async () => {
+      await controller.deleteSession('session-a')
+    })
+    await flush()
+
+    // The id comes back as a fresh session. It must start its own catalog read instead
+    // of joining the request the deleted session left behind.
+    api.createSession.mockResolvedValue(sessionA)
+    await act(async () => {
+      await controller.createSession()
+    })
+    await flush()
+
+    expect(api.modelsCatalog.mock.calls.filter(([id]) => id === 'session-a')).toHaveLength(2)
+    expect(controller.state.modelCatalogs['session-a']).toEqual(catalogA)
+  })
+
   it('starts the catalog read as soon as the active session resolves', async () => {
     const bootstrap = deferred<SessionSnapshot>()
     api.getActiveSession.mockReturnValue(bootstrap.promise)

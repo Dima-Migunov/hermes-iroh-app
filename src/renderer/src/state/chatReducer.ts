@@ -42,9 +42,6 @@ export interface ChatState {
   sessionRevision: number
   transcripts: Record<string, StoredMessage[]>
   transcriptOrder: string[]
-  sessionPreviews: Record<string, string>
-  inFlightPreviews: Record<string, string>
-  previewRequestSession: Record<string, string>
   activeRequestId: string | null
   activeRequestSessionId: string | null
   activeAssistantId: string | null
@@ -71,9 +68,6 @@ export const initialChatState: ChatState = {
   sessionRevision: 0,
   transcripts: {},
   transcriptOrder: [],
-  sessionPreviews: {},
-  inFlightPreviews: {},
-  previewRequestSession: {},
   activeRequestId: null,
   activeRequestSessionId: null,
   activeAssistantId: null,
@@ -173,8 +167,6 @@ export type ChatAction =
   | { type: 'error/dismiss' }
   | { type: 'notice/add'; notice: AppNotice }
   | { type: 'notice/dismiss'; id: string }
-  | { type: 'preview/sent'; sessionId: string; text: string }
-  | { type: 'preview/prompt-event'; event: PromptEvent }
 
 export function chatReducer(state: ChatState, action: ChatAction): ChatState {
   switch (action.type) {
@@ -186,9 +178,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         action.snapshot.messages,
       )
       return {
-        ...withPreviews(state, {
-          [sessionId]: previewOfMessages(action.snapshot.messages),
-        }),
+        ...state,
         identityNodeId: action.identityNodeId,
         config: action.config,
         connection: action.connection,
@@ -258,9 +248,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         action.snapshot.messages,
       )
       return {
-        ...withPreviews(state, {
-          [sessionId]: previewOfMessages(action.snapshot.messages),
-        }),
+        ...state,
         activeSessionId: sessionId,
         sessionRevision: state.sessionRevision + 1,
         transcripts: cached.transcripts,
@@ -291,13 +279,6 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         activeId,
         action.result.activeSession.messages,
       )
-      const previews: Record<string, string> = {
-        [activeId]: previewOfMessages(action.result.activeSession.messages),
-      }
-      const cleaned = withPreviews(state, previews).sessionPreviews
-      for (const id of Object.keys(cleaned)) {
-        if (!remaining.has(id)) delete cleaned[id]
-      }
       const modelCatalogs: Record<string, ModelCatalog> = {}
       for (const [id, catalog] of Object.entries(state.modelCatalogs)) {
         if (remaining.has(id)) modelCatalogs[id] = catalog
@@ -315,7 +296,6 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         sessionRevision: state.sessionRevision + 1,
         transcripts: cached.transcripts,
         transcriptOrder: cached.transcriptOrder,
-        sessionPreviews: cleaned,
         modelCatalogs,
         modelCatalogUnsupported,
         modelPicker: pickerRemoved ? CLOSED_MODEL_PICKER : state.modelPicker,
@@ -537,19 +517,15 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         downloads: { ...state.downloads, [action.download.id]: action.download },
       }
 
-    case 'model/catalog-loaded': {
-      const { [action.sessionId]: _unsupported, ...modelCatalogUnsupported } =
-        state.modelCatalogUnsupported
-      void _unsupported
+    case 'model/catalog-loaded':
       return {
         ...state,
         modelCatalogs: {
           ...state.modelCatalogs,
           [action.sessionId]: action.catalog,
         },
-        modelCatalogUnsupported,
+        modelCatalogUnsupported: omitKey(state.modelCatalogUnsupported, action.sessionId),
       }
-    }
 
     case 'model/catalog-unsupported': {
       const pickerRemoved = state.modelPicker.sessionId === action.sessionId
@@ -576,16 +552,13 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
 
     case 'model/picker-loaded': {
       if (state.modelPicker.sessionId !== action.sessionId) return state
-      const { [action.sessionId]: _unsupported, ...modelCatalogUnsupported } =
-        state.modelCatalogUnsupported
-      void _unsupported
       return {
         ...state,
         modelCatalogs: {
           ...state.modelCatalogs,
           [action.sessionId]: action.catalog,
         },
-        modelCatalogUnsupported,
+        modelCatalogUnsupported: omitKey(state.modelCatalogUnsupported, action.sessionId),
         modelPicker: {
           ...state.modelPicker,
           loading: false,
@@ -726,65 +699,22 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         notices: state.notices.filter((notice) => notice.id !== action.id),
       }
 
-    // Sidebar previews mirror the live prompt stream without touching the
-    // cached transcripts the runtime consumes as history.
-    case 'preview/sent':
-      return withPreviews(state, { [action.sessionId]: action.text.replace(/\s+/g, ' ').trim() })
-
-    case 'preview/prompt-event': {
-      const event = action.event
-      const requestId = event.requestId
-
-      if (event.type === 'start') {
-        return {
-          ...state,
-          inFlightPreviews: { ...state.inFlightPreviews, [requestId]: '' },
-          previewRequestSession: { ...state.previewRequestSession, [requestId]: event.sessionId },
-        }
-      }
-
-      // Deltas carry no session id; start recorded the routing above.
-      const sessionId = state.previewRequestSession[requestId]
-      if (!sessionId) return state
-
-      switch (event.type) {
-        case 'delta': {
-          const buffer = state.inFlightPreviews[requestId] ?? ''
-          const next = buffer + event.content
-          return withPreviews(
-            {
-              ...state,
-              inFlightPreviews: { ...state.inFlightPreviews, [requestId]: next },
-            },
-            { [sessionId]: next },
-          )
-        }
-        case 'done':
-        case 'cancelled':
-        case 'error': {
-          const { [requestId]: _finished, ...inFlight } = state.inFlightPreviews
-          const { [requestId]: _routed, ...routes } = state.previewRequestSession
-          void _finished
-          void _routed
-          return { ...state, inFlightPreviews: inFlight, previewRequestSession: routes }
-        }
-        default:
-          return state
-      }
-    }
   }
 }
 
-function previewOfMessages(messages: StoredMessage[]): string {
-  return messages.at(-1)?.content.replace(/\s+/g, ' ').trim() ?? ''
+/** Copies a record without one key, for per-session bookkeeping maps. */
+function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  const { [key]: _omitted, ...rest } = record
+  return rest
 }
 
-function withPreviews(state: ChatState, updates: Record<string, string>): ChatState {
-  const sessionPreviews: Record<string, string> = { ...state.sessionPreviews, ...updates }
-  for (const [id, preview] of Object.entries(sessionPreviews)) {
-    if (preview.length === 0) delete sessionPreviews[id]
-  }
-  return { ...state, sessionPreviews }
+export const PREVIEW_MAX_LENGTH = 80
+
+/** One-line preview of message text for a message anchor. */
+export function previewText(content: string): string {
+  const collapsed = content.replace(/\s+/g, ' ').trim()
+  if (collapsed.length <= PREVIEW_MAX_LENGTH) return collapsed
+  return `${collapsed.slice(0, PREVIEW_MAX_LENGTH).trimEnd()}…`
 }
 
 function appendNotice(notices: NoticeEntry[], notice: AppNotice): NoticeEntry[] {
