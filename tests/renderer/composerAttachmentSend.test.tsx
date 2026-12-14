@@ -2,7 +2,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Composer } from '@renderer/components/Composer'
-import type { PendingAttachment } from '@renderer/attachments'
+import type { PendingAttachment } from 'hermes-app-common'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 

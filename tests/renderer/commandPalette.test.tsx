@@ -1,9 +1,9 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ConnectionStatus, SessionSnapshot, SessionSummary } from '@shared/protocol'
+import type { ConnectionStatus, SessionSnapshot, SessionSummary } from 'hermes-app-common'
 import App from '@renderer/App'
-import { CommandPalette } from '@renderer/components/CommandPalette'
+import { CommandPalette } from 'hermes-app-common'
 import { isMobileRuntime } from '@renderer/runtime'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })

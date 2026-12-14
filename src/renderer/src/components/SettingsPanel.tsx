@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { ClientConfig } from '@shared/protocol'
-import { CopyButton } from './CopyButton'
-import { messageOf } from '../errors'
-import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
+import { CopyButton } from 'hermes-app-common'
+import { messageOf } from 'hermes-app-common'
+import { Button } from 'hermes-app-common'
+import { Input } from 'hermes-app-common'
+import { Label } from 'hermes-app-common'
 
 interface SettingsPanelProps {
   identityNodeId: string | null

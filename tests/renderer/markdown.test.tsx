@@ -2,7 +2,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
-import type { StoredMessage } from '@shared/protocol'
+import type { StoredMessage } from 'hermes-app-common'
 import { MessageItem } from '@renderer/components/MessageItem'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })

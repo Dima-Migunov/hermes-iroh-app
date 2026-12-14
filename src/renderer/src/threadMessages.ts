@@ -1,13 +1,5 @@
 import type { MessageStatus, ThreadMessageLike } from '@assistant-ui/react'
-import type {
-  AttachmentPayload,
-  ErrorCode,
-  ResponseMetadata,
-  StoredAttachment,
-  StoredFileRef,
-  StoredMessage,
-  ToolCall,
-} from '@shared/protocol'
+import type { AttachmentPayload, ErrorCode, ResponseMetadata, StoredAttachment, StoredFileRef, StoredMessage, ToolCall } from 'hermes-app-common'
 import { buildAssistantContent } from './threadMessageContent'
 import {
   isSafeAttachmentName,
@@ -17,8 +9,8 @@ import {
   isValidAttachmentSize,
   isValidTotalAttachmentSize,
   readAttachmentFields,
-} from './attachments'
-import { isRecord } from './errors'
+} from 'hermes-app-common'
+import { isRecord } from 'hermes-app-common'
 
 const convertedMessages = new WeakMap<ThreadMessageLike, StoredMessage>()
 

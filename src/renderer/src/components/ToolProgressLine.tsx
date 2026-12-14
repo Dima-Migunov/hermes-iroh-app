@@ -1,17 +1,17 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
-import type { ToolCall } from '@shared/protocol'
+import type { ToolCall } from 'hermes-app-common'
 import {
   TOOLTIP_MARGIN_PX,
   TOOLTIP_MAX_WIDTH_PX,
   placeTooltip,
   type TooltipPlacement,
-} from '../transcriptGeometry'
+} from 'hermes-app-common'
 import {
   TRUNCATED_ARGUMENTS_NOTE,
   describeToolCall,
   formatToolArguments,
 } from '../toolCalls'
-import { Button } from '@/components/ui/button'
+import { Button } from 'hermes-app-common'
 
 function fallbackViewport(): {
   top: number

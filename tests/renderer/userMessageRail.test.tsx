@@ -1,14 +1,14 @@
 import { act, type ReactElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { StoredMessage } from '@shared/protocol'
+import type { StoredMessage } from 'hermes-app-common'
 import { Transcript } from '@renderer/components/Transcript'
-import { UserMessageRail, type RailMarker } from '@renderer/components/UserMessageRail'
+import { UserMessageRail, type RailMarker } from 'hermes-app-common'
 import {
   RAIL_BOTTOM_INSET_PX,
   RAIL_MARKER_HEIGHT_PX,
   RAIL_TOP_INSET_PX,
-} from '@renderer/transcriptGeometry'
+} from 'hermes-app-common'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 

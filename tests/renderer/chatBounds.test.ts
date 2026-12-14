@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { ClientConfig, SessionSnapshot, SessionSummary, StoredMessage } from '@shared/protocol'
+import type { SessionSnapshot, SessionSummary, StoredMessage } from 'hermes-app-common'
+import type { ClientConfig } from '@shared/protocol'
 import {
   MAX_CACHED_TRANSCRIPTS,
   MAX_NOTICES,

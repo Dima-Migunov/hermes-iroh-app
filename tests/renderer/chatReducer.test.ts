@@ -1,13 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type {
-  ClientConfig,
-  DownloadState,
-  ResponseMetadata,
-  SessionSnapshot,
-  SessionSummary,
-  StoredMessage,
-  ToolCall,
-} from '@shared/protocol'
+import type { ResponseMetadata, SessionSnapshot, SessionSummary, StoredMessage, ToolCall } from 'hermes-app-common'
+import type { ClientConfig, DownloadState } from '@shared/protocol'
 import {
   applyPromptEventToState,
   chatReducer,

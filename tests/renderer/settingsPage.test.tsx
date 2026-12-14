@@ -2,9 +2,10 @@ import { act, type ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { ClientConfig, ConnectionStatus } from '@shared/protocol'
+import type { ConnectionStatus } from 'hermes-app-common'
+import type { ClientConfig } from '@shared/protocol'
 import { SettingsPage } from '@renderer/components/SettingsPage'
-import { setPreference } from '@renderer/theme'
+import { setPreference } from 'hermes-app-common'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 

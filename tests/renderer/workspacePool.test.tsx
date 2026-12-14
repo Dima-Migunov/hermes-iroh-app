@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { PromptEvent, SessionDeletionResult, SessionSummary } from '@shared/protocol'
+import type { PromptEvent, SessionDeletionResult, SessionSummary } from 'hermes-app-common'
 import App from '@renderer/App'
 import { MAX_MOUNTED_WORKSPACES } from '@renderer/workspacePool'
 

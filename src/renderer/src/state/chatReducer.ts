@@ -1,19 +1,5 @@
-import type {
-  AppNotice,
-  ClientConfig,
-  ConnectionStatus,
-  DownloadState,
-  ErrorCode,
-  ModelCatalog,
-  PromptEvent,
-  ResponseMetadata,
-  SessionDeletionResult,
-  SessionSnapshot,
-  SessionSummary,
-  StoredFileRef,
-  StoredMessage,
-  ToolCall,
-} from '@shared/protocol'
+import type { AppNotice, ConnectionStatus, ErrorCode, ModelCatalog, PromptEvent, ResponseMetadata, SessionDeletionResult, SessionSnapshot, SessionSummary, StoredFileRef, StoredMessage, ToolCall } from 'hermes-app-common'
+import type { ClientConfig, DownloadState } from '@shared/protocol'
 
 export interface NoticeEntry extends AppNotice {
   id: string

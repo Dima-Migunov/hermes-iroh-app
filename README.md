@@ -324,6 +324,29 @@ the 720/721 px boundary does not remount the chat or lose the active session, dr
 or connection state. Each visited session keeps its own runtime, transcript, and composer draft,
 so switching away during a response does not interrupt it or discard unsent text.
 
+### Shared renderer
+
+The transport-neutral renderer lives in the library
+[`hermes-app-common`](https://github.com/Dima-Migunov/hermes-app-common): the
+protocol and stored-model types, attachment validation and bounds, transcript
+geometry, composer/model/answer helpers, theme and media hooks, the
+generative-UI registry, and the shared React components (`SessionList`,
+`CommandPalette`, `ModelPicker`, `ComposerMetadata`, `UserMessageRail`,
+`PromptQueue`, `AppearancePanel`, `CopyButton`, `ui/` primitives). This app
+keeps only its transport types (`ClientConfig`, the ALPN/hello block,
+`DownloadState.path`), its screens, and its theme stylesheet.
+
+The dependency is pinned to a full commit and never to a branch. Bump it with:
+
+```bash
+npm install git+https://github.com/Dima-Migunov/hermes-app-common.git#<full commit id>
+```
+
+then run `npm test` and `npm run build` inside `hermes-iroh-builder`.
+`styles.css` scans the installed package through its `@source` line, and
+`main.tsx` hands the highlight.js stylesheet URLs to
+`registerHighlightStyles`.
+
 ### Styling: Tailwind CSS v4 and shadcn/ui
 
 The renderer uses **Tailwind CSS v4** (CSS-first) with **shadcn/ui (React)** vendored

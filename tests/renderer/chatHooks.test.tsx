@@ -1,7 +1,7 @@
 import { act, useReducer, useRef } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ConnectionStatus } from '@shared/protocol'
+import type { ConnectionStatus } from 'hermes-app-common'
 import { useDownloads } from '@renderer/hooks/useDownloads'
 import { useModelCatalog } from '@renderer/hooks/useModelCatalog'
 import { useNotices } from '@renderer/hooks/useNotices'

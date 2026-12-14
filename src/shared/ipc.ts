@@ -1,9 +1,7 @@
 import type {
   AppNotice,
   AttachmentPayload,
-  ClientConfig,
   ConnectionStatus,
-  DownloadState,
   ModelCatalog,
   PromptEvent,
   SessionDeletionResult,
@@ -11,7 +9,8 @@ import type {
   UpdaterState,
   SessionSnapshot,
   SessionSummary,
-} from './protocol'
+} from 'hermes-app-common'
+import type { ClientConfig, DownloadState } from './protocol'
 
 export interface PromptSubmission {
   sessionId: string

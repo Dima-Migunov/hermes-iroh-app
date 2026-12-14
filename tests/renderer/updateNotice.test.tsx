@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { UpdaterState } from '@shared/protocol'
+import type { UpdaterState } from 'hermes-app-common'
 import { UpdateNotice } from '@renderer/components/UpdateNotice'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })

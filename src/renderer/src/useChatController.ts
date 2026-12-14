@@ -1,5 +1,6 @@
 import { useReducer, useRef } from 'react'
-import type { ClientConfig, SessionDeletionResult } from '@shared/protocol'
+import type { SessionDeletionResult } from 'hermes-app-common'
+import type { ClientConfig } from '@shared/protocol'
 import { chatReducer, initialChatState, type ChatState } from './state/chatReducer'
 import { SessionBookkeeping } from './state/sessionBookkeeping'
 import { useDownloads, type Downloads } from './hooks/useDownloads'

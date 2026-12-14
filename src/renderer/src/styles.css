@@ -2,6 +2,9 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
+/* Utility classes used by the shared renderer live in the installed package. */
+@source "../../../node_modules/hermes-app-common/dist";
+
 @custom-variant dark {
   &:where(:root[data-theme='dark'], :root[data-theme='dark'] *) { @slot; }
   @media (prefers-color-scheme: dark) {

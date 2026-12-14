@@ -10,18 +10,18 @@ import {
   type RefObject,
 } from 'react'
 import { AssistantRuntimeProvider, AuiConfig, Tools, useLocalRuntime } from '@assistant-ui/react'
-import type { ConnectionState, ModelCatalog, StoredMessage } from '@shared/protocol'
-import type { PendingAttachment } from '../attachments'
+import type { ConnectionState, ModelCatalog, StoredMessage } from 'hermes-app-common'
+import type { PendingAttachment } from 'hermes-app-common'
 import type { DownloadMap, FileActions } from '../fileDownloads'
 import { bridge } from '../bridge'
 import { createChatModelAdapter } from '../chatModelAdapter'
 import { createGenerativeToolkit } from '../generativeUi'
-import { isCancelKey } from '../composer'
+import { isCancelKey } from 'hermes-app-common'
 import { fromThreadMessages, toThreadMessages } from '../threadMessages'
 import { Composer, type ComposerDraft } from './Composer'
-import { PromptQueue, type QueuedDraft } from './PromptQueue'
+import { PromptQueue, type QueuedDraft } from 'hermes-app-common'
 import { Transcript } from './Transcript'
-import { Button } from '@/components/ui/button'
+import { Button } from 'hermes-app-common'
 
 interface SessionWorkspaceProps {
   sessionId: string

@@ -2,9 +2,9 @@ import { act } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { SessionSummary } from '@shared/protocol'
+import type { SessionSummary } from 'hermes-app-common'
 import { Sidebar } from '@renderer/components/Sidebar'
-import { setPreference } from '@renderer/theme'
+import { setPreference } from 'hermes-app-common'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 

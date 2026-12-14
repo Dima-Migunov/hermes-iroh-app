@@ -1,8 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import type { StoredMessage } from '@shared/protocol'
+import type { StoredMessage } from 'hermes-app-common'
 import { MessageItem } from '@renderer/components/MessageItem'
-import { answerMessageSummary } from '@renderer/answerMessage'
+import { answerMessageSummary } from 'hermes-app-common'
 
 const noop = async (): Promise<void> => undefined
 

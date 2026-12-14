@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject } from 'react'
-import type { StoredMessage } from '@shared/protocol'
-import { answerMessageSummary } from './answerMessage'
-import type { RailMarker } from './components/UserMessageRail'
+import type { StoredMessage } from 'hermes-app-common'
+import { answerMessageSummary } from 'hermes-app-common'
+import type { RailMarker } from 'hermes-app-common'
 import { previewText } from './state/chatReducer'
 import {
   MESSAGE_TOP_INSET_PX,
   markerTopsForDestinations,
   messageScrollDestination,
-} from './transcriptGeometry'
+} from 'hermes-app-common'
 
 const RAIL_GAP_PX = 4
 const MAX_SCROLLBAR_WIDTH_PX = 24

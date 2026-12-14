@@ -1,9 +1,10 @@
 import { useEffect, useRef, type RefObject } from 'react'
-import type { ClientConfig, ConnectionStatus } from '@shared/protocol'
-import { AppearancePanel } from './AppearancePanel'
+import type { ConnectionStatus } from 'hermes-app-common'
+import type { ClientConfig } from '@shared/protocol'
+import { AppearancePanel } from 'hermes-app-common'
 import { SettingsPanel } from './SettingsPanel'
 import { StatusIndicator } from './StatusIndicator'
-import { Button } from '@/components/ui/button'
+import { Button } from 'hermes-app-common'
 
 interface SettingsPageProps {
   identityNodeId: string | null

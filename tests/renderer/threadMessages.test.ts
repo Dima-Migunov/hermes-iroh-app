@@ -1,5 +1,5 @@
 import { fromThreadMessageLike, type ThreadMessageLike } from '@assistant-ui/react'
-import type { StoredAttachment, StoredMessage } from '@shared/protocol'
+import type { StoredAttachment, StoredMessage } from 'hermes-app-common'
 import { describe, expect, it } from 'vitest'
 import { buildAssistantContent } from '@renderer/threadMessageContent'
 import { fromThreadMessages, toThreadMessages } from '@renderer/threadMessages'

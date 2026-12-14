@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { SlashCommand } from '@shared/protocol'
+import type { SlashCommand } from 'hermes-app-common'
 import { Composer } from '@renderer/components/Composer'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })

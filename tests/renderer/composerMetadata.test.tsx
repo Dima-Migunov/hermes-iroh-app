@@ -1,8 +1,8 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
-import type { ResponseMetadata, StoredMessage } from '@shared/protocol'
+import type { ResponseMetadata, StoredMessage } from 'hermes-app-common'
 import { Composer } from '@renderer/components/Composer'
-import { ComposerMetadata } from '@renderer/components/ComposerMetadata'
+import { ComposerMetadata } from 'hermes-app-common'
 import { MessageItem } from '@renderer/components/MessageItem'
 import {
   initialChatState,

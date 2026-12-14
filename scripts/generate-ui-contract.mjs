@@ -5,7 +5,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
-import { generativeSchemaLibrary } from '../src/renderer/src/generativeRegistry.ts'
+import { generativeSchemaLibrary } from 'hermes-app-common'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const DEFAULT_OUT = resolve(

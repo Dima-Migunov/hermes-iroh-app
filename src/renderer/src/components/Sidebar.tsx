@@ -1,10 +1,10 @@
 import { useRef, type KeyboardEvent, type RefObject } from 'react'
-import type { ConnectionStatus, SessionDeletionResult, SessionSummary } from '@shared/protocol'
+import type { ConnectionStatus, SessionDeletionResult, SessionSummary } from 'hermes-app-common'
 import brandBanner from '../assets/hermes-iroh-banner.png'
 import { connectionStatusLabel } from '../connection'
-import { cyclePreference, THEME_LABELS, useTheme, type ThemePreference } from '../theme'
-import { SessionList } from './SessionList'
-import { Button } from '@/components/ui/button'
+import { cyclePreference, THEME_LABELS, useTheme, type ThemePreference } from 'hermes-app-common'
+import { SessionList } from 'hermes-app-common'
+import { Button } from 'hermes-app-common'
 
 interface SidebarProps {
   expanded: boolean

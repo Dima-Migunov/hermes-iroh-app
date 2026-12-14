@@ -1,4 +1,4 @@
-import type { ToolCall } from '@shared/protocol'
+import type { ToolCall } from 'hermes-app-common'
 
 export const TRUNCATED_ARGUMENTS_NOTE = 'The server truncated these arguments.'
 

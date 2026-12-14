@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
-import type { UpdaterState } from '@shared/protocol'
+import type { UpdaterState } from 'hermes-app-common'
 import { bridge } from '../bridge'
-import { messageOf } from '../errors'
-import { Button } from '@/components/ui/button'
+import { messageOf } from 'hermes-app-common'
+import { Button } from 'hermes-app-common'
 
 function runningOnAndroid(): boolean {
   return typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent)

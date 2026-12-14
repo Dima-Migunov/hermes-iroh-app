@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
-import type { DownloadState, StoredFileRef, ToolCall } from '@shared/protocol'
-import { formatAttachmentSize } from '../attachments'
+import type { StoredFileRef, ToolCall } from 'hermes-app-common'
+import type { DownloadState } from '@shared/protocol'
+import { formatAttachmentSize } from 'hermes-app-common'
 import {
   PREVIEW_MAX_BYTES,
   downloadPercent,
@@ -285,7 +286,9 @@ export function ServedFiles({
         <ServedFileRow
           key={file.id}
           file={file}
-          caption={servedFileCaption(toolCalls, file.toolCallId)}
+          caption={
+            file.toolCallId ? servedFileCaption(toolCalls, file.toolCallId) : undefined
+          }
           download={downloads[file.id]}
           actions={actions}
         />

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, type Dispatch } from 'react'
-import type { ConnectionState } from '@shared/protocol'
+import type { ConnectionState } from 'hermes-app-common'
 import { bridge } from '../bridge'
-import { messageOf } from '../errors'
+import { messageOf } from 'hermes-app-common'
 import type { ChatAction, ChatState } from '../state/chatReducer'
 import type { SessionBookkeeping } from '../state/sessionBookkeeping'
 

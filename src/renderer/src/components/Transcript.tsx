@@ -1,13 +1,13 @@
 import { useMemo, type WheelEvent } from 'react'
-import type { StoredMessage } from '@shared/protocol'
+import type { StoredMessage } from 'hermes-app-common'
 import type { IpcApi } from '@shared/ipc'
 import type { DownloadMap, FileActions } from '../fileDownloads'
 import { useTranscriptScroll } from '../useTranscriptScroll'
 import { useUserMessageRail } from '../useUserMessageRail'
 import type { ToolDefinition } from '@assistant-ui/react'
 import { MessageItem } from './MessageItem'
-import { UserMessageRail } from './UserMessageRail'
-import { Button } from '@/components/ui/button'
+import { UserMessageRail } from 'hermes-app-common'
+import { Button } from 'hermes-app-common'
 
 const EMPTY_PENDING_UI_IDS: ReadonlySet<string> = new Set()
 

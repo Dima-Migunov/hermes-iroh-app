@@ -1,7 +1,7 @@
 import { useCallback, type Dispatch } from 'react'
 import type { DownloadState } from '@shared/protocol'
 import { bridge } from '../bridge'
-import { messageOf } from '../errors'
+import { messageOf } from 'hermes-app-common'
 import { clearDownloadPreviewCache } from '../previewCache'
 import type { ChatAction } from '../state/chatReducer'
 

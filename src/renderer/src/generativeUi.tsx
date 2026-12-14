@@ -17,7 +17,7 @@ import {
   createActionRegistry,
   type GenerativeUILibrary,
 } from '@assistant-ui/generative-ui/react'
-import { generativeSchemaLibrary } from './generativeRegistry'
+import { generativeSchemaLibrary } from 'hermes-app-common'
 import type { ToolDefinition } from '@assistant-ui/react'
 
 const LazySpecTool = lazy(() => import('./spec/SpecTool'))

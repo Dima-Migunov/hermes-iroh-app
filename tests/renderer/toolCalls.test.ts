@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { ToolCall } from '@shared/protocol'
+import type { ToolCall } from 'hermes-app-common'
 import {
   TRUNCATED_ARGUMENTS_NOTE,
   buildMessageSegments,

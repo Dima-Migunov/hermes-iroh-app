@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { StoredMessage } from '@shared/protocol'
+import type { StoredMessage } from 'hermes-app-common'
 import { fromThreadMessages, toThreadMessages } from '@renderer/threadMessages'
 
 // The live transcript is converted up to the assistant-ui runtime and back down on every

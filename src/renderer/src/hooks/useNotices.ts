@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, type Dispatch } from 'react'
 import { bridge } from '../bridge'
-import { messageOf } from '../errors'
+import { messageOf } from 'hermes-app-common'
 import type { ChatAction, NoticeEntry } from '../state/chatReducer'
 
 type ChatDispatch = Dispatch<ChatAction>

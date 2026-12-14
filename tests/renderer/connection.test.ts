@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { ConnectionStatus } from '@shared/protocol'
+import type { ConnectionStatus } from 'hermes-app-common'
 import { connectionStatusLabel, formatWindowTitle } from '@renderer/connection'
 
 describe('connectionStatusLabel', () => {

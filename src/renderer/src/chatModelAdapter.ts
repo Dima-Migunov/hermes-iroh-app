@@ -1,6 +1,6 @@
 import type { ChatModelRunOptions, ChatModelRunResult } from '@assistant-ui/react'
 import type { IpcApi } from '@shared/ipc'
-import type { AttachmentPayload, PromptEvent, StoredFileRef, ToolCall } from '@shared/protocol'
+import type { AttachmentPayload, PromptEvent, StoredFileRef, ToolCall } from 'hermes-app-common'
 import { buildAssistantContent } from './threadMessageContent'
 import { runtimeAttachmentPayloads } from './threadMessages'
 

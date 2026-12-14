@@ -1,14 +1,8 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type {
-  AppNotice,
-  ClientConfig,
-  ConnectionStatus,
-  ModelCatalog,
-  SessionSnapshot,
-  SessionSummary,
-} from '@shared/protocol'
+import type { AppNotice, ConnectionStatus, ModelCatalog, SessionSnapshot, SessionSummary } from 'hermes-app-common'
+import type { ClientConfig } from '@shared/protocol'
 import { useChatController, type ChatController } from '@renderer/useChatController'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })

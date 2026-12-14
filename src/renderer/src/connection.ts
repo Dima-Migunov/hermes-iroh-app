@@ -1,4 +1,4 @@
-import type { ConnectionState, ConnectionStatus } from '@shared/protocol'
+import type { ConnectionState, ConnectionStatus } from 'hermes-app-common'
 
 const CONNECTION_LABELS: Record<ConnectionState, string> = {
   disconnected: 'Disconnected',

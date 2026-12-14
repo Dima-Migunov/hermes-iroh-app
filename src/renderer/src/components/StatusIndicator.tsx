@@ -1,4 +1,4 @@
-import type { ConnectionStatus } from '@shared/protocol'
+import type { ConnectionStatus } from 'hermes-app-common'
 import { connectionStatusLabel } from '../connection'
 
 export function StatusIndicator({ status }: { status: ConnectionStatus }) {

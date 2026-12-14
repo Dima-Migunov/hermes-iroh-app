@@ -5,7 +5,7 @@ import {
   type ThreadMessageLike,
 } from '@assistant-ui/react'
 import type { IpcApi } from '@shared/ipc'
-import type { PromptEvent } from '@shared/protocol'
+import type { PromptEvent } from 'hermes-app-common'
 import { describe, expect, it, vi } from 'vitest'
 import { createChatModelAdapter } from '@renderer/chatModelAdapter'
 import { fromThreadMessages } from '@renderer/threadMessages'

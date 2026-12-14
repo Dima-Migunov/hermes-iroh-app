@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { IpcApi } from '@shared/ipc'
-import type { StoredAttachment } from '@shared/protocol'
-import { formatAttachmentSize } from '../attachments'
+import type { StoredAttachment } from 'hermes-app-common'
+import { formatAttachmentSize } from 'hermes-app-common'
 import { attachmentPreviewCache } from '../previewCache'
 
 function AttachmentPreview({

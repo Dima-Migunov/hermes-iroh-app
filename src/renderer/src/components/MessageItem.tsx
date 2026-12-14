@@ -1,6 +1,6 @@
 import { createContext, memo, useContext, useMemo, useState } from 'react'
 import type { IpcApi } from '@shared/ipc'
-import type { StoredMessage, ToolCall } from '@shared/protocol'
+import type { StoredMessage, ToolCall } from 'hermes-app-common'
 import {
   AuiConfig,
   AuiProvider,
@@ -14,12 +14,12 @@ import {
   type ToolCallMessagePartProps,
   type ToolDefinition,
 } from '@assistant-ui/react'
-import { answerMessageSummary } from '../answerMessage'
+import { answerMessageSummary } from 'hermes-app-common'
 import type { DownloadMap, FileActions } from '../fileDownloads'
 import { GenerativeUiAvailabilityContext } from '../generativeUi'
 import { buildAssistantContent } from '../threadMessageContent'
 import { toAssistantStatus } from '../threadMessages'
-import { CopyButton } from './CopyButton'
+import { CopyButton } from 'hermes-app-common'
 import { MarkdownView } from './MarkdownView'
 import { MessageAttachments } from './MessageAttachments'
 import { ServedFiles } from './ServedFiles'
