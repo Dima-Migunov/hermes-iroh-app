@@ -18,8 +18,12 @@ const bundleDir = resolve(targetDir, 'release', 'bundle')
 
 // Versions are checked, never synced, in a build: a build must not mutate its inputs.
 run('npm', ['run', 'tauri:check'])
+const buildArgs = ['tauri', 'build', '--bundles', process.platform === 'linux' ? 'deb' : '']
+// A local build without the owner key must still produce installers; release
+// builds always carry the key and therefore sign the updater artifacts.
+if (!process.env.TAURI_SIGNING_PRIVATE_KEY) buildArgs.push('--no-sign')
 // `beforeBuildCommand` runs the renderer build once, so it is not repeated here.
-run('npx', ['tauri', 'build', '--bundles', process.platform === 'linux' ? 'deb' : ''])
+run('npx', buildArgs)
 
 if (process.platform === 'linux') {
   const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64'

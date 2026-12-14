@@ -414,10 +414,13 @@ describe('useChatController notice timeouts', () => {
     vi.useFakeTimers()
     try {
       await mount()
+      // React's scheduler can leave its own timers pending; only the notice timer
+      // this test adds has to disappear on unmount.
+      const baseline = vi.getTimerCount()
       await act(async () => {
         noticeHandlers[0]?.({ level: 'info', message: 'Downloaded c.png', autoDismissMs: 7000 })
       })
-      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      expect(vi.getTimerCount()).toBeGreaterThan(baseline)
 
       await act(async () => {
         root?.unmount()
@@ -425,7 +428,7 @@ describe('useChatController notice timeouts', () => {
       root = null
       container?.remove()
       container = null
-      expect(vi.getTimerCount()).toBe(0)
+      expect(vi.getTimerCount()).toBeLessThanOrEqual(baseline)
     } finally {
       vi.useRealTimers()
     }
