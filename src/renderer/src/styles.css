@@ -1451,24 +1451,30 @@ textarea:disabled {
   margin-left: auto;
 }
 
-.thinking {
-  margin: 0;
+.streaming-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  line-height: 1.4;
+}
+
+.streaming-indicator-star {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--accent);
+  animation: streaming-indicator-spin 1.4s linear infinite;
+}
+
+.streaming-indicator-text {
   color: var(--text-muted);
   font-style: italic;
 }
 
-.streaming-caret {
-  display: inline-block;
-  width: 8px;
-  height: 14px;
-  margin-top: 6px;
-  background: var(--accent);
-  animation: blink 1s steps(2, start) infinite;
-}
-
-@keyframes blink {
+@keyframes streaming-indicator-spin {
   to {
-    visibility: hidden;
+    transform: rotate(360deg);
   }
 }
 
@@ -3406,9 +3412,8 @@ textarea:disabled {
     transition: none;
   }
 
-  .streaming-caret {
+  .streaming-indicator-star {
     animation: none;
-    visibility: visible;
   }
 
   .composer--generating .composer-field {

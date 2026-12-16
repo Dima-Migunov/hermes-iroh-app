@@ -416,14 +416,14 @@ describe('generative chart styling', () => {
 })
 
 describe('reduced motion styles', () => {
-  it('disables the streaming caret animation', () => {
+  it('disables the streaming indicator star animation', () => {
     const block = reducedMotionBlock()
 
-    expect(block).toMatch(/\.streaming-caret\s*\{[^}]*animation:\s*none/)
+    expect(block).toMatch(/\.streaming-indicator-star\s*\{[^}]*animation:\s*none/)
   })
 
-  it('keeps the caret visible so the streaming state is still conveyed', () => {
-    expect(reducedMotionBlock()).toMatch(/\.streaming-caret\s*\{[^}]*visibility:\s*visible/)
+  it('no longer references the removed streaming caret', () => {
+    expect(reducedMotionBlock()).not.toContain('.streaming-caret')
   })
 
   it('still disables the sidebar transitions', () => {

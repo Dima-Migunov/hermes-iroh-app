@@ -46,26 +46,37 @@ describe('MessageItem memoization contract', () => {
   })
 })
 
-describe('Streaming caret', () => {
-  it('renders at the tail of a streaming message', () => {
+describe('Streaming indicator', () => {
+  it('renders one indicator for a streaming message with partial content', () => {
     const html = render(message({ status: 'streaming', content: 'Partial an' }))
 
-    expect(html).toContain('streaming-caret')
-    expect(html).toContain('aria-hidden="true"')
+    expect(html.match(/class="streaming-indicator"/g)).toHaveLength(1)
+    expect(html).not.toContain('streaming-caret')
+  })
+
+  it('renders exactly one indicator for an empty stream without the old placeholder', () => {
+    const html = render(message({ status: 'streaming', content: '' }))
+
+    expect(html.match(/class="streaming-indicator"/g)).toHaveLength(1)
+    expect(html).not.toContain('class="thinking"')
+    expect(html).not.toContain('streaming-caret')
   })
 
   it('disappears once the outcome is terminal', () => {
-    expect(render(message({ status: 'complete' }))).not.toContain('streaming-caret')
-    expect(render(message({ status: 'interrupted' }))).not.toContain('streaming-caret')
-    expect(render(message({ status: 'failed', error: { code: 'network', message: 'x' } }))).not.toContain(
-      'streaming-caret',
+    const complete = render(message({ status: 'complete' }))
+    const interrupted = render(message({ status: 'interrupted' }))
+    const failed = render(
+      message({ status: 'failed', error: { code: 'network', message: 'x' } }),
     )
+
+    expect(complete).not.toContain('streaming-indicator')
+    expect(interrupted).not.toContain('streaming-indicator')
+    expect(failed).not.toContain('streaming-indicator')
   })
 
-  it('shows alongside the thinking placeholder on an empty stream', () => {
-    const html = render(message({ status: 'streaming', content: '' }))
+  it('exposes the stable Assistant is responding… status while streaming', () => {
+    const html = render(message({ status: 'streaming', content: 'Partial an' }))
 
-    expect(html).toContain('Assistant is responding…')
-    expect(html).toContain('streaming-caret')
+    expect(html).toContain('role="status">Assistant is responding…</span>')
   })
 })

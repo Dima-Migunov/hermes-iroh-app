@@ -19,7 +19,7 @@ import type { DownloadMap, FileActions } from '../fileDownloads'
 import { GenerativeUiAvailabilityContext } from '../generativeUi'
 import { buildAssistantContent } from '../threadMessageContent'
 import { toAssistantStatus } from '../threadMessages'
-import { CopyButton } from 'hermes-app-common'
+import { CopyButton, StreamingIndicator } from 'hermes-app-common'
 import { MarkdownView } from './MarkdownView'
 import { MessageAttachments } from './MessageAttachments'
 import { ServedFiles } from './ServedFiles'
@@ -128,6 +128,13 @@ export const MessageItem = memo(function MessageItem({
     : isUser
       ? { type: 'complete', reason: 'unknown' }
       : toAssistantStatus(message)
+  const waitingForFirstContent =
+    !isUser &&
+    message.content.length === 0 &&
+    (message.toolCalls?.length ?? 0) === 0 &&
+    (message.files?.length ?? 0) === 0 &&
+    message.status === 'streaming' &&
+    !pendingUi
   const toolComponents = useMemo(
     () =>
       toolkit
@@ -189,13 +196,8 @@ export const MessageItem = memo(function MessageItem({
         />
       ) : null}
 
-      {!isUser &&
-      message.content.length === 0 &&
-      (message.toolCalls?.length ?? 0) === 0 &&
-      (message.files?.length ?? 0) === 0 &&
-      message.status === 'streaming' &&
-      !pendingUi ? (
-        <p className="thinking">Assistant is responding…</p>
+      {waitingForFirstContent ? (
+        <StreamingIndicator />
       ) : isUser ? (
         displayContent.trim().length === 0 ? null : <MarkdownView text={displayContent} />
       ) : (
@@ -232,8 +234,8 @@ export const MessageItem = memo(function MessageItem({
         />
       ) : null}
 
-      {message.status === 'streaming' ? (
-        <span className="streaming-caret" aria-hidden="true" />
+      {message.status === 'streaming' && !waitingForFirstContent ? (
+        <StreamingIndicator />
       ) : null}
 
       {message.status === 'failed' ? (
