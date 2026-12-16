@@ -699,6 +699,7 @@ mod tests {
                         session_id: "session-1".to_owned(),
                         text: "hello".to_owned(),
                         attachments: Vec::new(),
+                        blob_tickets: Default::default(),
                         emit: Arc::new(move |event: PromptEvent| {
                             emitted.lock().expect("event lock").push(event);
                         }),

@@ -99,6 +99,10 @@ pub fn blob_store_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("blobs")
 }
 
+pub fn blob_uploads_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("blob-uploads")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

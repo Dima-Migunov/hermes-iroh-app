@@ -1,7 +1,10 @@
 use super::support::{read_prompt_line, read_prompt_line_with_remainder};
 use super::*;
 use crate::errors::ErrorCode;
-use crate::protocol::{ConnectionState, PromptEvent, UiResponseFrame, UiResponseType};
+use crate::protocol::{
+    serialize_attachment_frames, serialize_prompt, ConnectionState, PromptEvent, UiResponseFrame,
+    UiResponseType,
+};
 use base64::Engine as _;
 use iroh::endpoint::{presets, RecvStream, SendStream};
 use iroh_tickets::endpoint::EndpointTicket;
@@ -216,6 +219,7 @@ async fn collect_prompt_with_attachments(
             session_id: session_id.to_owned(),
             text: text.to_owned(),
             attachments,
+            blob_tickets: AttachmentTickets::new(),
             emit: Arc::new(move |event| {
                 emitted.lock().expect("event lock").push(event);
             }),
@@ -248,14 +252,14 @@ async fn probes_attachment_support_once_per_configured_target() {
         start_mock_server(move |_connection, mut send, mut recv| async move {
             assert_eq!(
                 read_prompt_line(&mut recv).await,
-                "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
+                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
             );
             server_probes.fetch_add(1, Ordering::SeqCst);
             write_line(
                 &mut send,
                 serde_json::json!({
                     "type": "hello",
-                    "protocol": 3,
+                    "protocol": 4,
                     "features": ["attachments"]
                 }),
             )
@@ -337,14 +341,14 @@ async fn fetches_and_caches_the_command_catalog_once_per_configured_target() {
         start_mock_server(move |_connection, mut send, mut recv| async move {
             assert_eq!(
                 read_prompt_line(&mut recv).await,
-                "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"],\"commands\":true}\n"
+                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"],\"commands\":true}\n"
             );
             server_probes.fetch_add(1, Ordering::SeqCst);
             write_line(
                 &mut send,
                 serde_json::json!({
                     "type": "hello",
-                    "protocol": 3,
+                    "protocol": 4,
                     "features": ["attachments"],
                     "commands": [{
                         "name": "model",
@@ -385,7 +389,7 @@ async fn clears_the_command_catalog_cache_on_restart() {
                 &mut send,
                 serde_json::json!({
                     "type": "hello",
-                    "protocol": 3,
+                    "protocol": 4,
                     "features": ["attachments"],
                     "commands": [{
                         "name": format!("command-{round}"),
@@ -421,13 +425,13 @@ async fn fetches_the_model_catalog_for_a_session() {
     let (server, ticket) = start_mock_server(|connection, mut send, mut recv| async move {
         assert_eq!(
             read_prompt_line(&mut recv).await,
-            "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
+            "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
         );
         write_line(
             &mut send,
             serde_json::json!({
                 "type": "hello",
-                "protocol": 3,
+                "protocol": 4,
                 "features": ["attachments", "models"]
             }),
         )
@@ -481,7 +485,7 @@ async fn leaves_the_model_catalog_unavailable_on_an_old_server() {
             &mut send,
             serde_json::json!({
                 "type": "hello",
-                "protocol": 3,
+                "protocol": 4,
                 "features": ["attachments"]
             }),
         )
@@ -509,7 +513,7 @@ async fn rejects_a_malformed_model_catalog_line() {
             &mut send,
             serde_json::json!({
                 "type": "hello",
-                "protocol": 3,
+                "protocol": 4,
                 "features": ["models"]
             }),
         )
@@ -536,16 +540,105 @@ async fn rejects_a_malformed_model_catalog_line() {
     server.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejects_an_old_alpn_server_with_a_paired_release_error() {
+    let server = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .alpns(vec![b"iroh-channel/2".to_vec()])
+        .bind_addr("127.0.0.1:0")
+        .expect("bind address")
+        .bind()
+        .await
+        .expect("old server endpoint");
+    let ticket = EndpointTicket::new(server.addr()).to_string();
+    let accepting = server.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = accepting.accept().await {
+            if let Ok(connection) = incoming.await {
+                connection.close(1u32.into(), b"old alpn");
+            }
+        }
+    });
+
+    let client = create_client(ticket, None);
+    let status = client.connect().await;
+    assert_eq!(status.state, ConnectionState::Error);
+    let message = status.message.unwrap_or_default();
+    assert!(message.contains("iroh-channel/3"), "message: {message}");
+    assert!(
+        message.contains("paired release"),
+        "the error must name the paired-release upgrade: {message}"
+    );
+
+    let events = collect_prompt(
+        &client,
+        "request-1",
+        "session-1",
+        "hello",
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(
+        matches!(
+            &events[0],
+            PromptEvent::Error { code: ErrorCode::Protocol, message, .. }
+                if message.contains("paired release")
+        ),
+        "events: {events:?}"
+    );
+
+    client.close().await;
+    server.close().await;
+}
+
+#[test]
+fn parses_blobs_in_and_requires_a_valid_node_id() {
+    let node_id = SecretKey::generate().public().to_string();
+    let advertised = parse_server_features_response(&format!(
+        r#"{{"type":"hello","protocol":4,"features":["attachments","blobs-in"],"blobs_node_id":"{node_id}"}}"#
+    ))
+    .expect("hello");
+    assert!(advertised.blobs_in);
+    assert_eq!(advertised.blobs_node_id.as_deref(), Some(node_id.as_str()));
+
+    let without_feature = parse_server_features_response(&format!(
+        r#"{{"type":"hello","protocol":4,"features":["attachments"],"blobs_node_id":"{node_id}"}}"#
+    ))
+    .expect("hello");
+    assert!(!without_feature.blobs_in);
+    assert_eq!(without_feature.blobs_node_id, None);
+
+    for malformed in [
+        "abcd".to_owned(),
+        "z".repeat(64),
+        format!("{}0", "a".repeat(64)),
+    ] {
+        let invalid = parse_server_features_response(&format!(
+            r#"{{"type":"hello","protocol":4,"features":["attachments","blobs-in"],"blobs_node_id":"{malformed}"}}"#
+        ))
+        .expect("hello");
+        assert!(!invalid.blobs_in, "malformed node id must disable blobs-in");
+        assert_eq!(invalid.blobs_node_id, None);
+    }
+
+    let missing = parse_server_features_response(
+        r#"{"type":"hello","protocol":4,"features":["attachments","blobs-in"]}"#,
+    )
+    .expect("hello");
+    assert!(!missing.blobs_in);
+    assert_eq!(missing.blobs_node_id, None);
+}
+
 #[test]
 fn parses_the_session_delete_feature() {
     let advertised = parse_server_features_response(
-        r#"{"type":"hello","protocol":3,"features":["session-delete"]}"#,
+        r#"{"type":"hello","protocol":4,"features":["session-delete"]}"#,
     )
     .expect("hello");
     assert!(advertised.session_delete);
 
     let absent = parse_server_features_response(
-        r#"{"type":"hello","protocol":3,"features":["attachments"]}"#,
+        r#"{"type":"hello","protocol":4,"features":["attachments"]}"#,
     )
     .expect("hello");
     assert!(!absent.session_delete);
@@ -560,13 +653,13 @@ async fn deletes_the_agent_session_after_a_fresh_hello() {
     let (server, ticket) = start_mock_server(|connection, mut send, mut recv| async move {
         assert_eq!(
             read_prompt_line(&mut recv).await,
-            "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
+            "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
         );
         write_line(
             &mut send,
             serde_json::json!({
                 "type": "hello",
-                "protocol": 3,
+                "protocol": 4,
                 "features": ["attachments", "session-delete"]
             }),
         )
@@ -614,7 +707,7 @@ async fn treats_a_missing_agent_session_as_success() {
             &mut send,
             serde_json::json!({
                 "type": "hello",
-                "protocol": 3,
+                "protocol": 4,
                 "features": ["session-delete"]
             }),
         )
@@ -659,7 +752,7 @@ async fn reports_an_unsupported_agent_deletion_without_a_request() {
             &mut send,
             serde_json::json!({
                 "type": "hello",
-                "protocol": 3,
+                "protocol": 4,
                 "features": ["attachments"]
             }),
         )
@@ -742,7 +835,7 @@ async fn surfaces_a_busy_agent_session_as_an_error() {
             &mut send,
             serde_json::json!({
                 "type": "hello",
-                "protocol": 3,
+                "protocol": 4,
                 "features": ["session-delete"]
             }),
         )
@@ -807,7 +900,7 @@ async fn times_out_a_written_agent_deletion_request() {
             &mut send,
             serde_json::json!({
                 "type": "hello",
-                "protocol": 3,
+                "protocol": 4,
                 "features": ["session-delete"]
             }),
         )
@@ -892,7 +985,7 @@ async fn serializes_concurrent_control_streams() {
                     &mut send,
                     serde_json::json!({
                         "type": "hello",
-                        "protocol": 3,
+                        "protocol": 4,
                         "features": ["models"]
                     }),
                 )
@@ -935,14 +1028,14 @@ async fn negotiates_blobs_out_and_repeats_the_hello_after_a_reconnect() {
         async move {
             assert_eq!(
                 read_prompt_line(&mut recv).await,
-                "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
+                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
             );
             probes.fetch_add(1, Ordering::SeqCst);
             write_line(
                 &mut send,
                 serde_json::json!({
                     "type": "hello",
-                    "protocol": 3,
+                    "protocol": 4,
                     "features": ["attachments", "blobs-out"]
                 }),
             )
@@ -978,7 +1071,7 @@ async fn treats_invalid_prompt_as_an_old_server_and_caches_it() {
         start_mock_server(move |_connection, mut send, mut recv| async move {
             assert_eq!(
                 read_prompt_line(&mut recv).await,
-                "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
+                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
             );
             server_probes.fetch_add(1, Ordering::SeqCst);
             write_line(
@@ -1066,7 +1159,7 @@ async fn reconnects_and_reprobes_when_the_configured_target_changes() {
                 &mut send,
                 serde_json::json!({
                     "type": "hello",
-                    "protocol": 3,
+                    "protocol": 4,
                     "features": ["attachments"]
                 }),
             )
@@ -1122,7 +1215,7 @@ async fn retries_a_failed_probe_after_reconnecting() {
         start_mock_server_with_rounds(2, |round, _connection, mut send, mut recv| async move {
             assert_eq!(
                 read_prompt_line(&mut recv).await,
-                "{\"type\":\"hello\",\"protocol\":3,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\"]}\n"
+                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
             );
             if round == 0 {
                 write_line(
@@ -1139,7 +1232,7 @@ async fn retries_a_failed_probe_after_reconnecting() {
                     &mut send,
                     serde_json::json!({
                         "type": "hello",
-                        "protocol": 3,
+                        "protocol": 4,
                         "features": ["attachments"]
                     }),
                 )
@@ -1172,7 +1265,7 @@ async fn clears_the_probe_cache_on_restart() {
                     &mut send,
                     serde_json::json!({
                         "type": "hello",
-                        "protocol": 3,
+                        "protocol": 4,
                         "features": ["attachments"]
                     }),
                 )
@@ -1525,6 +1618,7 @@ async fn sends_attachment_frames_after_the_prompt_line_and_finishes() {
             session_id: "session-1".to_owned(),
             text: "look".to_owned(),
             attachments: vec![attachment],
+            blob_tickets: AttachmentTickets::new(),
             emit: Arc::new(move |event| {
                 emitted.lock().expect("event lock").push(event);
             }),
@@ -1572,6 +1666,7 @@ async fn expect_stalled_upload_timeout(upload_timeout: Duration, idle_timeout: D
                 session_id: "session-1".to_owned(),
                 text: "upload".to_owned(),
                 attachments: vec![attachment],
+                blob_tickets: AttachmentTickets::new(),
                 emit: Arc::new(move |event| {
                     emitted.lock().expect("event lock").push(event);
                 }),
@@ -1636,6 +1731,7 @@ async fn cancellation_during_attachment_upload_discards_the_partial_stream() {
                 session_id: "session-1".to_owned(),
                 text: "upload".to_owned(),
                 attachments: vec![attachment],
+                blob_tickets: AttachmentTickets::new(),
                 emit: Arc::new(move |event| {
                     emitted.lock().expect("event lock").push(event);
                 }),
@@ -1681,6 +1777,141 @@ async fn times_out_an_idle_attachment_upload() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enforces_the_total_attachment_upload_deadline() {
     expect_stalled_upload_timeout(Duration::from_millis(100), Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_a_blob_only_prompt_without_inline_attachment_frames() {
+    let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+    let (server, ticket) = start_mock_server(move |_connection, mut send, mut recv| async move {
+        let (line, remainder) = read_prompt_line_with_remainder(&mut recv).await;
+        write_line(
+            &mut send,
+            serde_json::json!({ "type": "start", "session_id": "session-1" }),
+        )
+        .await;
+        write_line(&mut send, serde_json::json!({ "type": "done" })).await;
+        let _ = send.finish();
+        let rest = read_prompt_bytes(&mut recv).await;
+        let _ = received_tx.send((line, remainder, rest));
+    })
+    .await;
+
+    let client = create_client(ticket, None);
+    let attachment = crate::protocol::AttachmentPayload {
+        id: "a1".to_owned(),
+        kind: crate::protocol::AttachmentKind::File,
+        name: "notes.pdf".to_owned(),
+        mime: "application/pdf".to_owned(),
+        size: 5,
+        data: "aGVsbG8=".to_owned(),
+    };
+    let mut blob_tickets = AttachmentTickets::new();
+    blob_tickets.insert("a1".to_owned(), "blob-ticket-value".to_owned());
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let emitted = Arc::clone(&events);
+    client
+        .stream_prompt(PromptStreamRequest {
+            request_id: "request-1".to_owned(),
+            session_id: "session-1".to_owned(),
+            text: "blob only".to_owned(),
+            attachments: vec![attachment],
+            blob_tickets,
+            emit: Arc::new(move |event| {
+                emitted.lock().expect("event lock").push(event);
+            }),
+            cancel: CancellationToken::new(),
+            control: tokio::sync::mpsc::unbounded_channel().1,
+        })
+        .await;
+
+    let (line, remainder, rest) = received_rx.await.expect("received prompt");
+    let parsed: serde_json::Value = serde_json::from_str(&line).expect("prompt json");
+    assert_eq!(parsed["attachments"][0]["ticket"], "blob-ticket-value");
+    assert!(
+        remainder.is_empty(),
+        "no inline frames may follow a blob-only prompt"
+    );
+    assert!(rest.is_empty());
+    assert_eq!(
+        event_types(&events.lock().expect("event lock")),
+        vec!["start", "done"]
+    );
+
+    client.close().await;
+    server.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sends_inline_frames_only_for_mixed_attachment_entries() {
+    let (received_tx, received_rx) = tokio::sync::oneshot::channel();
+    let (server, ticket) = start_mock_server(move |connection, mut send, mut recv| async move {
+        let bytes = read_prompt_lines(&mut recv, 2).await;
+        let text = String::from_utf8(bytes).expect("utf8 prompt frames");
+        write_line(
+            &mut send,
+            serde_json::json!({ "type": "start", "session_id": "session-1" }),
+        )
+        .await;
+        write_line(&mut send, serde_json::json!({ "type": "done" })).await;
+        let _ = send.finish();
+        let _ = received_tx.send(text);
+        let _ = connection.closed().await;
+    })
+    .await;
+
+    let client = create_client(ticket, None);
+    let blob = crate::protocol::AttachmentPayload {
+        id: "a1".to_owned(),
+        kind: crate::protocol::AttachmentKind::Image,
+        name: "photo.png".to_owned(),
+        mime: "image/png".to_owned(),
+        size: 4,
+        data: "AAECAw==".to_owned(),
+    };
+    let inline = crate::protocol::AttachmentPayload {
+        id: "a2".to_owned(),
+        kind: crate::protocol::AttachmentKind::File,
+        name: "notes.txt".to_owned(),
+        mime: "text/plain".to_owned(),
+        size: 5,
+        data: "aGVsbG8=".to_owned(),
+    };
+    let mut blob_tickets = AttachmentTickets::new();
+    blob_tickets.insert("a1".to_owned(), "blob-ticket-value".to_owned());
+    let events = Arc::new(StdMutex::new(Vec::new()));
+    let emitted = Arc::clone(&events);
+    client
+        .stream_prompt(PromptStreamRequest {
+            request_id: "request-1".to_owned(),
+            session_id: "session-1".to_owned(),
+            text: "mixed".to_owned(),
+            attachments: vec![blob, inline],
+            blob_tickets,
+            emit: Arc::new(move |event| {
+                emitted.lock().expect("event lock").push(event);
+            }),
+            cancel: CancellationToken::new(),
+            control: tokio::sync::mpsc::unbounded_channel().1,
+        })
+        .await;
+
+    let text = received_rx.await.expect("received prompt");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2);
+    let prompt: serde_json::Value = serde_json::from_str(lines[0]).expect("prompt json");
+    assert_eq!(prompt["attachments"][0]["ticket"], "blob-ticket-value");
+    assert!(prompt["attachments"][1].get("ticket").is_none());
+    let inline_frame: serde_json::Value = serde_json::from_str(lines[1]).expect("inline json");
+    assert_eq!(inline_frame["type"], "attachment");
+    assert_eq!(inline_frame["id"], "a2");
+    assert!(!text.contains("\"id\":\"a1\",\"data\""));
+    assert_eq!(
+        event_types(&events.lock().expect("event lock")),
+        vec!["start", "done"]
+    );
+
+    client.close().await;
+    server.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1933,6 +2164,7 @@ async fn cancellation_stops_reading_and_emits_no_error() {
             session_id: "session-1".to_owned(),
             text: "hello".to_owned(),
             attachments: Vec::new(),
+            blob_tickets: AttachmentTickets::new(),
             emit: Arc::new(move |event| {
                 emitted.lock().expect("event lock").push(event);
             }),
@@ -2454,6 +2686,7 @@ async fn keeps_the_send_side_open_for_a_ui_response() {
                     session_id: "session-1".to_owned(),
                     text: "hello".to_owned(),
                     attachments: Vec::new(),
+                    blob_tickets: AttachmentTickets::new(),
                     emit: Arc::new(move |event| {
                         emitted.lock().expect("event lock").push(event);
                     }),

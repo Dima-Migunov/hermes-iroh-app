@@ -12,9 +12,9 @@ use crate::errors::{AppError, ErrorCode};
 use crate::events::EventSink;
 use crate::iroh::client::{IrohClient, PromptStreamRequest};
 use crate::protocol::{
-    serialize_prompt, serialize_ui_response, AttachmentPayload, PromptEvent,
-    PromptSubmissionResult, ServerFeatures, StoredFileRef, ToolCall, UiResponseFrame,
-    UiResponseType, MAX_PROMPT_LINE_BYTES,
+    serialize_prompt, serialize_prompt_with_tickets, serialize_ui_response, AttachmentPayload,
+    AttachmentTickets, PromptEvent, PromptSubmissionResult, ServerFeatures, StoredFileRef,
+    ToolCall, UiResponseFrame, UiResponseType, MAX_PROMPT_LINE_BYTES,
 };
 use crate::sessions::{IdFactory, SessionStore};
 
@@ -34,6 +34,22 @@ pub trait PromptTransport: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<ServerFeatures, AppError>> + Send + 'a>> {
         let _ = cancel;
         self.negotiate_features()
+    }
+    fn prepare_blob_uploads<'a>(
+        &'a self,
+        request_id: &'a str,
+        attachments: &'a [AttachmentPayload],
+        blobs_node_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<AttachmentTickets, AppError>> + Send + 'a>> {
+        let _ = (request_id, attachments, blobs_node_id);
+        Box::pin(async { Ok(AttachmentTickets::new()) })
+    }
+    fn cleanup_blob_uploads<'a>(
+        &'a self,
+        request_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        let _ = request_id;
+        Box::pin(async {})
     }
     fn stream_prompt<'a>(
         &'a self,
@@ -59,6 +75,27 @@ impl PromptTransport for IrohClient {
         cancel: CancellationToken,
     ) -> Pin<Box<dyn Future<Output = Result<ServerFeatures, AppError>> + Send + 'a>> {
         Box::pin(IrohClient::negotiate_features_with_cancel(self, cancel))
+    }
+
+    fn prepare_blob_uploads<'a>(
+        &'a self,
+        request_id: &'a str,
+        attachments: &'a [AttachmentPayload],
+        blobs_node_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<AttachmentTickets, AppError>> + Send + 'a>> {
+        Box::pin(IrohClient::prepare_blob_uploads(
+            self,
+            request_id,
+            attachments,
+            blobs_node_id,
+        ))
+    }
+
+    fn cleanup_blob_uploads<'a>(
+        &'a self,
+        request_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(IrohClient::cleanup_blob_uploads(self, request_id))
     }
 
     fn stream_prompt<'a>(
@@ -272,7 +309,11 @@ impl PromptCoordinator {
                 None
             }
         };
-        if !input.attachments.is_empty() && !features.is_some_and(|features| features.attachments) {
+        if !input.attachments.is_empty()
+            && !features
+                .as_ref()
+                .is_some_and(|features| features.attachments)
+        {
             release_request(&self.active, &request).await;
             return Err(AppError::new(
                 ErrorCode::Server,
@@ -287,15 +328,61 @@ impl PromptCoordinator {
             ));
         }
 
+        let mut blob_tickets = AttachmentTickets::new();
+        let blobs_node_id = features.as_ref().and_then(|features| {
+            features
+                .blobs_in
+                .then(|| features.blobs_node_id.clone())
+                .flatten()
+        });
+        if let (false, Some(blobs_node_id)) = (input.attachments.is_empty(), blobs_node_id) {
+            match self
+                .client
+                .prepare_blob_uploads(&request.request_id, &input.attachments, &blobs_node_id)
+                .await
+            {
+                Ok(tickets) if !tickets.is_empty() => {
+                    let enriched = serialize_prompt_with_tickets(
+                        &request.session_id,
+                        &input.text,
+                        &input.attachments,
+                        &tickets,
+                    );
+                    if enriched.len() > MAX_PROMPT_LINE_BYTES {
+                        self.client.cleanup_blob_uploads(&request.request_id).await;
+                        release_request(&self.active, &request).await;
+                        return Err(AppError::configuration(format!(
+                            "The prompt exceeds the server's {MAX_PROMPT_LINE_BYTES}-byte line limit. Shorten the message or its attachment metadata and try again."
+                        )));
+                    }
+                    blob_tickets = tickets;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    self.client.cleanup_blob_uploads(&request.request_id).await;
+                }
+            }
+        }
+        if request.cancellation().is_cancelled() {
+            self.client.cleanup_blob_uploads(&request.request_id).await;
+            release_request(&self.active, &request).await;
+            return Err(AppError::new(
+                ErrorCode::ConnectionClosed,
+                "The prompt was cancelled before it was sent.",
+            ));
+        }
+
         if let Err(error) = self
             .sessions
             .append_user_message(&request.session_id, &input.text, &input.attachments)
             .await
         {
+            self.client.cleanup_blob_uploads(&request.request_id).await;
             release_request(&self.active, &request).await;
             return Err(error);
         }
         if request.cancellation().is_cancelled() {
+            self.client.cleanup_blob_uploads(&request.request_id).await;
             release_request(&self.active, &request).await;
             return Err(AppError::new(
                 ErrorCode::ConnectionClosed,
@@ -324,6 +411,7 @@ impl PromptCoordinator {
                 request,
                 text: input.text,
                 attachments: input.attachments,
+                blob_tickets,
                 control: control_rx,
                 downloads,
             })
@@ -372,6 +460,7 @@ impl PromptCoordinator {
             session_id: session_id.to_owned(),
             text: format!("/model {model} --provider {provider}"),
             attachments: Vec::new(),
+            blob_tickets: AttachmentTickets::new(),
             emit: Arc::new(move |event| {
                 let mut reply = emit_reply
                     .lock()
@@ -481,6 +570,7 @@ impl PromptCoordinator {
         }
         request.lock_state().pending_ui.clear();
         request.cancellation().cancel();
+        self.client.cleanup_blob_uploads(&request.request_id).await;
         if cancel_downloads {
             if let Some(downloads) = self.downloads.as_ref() {
                 downloads.cancel_by_request(&request.request_id);
@@ -598,6 +688,7 @@ struct PromptRun {
     request: Arc<TrackedRequest>,
     text: String,
     attachments: Vec<AttachmentPayload>,
+    blob_tickets: AttachmentTickets,
     control: tokio::sync::mpsc::UnboundedReceiver<UiResponseFrame>,
     downloads: Option<Arc<DownloadManager>>,
 }
@@ -611,6 +702,7 @@ async fn run_prompt(run: PromptRun) {
         request,
         text,
         attachments,
+        blob_tickets,
         control,
         downloads,
     } = run;
@@ -631,6 +723,7 @@ async fn run_prompt(run: PromptRun) {
                 session_id: transport_request.session_id.clone(),
                 text,
                 attachments,
+                blob_tickets,
                 emit: Arc::new(move |event| match event {
                     PromptEvent::Delta { content, .. } => emit_deltas.push(&content),
                     other => {

@@ -2,7 +2,7 @@
 
 A standalone desktop and Android client for the Hermes Agent
 [`Iroh-channel`](https://github.com/Dima-Migunov/hermes-iroh-channel) plugin. It connects
-directly to the server over Iroh using ALPN `iroh-channel/2`, keeps its own stable identity, and
+directly to the server over Iroh using ALPN `iroh-channel/3`, keeps its own stable identity, and
 streams agent responses into a local chat UI. Hermes Agent, Python, and the server runtime do
 not need to be installed on the client machine.
 
@@ -15,8 +15,10 @@ The composer accepts images and files from the picker, drag-and-drop, and clipbo
 pending tray with previews, and renders attachments in the transcript. A prompt submitted while
 a response is generating joins that session's in-memory queue and starts automatically after the
 current turn reaches a terminal outcome. Attachments require a server plugin that supports the
-protocol-3 hello; older servers are rejected with an actionable update notice when
-an attachment is attempted.
+protocol-4 hello; older servers are rejected with an actionable update notice when
+an attachment is attempted. When the server advertises its blobs sidecar (`blobs-in` and
+`blobs_node_id`), heavy attachments upload over iroh-blobs instead of inline base64; otherwise the
+client falls back to inline chunks.
 
 <img src="docs/screenshot.png" alt="Hermes Iroh App" width="900" style="width: 900px; max-width: 100%; height: auto;">
 
@@ -497,11 +499,12 @@ session's lock immediately, and ignores every later frame from that request. The
 stays in the transcript with status `interrupted`, no error banner is shown, and the composer is
 available again right away.
 
-The Hermes turn may continue on the server after a stop; its output is discarded and never
-reaches the client. If a prompt sent immediately after a stop is rejected with `session_busy`,
-wait a moment and send it again. The client lock is already free; only the server's session slot
-is still settling. Deletion is rejected only while the named session is generating; idle sessions
-can be deleted even when another session is streaming.
+Stopping also cancels the active Hermes turn on the server. The local session lock is already
+free, while the server briefly reserves that session's slot until cancellation settles. A prompt
+sent immediately after a stop that the server rejects with `session_busy` is retried
+transparently by the client for about 6 seconds, so the follow-up starts once the server accepts
+it without showing a busy error. Deletion is rejected only while the named session is generating;
+idle sessions can be deleted even when another session is streaming.
 
 ### Deleting a session
 
@@ -645,33 +648,43 @@ dialog offers **Show in folder** instead.
 
 ## Release pairing and rollback
 
-This client speaks ALPN `iroh-channel/2` and hello protocol `3`. It requires the synchronized
-`hermes-iroh-channel` **2.0.0** plugin (or newer within the protocol-3 line); older plugin
-releases cannot exchange prompts with it. Install and restart the plugin on the Hermes host,
-then update the desktop app — not the other way round.
+This client speaks ALPN `iroh-channel/3` and hello protocol `4`. It requires the synchronized
+protocol-4 release of the `hermes-iroh-channel` plugin; older plugin releases cannot exchange
+prompts with it because ALPN `/3` and hello `4` are a breaking pair. Install and restart the
+plugin on the Hermes host, then update the desktop app — not the other way round. Keep the
+`package.json` version as the single source for app metadata (`npm run tauri:sync` updates the
+Tauri/Cargo manifest copies) and tag releases `v<version>` together with the matching plugin
+release.
 
-Rolling back requires downgrading **both** sides together: ALPN `iroh-channel/2` is intentionally
-incompatible with `iroh-channel/1`, so a 0.16 app cannot talk to a 1.x plugin and vice versa.
-History records stay readable across the rollback because the new UI fields are additive and
-older clients ignore them. Every desktop installer must remain at or below 25,000,000 bytes;
-the release workflow checks that budget before publishing.
+Rolling back requires downgrading **both** sides together: ALPN `iroh-channel/3` is intentionally
+incompatible with `iroh-channel/2`, so a protocol-3 app cannot talk to a protocol-4 plugin and
+vice versa. History and attachment storage records stay readable across the rollback because
+tickets are transient and no on-disk schema changed; every desktop installer must remain at or
+below 25,000,000 bytes, and the release workflow checks that budget before publishing.
 
 ## Protocol summary
 
-One bidirectional QUIC stream per prompt over an Iroh connection using ALPN `iroh-channel/2`.
+One bidirectional QUIC stream per prompt over an Iroh connection using ALPN `iroh-channel/3`.
+The endpoint also advertises the iroh-blobs ALPN while temporary attachment uploads may be active;
+the server sidecar dials it using a ticket from the prompt metadata.
 
 ### Capability probe
 
 Attachment and generative-UI support are negotiated per configured target on a throwaway stream;
-the ALPN stays `iroh-channel/2`, and text-only prompts never probe. The client writes the first
-line and finishes its write side; a protocol-3 server replies with the second line and finishes.
+the ALPN stays `iroh-channel/3`, and text-only prompts never probe. The client writes the first
+line and finishes its write side; a protocol-4 server replies with the second line and finishes.
 
 ```json
-{"type":"hello","protocol":3}
-{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","blobs-out"]}
-{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control","blobs-out"],"commands":true}
-{"type":"hello","protocol":3,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"model","description":"Switch the active model","category":"core","argument_mode":"options","args_hint":"<model>","aliases":["m"]}]}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-out","blobs-in"]}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-in"],"blobs_node_id":"<64-character hexadecimal sidecar node id>"}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-out","blobs-in"],"commands":true}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"model","description":"Switch the active model","category":"core","argument_mode":"options","args_hint":"<model>","aliases":["m"]}]}
 ```
+
+`blobs-in` is advertised together with a valid 64-character hexadecimal `blobs_node_id` only
+while the server's blobs sidecar is ready. The client enables temporary blob attachment uploads
+pinned to that sidecar node id; a missing or malformed `blobs-in`/`blobs_node_id` keeps the inline
+fallback. The negotiated result is cached per configured target for the application run.
 
 Adding `"commands":true` requests the bounded gateway command catalog on a dedicated probe; the
 composer sends it lazily on the first `/`, so text-only prompts and non-slash drafts never ask for
@@ -722,35 +735,54 @@ Server response (JSON Lines):
 
 ### Attachment prompts
 
-An attachment prompt carries metadata in the prompt line, then one or more chunk lines on the
-same stream before the write side is finished:
+An attachment prompt carries metadata in the prompt line. Entries without a `ticket` are followed
+by one or more chunk lines on the same stream before the write side is finished; entries with a
+`ticket` are transferred over iroh-blobs and send no inline chunks. Inline and blob entries may be
+mixed in one prompt:
 
 ```json
-{"type":"prompt","session_id":"s1","text":"what is wrong here?","attachments":[{"id":"a1","name":"error.png","mime":"image/png","size":123456}]}
-{"type":"attachment","id":"a1","data":"<base64>"}
+{"type":"prompt","session_id":"s1","text":"what is wrong here?","attachments":[{"id":"a1","name":"error.png","mime":"image/png","size":123456,"ticket":"<blob ticket>"},{"id":"a2","name":"notes.txt","mime":"text/plain","size":5}]}
+{"type":"attachment","id":"a2","data":"aGVsbG8="}
 ```
 
 - 1–10 attachments per prompt. Each id matches `[A-Za-z0-9_-]{1,64}` and is unique; `name` is a
   display-only safe basename of at most 255 characters (no `/`, `\`, or control characters);
   `mime` is non-empty and at most 255 characters; `size` is a positive integer of at most 10 MiB;
-  the declared total is at most 25 MiB. Empty text is valid only with at least one attachment.
-- Raw bytes are split into 36 KiB pieces, so every chunk stays below the 64 KiB JSON-line cap.
+  the declared total is at most 25 MiB for both inline and blob transfers. Empty text is valid
+  only with at least one attachment.
+- When `blobs-in` and a valid `blobs_node_id` are negotiated, the app stages each attachment's
+  raw bytes as a temporary blob in a private store under its app data directory, serves it on the
+  iroh-blobs ALPN from the existing endpoint, and includes its `ticket` in the prompt metadata.
+  Blob connections are accepted only from the advertised server sidecar node id. Temporary blobs
+  and tickets are scoped to the pending prompt and removed on terminal outcome, cancellation,
+  timeout, transport failure, disconnect, or shutdown; leftover temporary upload data is deleted
+  at startup. Tickets are bearer credentials and are never persisted in history or included in
+  logs or error messages.
+- When `blobs-in` is absent or invalid, or staging the temporary provider fails, the app sends the
+  attachment through the inline base64 chunk path without failing the prompt. There is no
+  automatic inline retry after the server reports a blob transfer error.
+- Inline bytes are split into 36 KiB pieces, so every chunk stays below the 64 KiB JSON-line cap.
   Each `data` value is canonical RFC 4648 base64 with padding and no whitespace. The server
-  concatenates decoded bytes by id and requires the total to equal `size` exactly.
-- Unknown ids, duplicate completion, missing files, early EOF, non-canonical base64, and size
-  mismatches are `invalid_attachment`; count/declared-size violations are `attachment_too_large`;
-  a validated file refused during staging is `attachment_rejected`. Oversized lines remain
-  `prompt_too_large`.
+  concatenates decoded bytes by id and requires the total to equal `size` exactly. Blob entries
+  are fetched by the server sidecar over iroh-blobs without base64 chunk frames.
+- Unknown ids, duplicate completion, missing files, early EOF, non-canonical base64, malformed
+  tickets, and size mismatches are `invalid_attachment`; count/declared-size violations are
+  `attachment_too_large`; a blob fetch or provider transfer that cannot complete is
+  `attachment_transfer_failed`; a validated file refused during staging is `attachment_rejected`.
+  Oversized lines remain `prompt_too_large`. The server validates the complete attachment set and
+  does not submit a partial prompt to the assistant.
 - The initial prompt line allows 30 seconds; attachment data allows 30 seconds of idle time
-  between chunks and 120 seconds total. Validation completes before session state, `start`, or
-  the agent turn, and the upload holds the session's one-in-flight slot. The client measures the
-  serialized prompt line (including attachment metadata) and rejects anything over 65,536 bytes
-  locally before writing it or appending the user message.
+  between inline chunks and 120 seconds total for inline chunks plus blob fetches. Validation
+  completes before session state, `start`, or the agent turn, and the upload holds the session's
+  one-in-flight slot. The client measures the final serialized prompt line (including attachment
+  metadata and any ticket values) and rejects anything over 65,536 bytes locally before writing
+  it or appending the user message. Cancelling during upload stops serving temporary blobs and
+  discards the partial prompt.
 
-Protocol 3 is intentionally incompatible with protocol 2. A server that predates protocol 3
+Protocol 4 is intentionally incompatible with protocol 3. A server that predates protocol 4
 answers the hello with `invalid_prompt`; the app then reports that a synchronized server upgrade
 is required, and no prompt bytes are sent for an attachment or UI-capable prompt. Text prompts
-also require the protocol-3 ALPN.
+also require the protocol-4 ALPN.
 
 ### Tool progress lines
 
@@ -804,7 +836,7 @@ vocabulary. UI calls do not need a progress line and render in arrival order.
   forms, layout, lists, tables, charts, citations, alerts, carousels, and icons. Images are
   limited to `data:` URLs, maps render as static place lists, citations never fetch their target,
   and diagrams show their source. No payload may load remote resources or execute HTML/script.
-- The legacy `⟨answer⟩` text marker is not a protocol-3 answer: if a user sends it, the server
+- The legacy `⟨answer⟩` text marker is not a protocol-4 answer: if a user sends it, the server
   treats it as an ordinary prompt. Answered blocks persist with their submitted summary; controls
   are disabled after submission and duplicate activations are ignored.
 - Rendering UI is an app capability, not Hermes tool registration. The synchronized plugin must
@@ -956,9 +988,10 @@ Matched tool calls are persisted with the assistant message as an additive optio
 | `startup reports an identity error` | `client.key` is unreadable or not 32 bytes. Restore the backup or deliberately delete it to create a new identity. |
 | Window does not start on Linux | Install the WebKitGTK 4.1 runtime (`libwebkit2gtk-4.1-0`) and a GTK-compatible desktop session. |
 | Settings will not save | A target is required and the ticket/NodeId must parse. If both fields are filled the ticket wins and the NodeId is dropped. The last valid settings remain active. |
-| `session_busy` after stopping | The server has not released that session's slot yet. Wait a moment and send the prompt again; the client lock is already free. |
-| “Update the Hermes Iroh-channel server…” when attaching | The server answered the protocol-3 hello with `invalid_prompt`, so it predates protocol 3. Upgrade the plugin; no prompt bytes are sent until both sides match. |
-| Attachment is rejected before sending | Files must be non-empty, at most 10 MiB each, and at most 25 MiB total for one draft (10 files maximum). The composer shows which limit was exceeded and keeps the rest of the draft. |
+| `session_busy` after stopping | The client retries transparently while the server cancels the stopped turn and briefly reserves the session slot; the local lock is already free. The error appears only if the server stays busy past the ~6 s retry window; send the prompt again shortly. |
+| “Update the Hermes Iroh-channel server…” when attaching | The server answered the protocol-4 hello with `invalid_prompt`, so it predates protocol 4. Upgrade the plugin; no prompt bytes are sent until both sides match. |
+| Attachment is rejected before sending | Files must be non-empty, at most 10 MiB each, and at most 25 MiB total for one draft (10 files maximum), and the final prompt line with any ticket metadata must fit 65,536 bytes. The composer shows which limit was exceeded and keeps the rest of the draft. |
+| Attachment upload reports `attachment_transfer_failed` | The server sidecar could not fetch a temporary blob from this client, for example because the sidecar is unavailable or the connection dropped during transfer. The temporary upload data was removed; retry, or upgrade the paired plugin/app so inline fallback or blob transfer is available. |
 | Clipboard image is not attached | The webview exposed no clipboard file or text and the backend could not read an image. Copy the image again or use the attach control; the draft is preserved. |
 | A prompt submitted during a response does not start yet | It is queued for that session. It starts automatically after the active turn completes, fails, or is stopped; use the queue's remove control to discard it. Queues are in memory only and clear on restart. |
 | A question appears as plain text instead of an interactive block | Hermes used its built-in `clarify` tool. Enable plugin tool override on the host (`plugins.entries.iroh-channel.allow_tool_override: true`), restart the gateway, and retry; the plugin then routes `clarify` through `prompt_user`. |
@@ -1118,7 +1151,8 @@ git tag --delete v0.2.1
 13. Start a long response, then choose the stop button; repeat with `Escape`. Expected: the
     primary action shows the square stop icon while generating, the partial answer stays visible and
     is marked interrupted, no error banner appears, and another prompt can be sent immediately.
-    If the server briefly answers `session_busy`, retrying after a moment succeeds.
+    If the server briefly answers `session_busy`, the client retries transparently and the
+    follow-up starts once the server accepts it.
 14. With `Iroh-channel` plugin 1.2.0 or newer running on the server, send a prompt. Expected:
     small right-aligned text under the message field shows the model, output token throughput,
     compact context, and estimated cost from the latest completed response, separated by ` · `,

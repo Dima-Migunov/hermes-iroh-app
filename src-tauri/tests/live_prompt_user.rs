@@ -1,4 +1,4 @@
-//! Manual protocol-3 live check. Run only with an explicitly configured host:
+//! Manual protocol-4 live check. Run only with an explicitly configured host:
 //!
 //! ```bash
 //! HERMES_IROH_TEST_TICKET='...' HERMES_IROH_TEST_KEY=/path/to/client.key \
@@ -64,6 +64,7 @@ async fn live_prompt_user_continues_the_same_turn() {
                            reply with exactly the answer I chose."
                         .to_owned(),
                     attachments: Vec::new(),
+                    blob_tickets: Default::default(),
                     emit: Arc::new(move |event| {
                         emitted.lock().expect("events").push(event);
                     }),

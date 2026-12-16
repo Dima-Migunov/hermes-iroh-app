@@ -181,7 +181,9 @@ export function createChatModelAdapter(
           return
         }
         let submission: Awaited<ReturnType<PromptBridge['sendPrompt']>> | null = null
-        for (let attempt = 0; attempt <= 3; attempt += 1) {
+        // Cover the server's ~5 s cancellation-settlement window after Stop.
+        const maxBusyRetries = 30
+        for (let attempt = 0; attempt <= maxBusyRetries; attempt += 1) {
           if (options.abortSignal.aborted) {
             yield {
               content: [],
@@ -205,7 +207,7 @@ export function createChatModelAdapter(
               }
               return
             }
-            if (!isBusyError(error) || attempt === 3) throw error
+            if (!isBusyError(error) || attempt === maxBusyRetries) throw error
             const retry = await waitForRetry(options.abortSignal)
             if (!retry) {
               yield {

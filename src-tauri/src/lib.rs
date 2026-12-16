@@ -1,4 +1,5 @@
 pub mod attachments;
+pub mod blob_upload;
 pub mod commands;
 pub mod downloads;
 pub mod errors;
@@ -47,7 +48,7 @@ use crate::storage::data_dir::data_dir;
 #[cfg(mobile)]
 use crate::storage::data_dir::resolve_android_data_dir;
 use crate::storage::data_dir::{
-    blob_store_dir, config_path, downloads_dir, downloads_state_path, history_dir,
+    blob_store_dir, blob_uploads_dir, config_path, downloads_dir, downloads_state_path, history_dir,
 };
 use crate::storage::history::HistoryStore;
 use crate::storage::keys::{load_identity, ClientIdentity};
@@ -132,6 +133,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
             directory.display()
         ));
     }
+    crate::blob_upload::cleanup_stale_uploads(&blob_uploads_dir(&directory));
     let identity = load_identity_for_startup(&directory, &mut notices)?;
 
     let mut config_store = ConfigStore::with_validator(
@@ -223,12 +225,15 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         })
     };
 
-    let client = Arc::new(IrohClient::new(
-        identity.secret_key.clone(),
-        Arc::clone(&get_config),
-        Some(on_status),
-        None,
-    ));
+    let client = Arc::new(
+        IrohClient::new(
+            identity.secret_key.clone(),
+            Arc::clone(&get_config),
+            Some(on_status),
+            None,
+        )
+        .with_blob_upload_dir(blob_uploads_dir(&directory)),
+    );
     let supervisor = Arc::new(ConnectionSupervisor::new(
         Arc::clone(&client),
         get_config,

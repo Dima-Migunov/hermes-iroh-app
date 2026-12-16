@@ -8,12 +8,13 @@ import {
 } from '@shared/protocol'
 
 describe('transport protocol types', () => {
-  it('exposes the ALPN-2 and hello protocol-3 constants', () => {
-    expect(ALPN_PROTOCOL).toBe('iroh-channel/2')
-    expect(HELLO_PROTOCOL_VERSION).toBe(3)
+  it('exposes the ALPN-3 and hello protocol-4 constants', () => {
+    expect(ALPN_PROTOCOL).toBe('iroh-channel/3')
+    expect(HELLO_PROTOCOL_VERSION).toBe(4)
     expectTypeOf<HelloFrame>().toEqualTypeOf<{
       type: 'hello'
-      protocol: 3
+      protocol: 4
+      features: string[]
       commands?: true
     }>()
   })

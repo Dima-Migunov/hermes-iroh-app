@@ -1,23 +1,27 @@
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use iroh::endpoint::{Connection, Endpoint};
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::SecretKey;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, OnceCell};
 use tokio_util::sync::CancellationToken;
 
+use crate::blob_upload::{BlobUploadHandler, BlobUploadService};
 use crate::errors::{map_iroh_error_with, AppError, ErrorCode};
 use crate::iroh::bindings::endpoint_builder;
 use crate::line_decoder::LineDecoder;
 use crate::protocol::{
     parse_delete_session_response, parse_model_catalog, parse_server_frame,
-    serialize_attachment_frames, serialize_delete_session_request, serialize_models_request,
-    serialize_prompt, serialize_ui_response, AttachmentPayload, ClientConfig, ConnectionState,
-    ConnectionStatus, HelloFrame, ModelCatalog, PromptEvent, PromptStateMachine, ServerFeatures,
-    SlashCommand, SlashCommandArgumentMode, UiResponseFrame, HELLO_PROTOCOL_VERSION,
+    serialize_attachment_frames_with_tickets, serialize_delete_session_request,
+    serialize_models_request, serialize_prompt_with_tickets, serialize_ui_response,
+    AttachmentPayload, AttachmentTickets, ClientConfig, ConnectionState, ConnectionStatus,
+    HelloFrame, ModelCatalog, PromptEvent, PromptStateMachine, ServerFeatures, SlashCommand,
+    SlashCommandArgumentMode, UiResponseFrame, HELLO_PROTOCOL_VERSION,
 };
 use crate::targets::resolve_address;
 
@@ -145,6 +149,7 @@ pub struct PromptStreamRequest {
     pub session_id: String,
     pub text: String,
     pub attachments: Vec<AttachmentPayload>,
+    pub blob_tickets: AttachmentTickets,
     pub emit: EventEmitter,
     pub cancel: CancellationToken,
     pub control: tokio::sync::mpsc::UnboundedReceiver<UiResponseFrame>,
@@ -186,6 +191,10 @@ fn is_unreachable(error: &AppError) -> bool {
     )
 }
 
+fn valid_blobs_node_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn parse_server_features_response(line: &str) -> Result<ServerFeatures, AppError> {
     let response: serde_json::Value = serde_json::from_str(line)
         .map_err(|_| AppError::protocol("The server returned an invalid capability response."))?;
@@ -209,9 +218,20 @@ fn parse_server_features_response(line: &str) -> Result<ServerFeatures, AppError
                             .any(|feature| feature.as_str() == Some(name))
                     })
             };
+            let blobs_node_id = has("blobs-in")
+                .then(|| {
+                    response
+                        .get("blobs_node_id")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|id| valid_blobs_node_id(id))
+                        .map(str::to_owned)
+                })
+                .flatten();
             Ok(ServerFeatures {
                 attachments: has("attachments"),
                 blobs_out: has("blobs-out"),
+                blobs_in: blobs_node_id.is_some(),
+                blobs_node_id,
                 models: has("models"),
                 session_delete: has("session-delete"),
                 commands: parse_command_catalog(response.get("commands")),
@@ -234,6 +254,16 @@ fn parse_server_features_response(line: &str) -> Result<ServerFeatures, AppError
         _ => Err(AppError::protocol(
             "The server returned an invalid capability response.",
         )),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RejectIncomingChannel;
+
+impl ProtocolHandler for RejectIncomingChannel {
+    async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+        connection.close(1u32.into(), b"not accepted");
+        Ok(())
     }
 }
 
@@ -286,6 +316,9 @@ pub struct IrohClient {
     attachment_upload_timeout: Duration,
     attachment_chunk_idle_timeout: Duration,
     endpoint: Mutex<Option<Endpoint>>,
+    blob_upload_root: Option<PathBuf>,
+    blob_uploads: OnceCell<Arc<BlobUploadService>>,
+    blob_router: Mutex<Option<Router>>,
     capability: Mutex<Option<(ClientConfig, Option<bool>)>>,
     command_catalog: Mutex<Option<(ClientConfig, Vec<SlashCommand>)>>,
     /// Serializes capability/control streams. The gateway caps streams per node, and a
@@ -326,6 +359,9 @@ impl IrohClient {
             attachment_upload_timeout: ATTACHMENT_UPLOAD_TIMEOUT,
             attachment_chunk_idle_timeout: ATTACHMENT_CHUNK_IDLE_TIMEOUT,
             endpoint: Mutex::new(None),
+            blob_upload_root: None,
+            blob_uploads: OnceCell::new(),
+            blob_router: Mutex::new(None),
             capability: Mutex::new(None),
             command_catalog: Mutex::new(None),
             control: Mutex::new(()),
@@ -345,6 +381,40 @@ impl IrohClient {
             attempts_in_flight: AtomicUsize::new(0),
             #[cfg(test)]
             max_attempts_in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn with_blob_upload_dir(mut self, root: PathBuf) -> Self {
+        self.blob_upload_root = Some(root);
+        self
+    }
+
+    async fn blob_upload_service(&self) -> Arc<BlobUploadService> {
+        let root = self.blob_upload_root.clone();
+        self.blob_uploads
+            .get_or_init(move || async move { Arc::new(BlobUploadService::new(root)) })
+            .await
+            .clone()
+    }
+
+    /// Stages attachments as temporary raw blobs and returns their transient tickets.
+    pub async fn prepare_blob_uploads(
+        &self,
+        request_id: &str,
+        attachments: &[AttachmentPayload],
+        blobs_node_id: &str,
+    ) -> Result<AttachmentTickets, AppError> {
+        let service = self.blob_upload_service().await;
+        let endpoint = self.endpoint().await?;
+        service
+            .prepare(request_id, attachments, blobs_node_id, &endpoint)
+            .await
+    }
+
+    /// Stops serving and removes temporary uploads for one prompt request.
+    pub async fn cleanup_blob_uploads(&self, request_id: &str) {
+        if let Some(service) = self.blob_uploads.get() {
+            service.cleanup(request_id).await;
         }
     }
 
@@ -670,7 +740,7 @@ impl IrohClient {
         })
     }
 
-    /// Sends this client's protocol-3 hello and returns the server's features.
+    /// Sends this client's protocol-4 hello and returns the server's features.
     ///
     /// The server records `blobs-out` opt-in per node when it sees the hello, so this
     /// must run on the current connection before a prompt can receive `file_ref`
@@ -883,6 +953,9 @@ impl IrohClient {
         if let Some(cancel) = self.connecting.lock().await.take() {
             cancel.cancel();
         }
+        if let Some(service) = self.blob_uploads.get() {
+            service.cleanup_all().await;
+        }
 
         let connection = {
             let mut slot = self.shared.connection.lock().await;
@@ -906,6 +979,10 @@ impl IrohClient {
             }
         };
         if !keep_endpoint {
+            let router = self.blob_router.lock().await.take();
+            if let Some(router) = router {
+                let _ = router.shutdown().await;
+            }
             let endpoint = self.endpoint.lock().await.take();
             if let Some(endpoint) = endpoint {
                 endpoint.close().await;
@@ -918,6 +995,13 @@ impl IrohClient {
     pub async fn close(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.disconnect().await;
+        if let Some(service) = self.blob_uploads.get() {
+            service.cleanup_all().await;
+        }
+        let router = self.blob_router.lock().await.take();
+        if let Some(router) = router {
+            let _ = router.shutdown().await;
+        }
         let endpoint = self.endpoint.lock().await.take();
         if let Some(endpoint) = endpoint {
             endpoint.close().await;
@@ -925,6 +1009,12 @@ impl IrohClient {
     }
 
     pub async fn stream_prompt(&self, request: PromptStreamRequest) {
+        let request_id = request.request_id.clone();
+        self.stream_prompt_inner(request).await;
+        self.cleanup_blob_uploads(&request_id).await;
+    }
+
+    async fn stream_prompt_inner(&self, request: PromptStreamRequest) {
         let cancel = request.cancel.clone();
         let emit = Arc::clone(&request.emit);
         let successes = &self.successful_prompts;
@@ -955,7 +1045,12 @@ impl IrohClient {
         };
         let (mut send, mut recv) = connection;
 
-        let line = serialize_prompt(&request.session_id, &request.text, &request.attachments);
+        let line = serialize_prompt_with_tickets(
+            &request.session_id,
+            &request.text,
+            &request.attachments,
+            &request.blob_tickets,
+        );
         let written = tokio::select! {
             _ = cancel.cancelled() => None,
             result = send.write_all(line.as_bytes()) => Some(result),
@@ -975,7 +1070,8 @@ impl IrohClient {
             Some(Ok(())) => {}
         }
 
-        let attachment_frames = serialize_attachment_frames(&request.attachments);
+        let attachment_frames =
+            serialize_attachment_frames_with_tickets(&request.attachments, &request.blob_tickets);
         if !attachment_frames.is_empty() {
             let deadline = tokio::time::Instant::now() + self.attachment_upload_timeout;
             let timeout_error = AppError::new(
@@ -1303,12 +1399,18 @@ impl IrohClient {
         let config = (self.get_config)();
         let relay_mode = crate::iroh::bindings::relay_mode_for(config.relay_url.as_deref())?;
         let endpoint = endpoint_builder(&self.secret_key)
-            .alpns(vec![ALPN_PROTOCOL.to_vec()])
+            .alpns(vec![ALPN_PROTOCOL.to_vec(), iroh_blobs::ALPN.to_vec()])
             .relay_mode(relay_mode)
             .bind()
             .await
             .map_err(|error| map_iroh_error_with(&error, false))?;
+        let service = self.blob_upload_service().await;
+        let router = Router::builder(endpoint.clone())
+            .accept(ALPN_PROTOCOL, RejectIncomingChannel)
+            .accept(iroh_blobs::ALPN, BlobUploadHandler::new(service))
+            .spawn();
 
+        *self.blob_router.lock().await = Some(router);
         *slot = Some(endpoint.clone());
         Ok(endpoint)
     }
@@ -1325,7 +1427,19 @@ impl IrohClient {
         let attempt = endpoint.connect(address, ALPN_PROTOCOL);
         match tokio::time::timeout(self.connect_timeout, attempt).await {
             Ok(Ok(connection)) => Ok(connection),
-            Ok(Err(error)) => Err(map_iroh_error_with(&error, false)),
+            Ok(Err(error)) => {
+                let detail = error.to_string().to_lowercase();
+                let unsupported_alpn = detail.contains("peer doesn't support any known protocol")
+                    || detail.contains("no application protocol")
+                    || detail.contains("alpn");
+                if unsupported_alpn {
+                    return Err(AppError::new(
+                        ErrorCode::Protocol,
+                        "The server does not accept iroh-channel/3. Update the Hermes Iroh-channel plugin and this app together to a matching paired release.",
+                    ));
+                }
+                Err(map_iroh_error_with(&error, false))
+            }
             Err(_) => Err(AppError::new(
                 ErrorCode::Timeout,
                 format!(

@@ -5,15 +5,22 @@ use serde_json::{Number, Value};
 
 use crate::errors::ErrorCode;
 
-/// ALPN bytes negotiated with the server (UTF-8 `iroh-channel/2`).
-pub const ALPN_PROTOCOL: &[u8] = b"iroh-channel/2";
+/// ALPN bytes negotiated with the server (UTF-8 `iroh-channel/3`).
+pub const ALPN_PROTOCOL: &[u8] = b"iroh-channel/3";
 
-/// Hello probe protocol version (`{"type":"hello","protocol":3}`).
-pub const HELLO_PROTOCOL_VERSION: u32 = 3;
+/// Hello probe protocol version (`{"type":"hello","protocol":4}`).
+pub const HELLO_PROTOCOL_VERSION: u32 = 4;
 
-/// Features this client advertises in its protocol-3 hello. `blobs-out` opts in to
-/// receiving `file_ref` frames; unknown entries are ignored by older servers.
-pub const HELLO_FEATURES: &[&str] = &["attachments", "generative-ui", "ui-control", "blobs-out"];
+/// Features this client advertises in its protocol-4 hello. `blobs-out` opts in to
+/// receiving `file_ref` frames, `blobs-in` opts in to uploading attachments as temporary
+/// iroh-blobs blobs; unknown entries are ignored by older servers.
+pub const HELLO_FEATURES: &[&str] = &[
+    "attachments",
+    "generative-ui",
+    "ui-control",
+    "blobs-out",
+    "blobs-in",
+];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HelloFrame {
@@ -103,6 +110,8 @@ pub struct ModelCatalog {
 pub struct ServerFeatures {
     pub attachments: bool,
     pub blobs_out: bool,
+    pub blobs_in: bool,
+    pub blobs_node_id: Option<String>,
     pub models: bool,
     pub session_delete: bool,
     pub commands: Vec<SlashCommand>,
@@ -765,6 +774,8 @@ struct ClientAttachmentMetadata<'a> {
     name: &'a str,
     mime: &'a str,
     size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ticket: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -791,7 +802,19 @@ pub const MAX_PROMPT_LINE_BYTES: usize = 65_536;
 pub const MAX_NON_DELTA_FRAME_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_NON_DELTA_FRAMES: usize = 1_024;
 
+/// Transient blob ticket metadata keyed by attachment id. Never persisted or logged.
+pub type AttachmentTickets = std::collections::HashMap<String, String>;
+
 pub fn serialize_prompt(session_id: &str, text: &str, attachments: &[AttachmentPayload]) -> String {
+    serialize_prompt_with_tickets(session_id, text, attachments, &AttachmentTickets::new())
+}
+
+pub fn serialize_prompt_with_tickets(
+    session_id: &str,
+    text: &str,
+    attachments: &[AttachmentPayload],
+    tickets: &AttachmentTickets,
+) -> String {
     let frame = ClientPromptFrame {
         kind: "prompt",
         session_id,
@@ -803,6 +826,7 @@ pub fn serialize_prompt(session_id: &str, text: &str, attachments: &[AttachmentP
                 name: &attachment.name,
                 mime: &attachment.mime,
                 size: attachment.size,
+                ticket: tickets.get(&attachment.id).map(String::as_str),
             })
             .collect(),
     };
@@ -813,10 +837,20 @@ pub fn serialize_prompt(session_id: &str, text: &str, attachments: &[AttachmentP
 }
 
 pub fn serialize_attachment_frames(attachments: &[AttachmentPayload]) -> String {
+    serialize_attachment_frames_with_tickets(attachments, &AttachmentTickets::new())
+}
+
+pub fn serialize_attachment_frames_with_tickets(
+    attachments: &[AttachmentPayload],
+    tickets: &AttachmentTickets,
+) -> String {
     let mut frames = String::new();
     let encoded_chunk_bytes = ATTACHMENT_CHUNK_BYTES / 3 * 4;
 
     for attachment in attachments {
+        if tickets.contains_key(&attachment.id) {
+            continue;
+        }
         for chunk in attachment.data.as_bytes().chunks(encoded_chunk_bytes) {
             let frame = ClientAttachmentFrame {
                 kind: "attachment",
@@ -1810,6 +1844,43 @@ mod tests {
     }
 
     #[test]
+    fn serializes_blob_tickets_and_skips_inline_frames_for_ticketed_entries() {
+        let inline = AttachmentPayload {
+            id: "a1".to_owned(),
+            kind: AttachmentKind::File,
+            name: "notes.txt".to_owned(),
+            mime: "text/plain".to_owned(),
+            size: 5,
+            data: "aGVsbG8=".to_owned(),
+        };
+        let blob = AttachmentPayload {
+            id: "a2".to_owned(),
+            kind: AttachmentKind::Image,
+            name: "photo.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: 4,
+            data: "AAECAw==".to_owned(),
+        };
+        let mut tickets = AttachmentTickets::new();
+        tickets.insert("a2".to_owned(), "blob-ticket-value".to_owned());
+        let attachments = vec![inline, blob];
+
+        let line = serialize_prompt_with_tickets("s1", "look", &attachments, &tickets);
+        let parsed: Value = serde_json::from_str(&line).expect("prompt json");
+        assert_eq!(parsed["attachments"][0].get("ticket"), None);
+        assert_eq!(parsed["attachments"][1]["ticket"], "blob-ticket-value");
+
+        let frames = serialize_attachment_frames_with_tickets(&attachments, &tickets);
+        let lines: Vec<&str> = frames.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let frame: Value = serde_json::from_str(lines[0]).expect("frame json");
+        assert_eq!(frame["id"], "a1");
+
+        let blob_only = serialize_attachment_frames_with_tickets(&attachments[1..], &tickets);
+        assert!(blob_only.is_empty());
+    }
+
+    #[test]
     fn serializes_multi_chunk_attachment_frames_independently() {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
 
@@ -2220,6 +2291,29 @@ mod tests {
     }
 
     #[test]
+    fn treats_attachment_transfer_failed_as_a_terminal_server_error() {
+        let line = r#"{"type":"error","message":"attachment_transfer_failed"}"#;
+        let frame = parse_server_frame(line).expect("parse").expect("frame");
+        let (events, settled) = run(|machine| {
+            machine.handle_frame(ServerFrame::Start {
+                session_id: "session-1".to_owned(),
+            });
+            machine.handle_frame(frame);
+            machine.handle_frame(ServerFrame::Delta {
+                content: "ignored".to_owned(),
+            });
+        });
+
+        assert_eq!(event_types(&events), vec!["start", "error"]);
+        assert!(settled);
+        assert!(matches!(
+            &events[1],
+            PromptEvent::Error { code: ErrorCode::Server, message, .. }
+                if message == "attachment_transfer_failed"
+        ));
+    }
+
+    #[test]
     fn preserves_a_server_error_message_and_ignores_later_frames() {
         let (events, settled) = run(|machine| {
             machine.handle_frame(ServerFrame::Start {
@@ -2609,23 +2703,23 @@ mod tests {
     }
 
     #[test]
-    fn shares_the_alpn2_and_hello3_protocol_constants() {
-        assert_eq!(ALPN_PROTOCOL, b"iroh-channel/2".as_slice());
-        assert_eq!(HELLO_PROTOCOL_VERSION, 3);
+    fn shares_the_alpn3_and_hello4_protocol_constants() {
+        assert_eq!(ALPN_PROTOCOL, b"iroh-channel/3".as_slice());
+        assert_eq!(HELLO_PROTOCOL_VERSION, 4);
         assert_eq!(
             serde_json::to_value(HelloFrame::current()).expect("serialize"),
             serde_json::json!({
                 "type": "hello",
-                "protocol": 3,
-                "features": ["attachments", "generative-ui", "ui-control", "blobs-out"]
+                "protocol": 4,
+                "features": ["attachments", "generative-ui", "ui-control", "blobs-out", "blobs-in"]
             })
         );
         assert_eq!(
             serde_json::to_value(HelloFrame::requesting_commands()).expect("serialize"),
             serde_json::json!({
                 "type": "hello",
-                "protocol": 3,
-                "features": ["attachments", "generative-ui", "ui-control", "blobs-out"],
+                "protocol": 4,
+                "features": ["attachments", "generative-ui", "ui-control", "blobs-out", "blobs-in"],
                 "commands": true
             })
         );

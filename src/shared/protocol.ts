@@ -10,15 +10,16 @@ export interface ClientConfig {
   relayUrl: string | null
 }
 
-/** ALPN bytes negotiated with the server (UTF-8 `iroh-channel/2`). */
-export const ALPN_PROTOCOL = 'iroh-channel/2'
+/** ALPN bytes negotiated with the server (UTF-8 `iroh-channel/3`). */
+export const ALPN_PROTOCOL = 'iroh-channel/3'
 
-/** Hello probe protocol version (`{"type":"hello","protocol":3}`). */
-export const HELLO_PROTOCOL_VERSION = 3
+/** Hello probe protocol version (`{"type":"hello","protocol":4}`). */
+export const HELLO_PROTOCOL_VERSION = 4
 
 export interface HelloFrame {
   type: 'hello'
   protocol: typeof HELLO_PROTOCOL_VERSION
+  features: string[]
   commands?: true
 }
 
@@ -26,6 +27,7 @@ export interface HelloResponseFrame {
   type: 'hello'
   protocol: number
   features: string[]
+  blobs_node_id?: string
   commands?: SlashCommand[]
 }
 

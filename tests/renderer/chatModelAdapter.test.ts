@@ -513,34 +513,112 @@ describe('createChatModelAdapter', () => {
   })
 
   it('retries a transient busy submission after 200 ms', async () => {
-    const bridge = fakeBridge()
-    bridge.sendPrompt
-      .mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'busy' }))
-      .mockResolvedValueOnce({ requestId: 'request-1' })
-    const adapter = createChatModelAdapter(bridge.api, 'session-a')
-    const settled = collect(adapter.run(runOptions())).then(
-      (updates) => ({ updates }),
-      (error) => ({ error }),
-    )
+    vi.useFakeTimers()
+    try {
+      const bridge = fakeBridge()
+      bridge.sendPrompt
+        .mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'busy' }))
+        .mockResolvedValueOnce({ requestId: 'request-1' })
+      const adapter = createChatModelAdapter(bridge.api, 'session-a')
+      const settled = collect(adapter.run(runOptions())).then(
+        (updates) => ({ updates }),
+        (error) => ({ error }),
+      )
 
-    await vi.waitFor(() => expect(bridge.sendPrompt).toHaveBeenCalledTimes(2))
-    bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
-    expect(await settled).not.toHaveProperty('error')
-    expect(bridge.sendPrompt).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(bridge.sendPrompt).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(199)
+      expect(bridge.sendPrompt).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(bridge.sendPrompt).toHaveBeenCalledTimes(2)
+
+      bridge.emit({ requestId: 'request-1', type: 'done', sessionId: 'session-a' })
+      expect(await settled).not.toHaveProperty('error')
+      expect(bridge.sendPrompt).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
-  it('fails after the initial busy attempt and three retries', async () => {
-    const bridge = fakeBridge()
-    bridge.sendPrompt.mockRejectedValue(
-      Object.assign(new Error('busy'), { code: 'busy' }),
-    )
-    const adapter = createChatModelAdapter(bridge.api, 'session-a')
+  it('retries an immediate follow-up prompt after stopping a response', async () => {
+    vi.useFakeTimers()
+    try {
+      const bridge = fakeBridge()
+      bridge.cancelPrompt.mockResolvedValue(true)
+      bridge.sendPrompt
+        .mockResolvedValueOnce({ requestId: 'request-1' })
+        .mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'busy' }))
+        .mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'busy' }))
+        .mockResolvedValueOnce({ requestId: 'request-2' })
+      const firstController = new AbortController()
+      const firstAdapter = createChatModelAdapter(bridge.api, 'session-a')
+      const firstStream = firstAdapter.run(
+        runOptions('first', firstController.signal),
+      )
+      const firstUpdate = firstStream.next()
+      await vi.advanceTimersByTimeAsync(0)
+      bridge.emit({ requestId: 'request-1', type: 'start', sessionId: 'session-a' })
+      expect((await firstUpdate).value).toEqual({
+        content: [],
+        status: { type: 'running' },
+      })
 
-    await expect(collect(adapter.run(runOptions()))).rejects.toMatchObject({
-      code: 'busy',
-    })
-    expect(bridge.sendPrompt).toHaveBeenCalledTimes(4)
-    expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+      firstController.abort()
+      expect((await firstStream.next()).value).toEqual({
+        content: [],
+        status: { type: 'incomplete', reason: 'cancelled' },
+      })
+      expect((await firstStream.next()).done).toBe(true)
+      expect(bridge.cancelPrompt).toHaveBeenCalledWith({ sessionId: 'session-a' })
+
+      const followUpAdapter = createChatModelAdapter(bridge.api, 'session-a')
+      const settled = collect(followUpAdapter.run(runOptions('follow-up'))).then(
+        (updates) => ({ updates }),
+        (error) => ({ error }),
+      )
+
+      await vi.advanceTimersByTimeAsync(0)
+      expect(bridge.sendPrompt).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(bridge.sendPrompt).toHaveBeenCalledTimes(3)
+      await vi.advanceTimersByTimeAsync(200)
+      expect(bridge.sendPrompt).toHaveBeenCalledTimes(4)
+
+      bridge.emit({ requestId: 'request-2', type: 'done', sessionId: 'session-a' })
+      const result = await settled
+      expect(result).not.toHaveProperty('error')
+      if (!('updates' in result)) throw result.error
+      expect(result.updates.at(-1)).toEqual({
+        content: [],
+        status: { type: 'complete', reason: 'stop' },
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('fails after the initial busy attempt and thirty retries', async () => {
+    vi.useFakeTimers()
+    try {
+      const bridge = fakeBridge()
+      bridge.sendPrompt.mockRejectedValue(
+        Object.assign(new Error('busy'), { code: 'busy' }),
+      )
+      const adapter = createChatModelAdapter(bridge.api, 'session-a')
+      const settled = collect(adapter.run(runOptions())).then(
+        (updates) => ({ updates }),
+        (error) => ({ error }),
+      )
+
+      await vi.advanceTimersByTimeAsync(31 * 200)
+      const result = await settled
+      expect(result).toHaveProperty('error')
+      if ('error' in result) expect(result.error).toMatchObject({ code: 'busy' })
+      expect(bridge.sendPrompt).toHaveBeenCalledTimes(31)
+      expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('does not retry non-busy submission errors', async () => {
@@ -558,34 +636,34 @@ describe('createChatModelAdapter', () => {
   })
 
   it('stops busy retries when aborted during the delay', async () => {
-    const bridge = fakeBridge()
-    const first = deferred<{ requestId: string }>()
-    bridge.sendPrompt.mockReturnValueOnce(first.promise)
-    const controller = new AbortController()
-    const adapter = createChatModelAdapter(bridge.api, 'session-a')
-    const settled = collect(
-      adapter.run(runOptions('hello', controller.signal)),
-    ).then(
-      (updates) => ({ updates }),
-      (error) => ({ error }),
-    )
+    vi.useFakeTimers()
+    try {
+      const bridge = fakeBridge()
+      bridge.sendPrompt.mockRejectedValue(
+        Object.assign(new Error('busy'), { code: 'busy' }),
+      )
+      const controller = new AbortController()
+      const adapter = createChatModelAdapter(bridge.api, 'session-a')
+      const settled = collect(
+        adapter.run(runOptions('hello', controller.signal)),
+      )
 
-    await vi.waitFor(() => expect(bridge.sendPrompt).toHaveBeenCalledOnce())
-    first.reject(Object.assign(new Error('busy'), { code: 'busy' }))
-    await Promise.resolve()
-    controller.abort()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(bridge.sendPrompt).toHaveBeenCalledOnce()
+      controller.abort()
 
-    expect(await settled).toEqual({
-      updates: [
+      expect(await settled).toEqual([
         {
           content: [],
           status: { type: 'incomplete', reason: 'cancelled' },
         },
-      ],
-    })
-    expect(bridge.sendPrompt).toHaveBeenCalledOnce()
-    expect(bridge.cancelPrompt).not.toHaveBeenCalled()
-    expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+      ])
+      expect(bridge.sendPrompt).toHaveBeenCalledOnce()
+      expect(bridge.cancelPrompt).not.toHaveBeenCalled()
+      expect(bridge.unsubscribe).toHaveBeenCalledOnce()
+    } finally {
+      vi.useRealTimers()
+    }
   })
   it('pauses on tool_wait, keeps the generator open, and resumes the same prompt', async () => {
     const bridge = fakeBridge()

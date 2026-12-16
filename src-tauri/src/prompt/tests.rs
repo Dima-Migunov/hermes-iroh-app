@@ -1,8 +1,9 @@
 use super::*;
 use crate::events::EventSink;
 use crate::protocol::{
-    AppNotice, AttachmentKind, ConnectionStatus, MessageRole, PromptEvent, ResponseMetadata,
-    ToolCall, UiResponseType, UiToolMetadata, UiToolMode,
+    serialize_attachment_frames_with_tickets, AppNotice, AttachmentKind, ConnectionStatus,
+    MessageRole, PromptEvent, ResponseMetadata, ToolCall, UiResponseType, UiToolMetadata,
+    UiToolMode,
 };
 use crate::sessions::{SessionStore, SessionStoreOptions};
 use crate::storage::history::HistoryStore;
@@ -61,6 +62,9 @@ type TransportFn =
 struct FakeTransport {
     handler: TransportFn,
     support: Result<bool, AppError>,
+    blobs_node_id: Option<String>,
+    prepare: Option<Arc<dyn Fn(&str) -> Result<AttachmentTickets, AppError> + Send + Sync>>,
+    cleanup: Option<Arc<dyn Fn(&str) + Send + Sync>>,
 }
 
 impl PromptTransport for FakeTransport {
@@ -80,11 +84,36 @@ impl PromptTransport for FakeTransport {
             Ok(ServerFeatures {
                 attachments,
                 blobs_out: attachments,
+                blobs_in: self.blobs_node_id.is_some(),
+                blobs_node_id: self.blobs_node_id.clone(),
                 models: false,
                 session_delete: false,
                 commands: Vec::new(),
             })
         })
+    }
+
+    fn prepare_blob_uploads<'a>(
+        &'a self,
+        request_id: &'a str,
+        _attachments: &'a [AttachmentPayload],
+        _blobs_node_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<AttachmentTickets, AppError>> + Send + 'a>> {
+        let result = match &self.prepare {
+            Some(prepare) => prepare(request_id),
+            None => Ok(AttachmentTickets::new()),
+        };
+        Box::pin(async move { result })
+    }
+
+    fn cleanup_blob_uploads<'a>(
+        &'a self,
+        request_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        if let Some(cleanup) = &self.cleanup {
+            cleanup(request_id);
+        }
+        Box::pin(async {})
     }
 
     fn stream_prompt<'a>(
@@ -116,10 +145,30 @@ impl Harness {
         Self::new_with(handler, Ok(true), Some(downloads)).await
     }
 
+    async fn new_with_blobs(
+        handler: TransportFn,
+        blobs_node_id: Option<String>,
+        prepare: Option<Arc<dyn Fn(&str) -> Result<AttachmentTickets, AppError> + Send + Sync>>,
+        cleanup: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    ) -> Self {
+        Self::new_with_options(handler, Ok(true), None, blobs_node_id, prepare, cleanup).await
+    }
+
     async fn new_with(
         handler: TransportFn,
         support: Result<bool, AppError>,
         downloads: Option<Arc<DownloadManager>>,
+    ) -> Self {
+        Self::new_with_options(handler, support, downloads, None, None, None).await
+    }
+
+    async fn new_with_options(
+        handler: TransportFn,
+        support: Result<bool, AppError>,
+        downloads: Option<Arc<DownloadManager>>,
+        blobs_node_id: Option<String>,
+        prepare: Option<Arc<dyn Fn(&str) -> Result<AttachmentTickets, AppError> + Send + Sync>>,
+        cleanup: Option<Arc<dyn Fn(&str) + Send + Sync>>,
     ) -> Self {
         let directory = tempfile::tempdir().expect("temp dir").keep();
         let sessions = SessionStore::new(
@@ -136,7 +185,13 @@ impl Harness {
             .expect("active session");
 
         let sink = RecordingSink::new();
-        let transport: PromptTransportRef = Arc::new(FakeTransport { handler, support });
+        let transport: PromptTransportRef = Arc::new(FakeTransport {
+            handler,
+            support,
+            blobs_node_id,
+            prepare,
+            cleanup,
+        });
         let next_request = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let coordinator = PromptCoordinator::new(
             transport,
@@ -374,6 +429,495 @@ async fn accepts_an_attachment_only_prompt_and_persists_its_bytes() {
             .expect("attachment bytes"),
         b"hello"
     );
+
+    let _ = std::fs::remove_dir_all(&harness.directory);
+}
+
+#[tokio::test]
+async fn sends_blob_tickets_for_negotiated_server_without_persisting_them() {
+    let node_id = iroh::SecretKey::generate().public().to_string();
+    let prepared = Arc::new(StdMutex::new(Vec::new()));
+    let prepared_calls = Arc::clone(&prepared);
+    let prepare: Arc<dyn Fn(&str) -> Result<AttachmentTickets, AppError> + Send + Sync> =
+        Arc::new(move |request_id| {
+            prepared_calls
+                .lock()
+                .expect("prepared lock")
+                .push(request_id.to_owned());
+            let mut tickets = AttachmentTickets::new();
+            tickets.insert(
+                "attachment-1".to_owned(),
+                "secret-blob-ticket-value".to_owned(),
+            );
+            Ok(tickets)
+        });
+    let received_tickets = Arc::new(StdMutex::new(None));
+    let handler_tickets = Arc::clone(&received_tickets);
+    let handler: TransportFn = Arc::new(move |request| {
+        *handler_tickets.lock().expect("ticket lock") = Some(request.blob_tickets.clone());
+        Box::pin(async move {
+            (request.emit)(PromptEvent::Start {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+            });
+            (request.emit)(PromptEvent::Done {
+                request_id: request.request_id,
+                session_id: request.session_id,
+                metadata: None,
+            });
+        })
+    });
+    let harness = Harness::new_with_blobs(handler, Some(node_id), Some(prepare), None).await;
+    let attachment = attachment_payload();
+
+    harness
+        .coordinator
+        .send_prompt(PromptSubmission {
+            session_id: harness.session_id.clone(),
+            text: "blob prompt".to_owned(),
+            attachments: vec![attachment.clone()],
+        })
+        .await
+        .expect("prompt");
+    harness.wait_until_idle().await;
+
+    assert_eq!(
+        prepared.lock().expect("prepared lock").as_slice(),
+        &["request-1".to_owned()]
+    );
+    let tickets = received_tickets
+        .lock()
+        .expect("ticket lock")
+        .clone()
+        .expect("transport request");
+    assert_eq!(
+        tickets.get("attachment-1").map(String::as_str),
+        Some("secret-blob-ticket-value")
+    );
+
+    let snapshot = harness
+        .sessions
+        .get_snapshot(&harness.session_id)
+        .await
+        .expect("snapshot");
+    let stored_user = snapshot
+        .messages
+        .iter()
+        .find(|message| message.role == MessageRole::User)
+        .expect("user message");
+    let persisted = serde_json::to_string(&snapshot).expect("snapshot json");
+    assert!(!persisted.contains("secret-blob-ticket-value"));
+    assert!(!persisted.contains("ticket"));
+    assert_eq!(
+        stored_user
+            .attachments
+            .as_ref()
+            .expect("stored attachments"),
+        &[crate::protocol::StoredAttachment {
+            id: attachment.id.clone(),
+            kind: attachment.kind,
+            name: attachment.name.clone(),
+            mime: attachment.mime.clone(),
+            size: attachment.size,
+        }]
+    );
+    let events = serde_json::to_string(&harness.sink.events()).expect("events json");
+    assert!(!events.contains("secret-blob-ticket-value"));
+
+    let _ = std::fs::remove_dir_all(&harness.directory);
+}
+
+#[tokio::test]
+async fn falls_back_to_inline_when_blob_preparation_fails() {
+    let node_id = iroh::SecretKey::generate().public().to_string();
+    let prepare_calls = Arc::new(AtomicUsize::new(0));
+    let prepare_counter = Arc::clone(&prepare_calls);
+    let prepare: Arc<dyn Fn(&str) -> Result<AttachmentTickets, AppError> + Send + Sync> =
+        Arc::new(move |_| {
+            prepare_counter.fetch_add(1, Ordering::SeqCst);
+            Err(AppError::internal("staging failed"))
+        });
+    let cleaned = Arc::new(StdMutex::new(Vec::new()));
+    let cleaned_calls = Arc::clone(&cleaned);
+    let cleanup: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |request_id| {
+        cleaned_calls
+            .lock()
+            .expect("cleanup lock")
+            .push(request_id.to_owned());
+    });
+    let received_tickets = Arc::new(StdMutex::new(None));
+    let handler_tickets = Arc::clone(&received_tickets);
+    let handler: TransportFn = Arc::new(move |request| {
+        *handler_tickets.lock().expect("ticket lock") = Some(request.blob_tickets.clone());
+        Box::pin(async move {
+            (request.emit)(PromptEvent::Start {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+            });
+            (request.emit)(PromptEvent::Done {
+                request_id: request.request_id,
+                session_id: request.session_id,
+                metadata: None,
+            });
+        })
+    });
+    let harness =
+        Harness::new_with_blobs(handler, Some(node_id), Some(prepare), Some(cleanup)).await;
+
+    harness
+        .coordinator
+        .send_prompt(PromptSubmission {
+            session_id: harness.session_id.clone(),
+            text: "inline fallback".to_owned(),
+            attachments: vec![attachment_payload()],
+        })
+        .await
+        .expect("prompt");
+    harness.wait_until_idle().await;
+
+    assert_eq!(prepare_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        cleaned.lock().expect("cleanup lock").as_slice(),
+        &["request-1".to_owned()]
+    );
+    assert!(received_tickets
+        .lock()
+        .expect("ticket lock")
+        .as_ref()
+        .expect("transport request")
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&harness.directory);
+}
+
+#[tokio::test]
+async fn skips_blob_preparation_when_server_does_not_advertise_blobs_in() {
+    let prepare_calls = Arc::new(AtomicUsize::new(0));
+    let prepare_counter = Arc::clone(&prepare_calls);
+    let prepare: Arc<dyn Fn(&str) -> Result<AttachmentTickets, AppError> + Send + Sync> =
+        Arc::new(move |_| {
+            prepare_counter.fetch_add(1, Ordering::SeqCst);
+            Ok(AttachmentTickets::new())
+        });
+    let received_tickets = Arc::new(StdMutex::new(None));
+    let handler_tickets = Arc::clone(&received_tickets);
+    let handler: TransportFn = Arc::new(move |request| {
+        *handler_tickets.lock().expect("ticket lock") = Some(request.blob_tickets.clone());
+        Box::pin(async move {
+            (request.emit)(PromptEvent::Start {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+            });
+            (request.emit)(PromptEvent::Done {
+                request_id: request.request_id,
+                session_id: request.session_id,
+                metadata: None,
+            });
+        })
+    });
+    let harness = Harness::new_with_blobs(handler, None, Some(prepare), None).await;
+
+    harness
+        .coordinator
+        .send_prompt(PromptSubmission {
+            session_id: harness.session_id.clone(),
+            text: "inline".to_owned(),
+            attachments: vec![attachment_payload()],
+        })
+        .await
+        .expect("prompt");
+    harness.wait_until_idle().await;
+
+    assert_eq!(prepare_calls.load(Ordering::SeqCst), 0);
+    assert!(received_tickets
+        .lock()
+        .expect("ticket lock")
+        .as_ref()
+        .expect("transport request")
+        .is_empty());
+
+    let _ = std::fs::remove_dir_all(&harness.directory);
+}
+
+#[tokio::test]
+async fn passes_mixed_blob_and_inline_attachment_metadata_to_the_transport() {
+    let node_id = iroh::SecretKey::generate().public().to_string();
+    let prepare: Arc<dyn Fn(&str) -> Result<AttachmentTickets, AppError> + Send + Sync> =
+        Arc::new(|_| {
+            let mut tickets = AttachmentTickets::new();
+            tickets.insert("attachment-1".to_owned(), "ticket-one".to_owned());
+            Ok(tickets)
+        });
+    let received = Arc::new(StdMutex::new(None));
+    let handler_received = Arc::clone(&received);
+    let handler: TransportFn = Arc::new(move |request| {
+        *handler_received.lock().expect("request lock") = Some((
+            request.blob_tickets.clone(),
+            serialize_attachment_frames_with_tickets(&request.attachments, &request.blob_tickets),
+        ));
+        Box::pin(async move {
+            (request.emit)(PromptEvent::Start {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+            });
+            (request.emit)(PromptEvent::Done {
+                request_id: request.request_id,
+                session_id: request.session_id,
+                metadata: None,
+            });
+        })
+    });
+    let harness = Harness::new_with_blobs(handler, Some(node_id), Some(prepare), None).await;
+    let mut second = attachment_payload();
+    second.id = "attachment-2".to_owned();
+
+    harness
+        .coordinator
+        .send_prompt(PromptSubmission {
+            session_id: harness.session_id.clone(),
+            text: "mixed".to_owned(),
+            attachments: vec![attachment_payload(), second],
+        })
+        .await
+        .expect("prompt");
+    harness.wait_until_idle().await;
+
+    let (tickets, frames) = received
+        .lock()
+        .expect("request lock")
+        .clone()
+        .expect("transport request");
+    assert_eq!(tickets.len(), 1);
+    assert_eq!(
+        tickets.get("attachment-1").map(String::as_str),
+        Some("ticket-one")
+    );
+    assert!(frames.contains("\"id\":\"attachment-2\""));
+    assert!(!frames.contains("\"id\":\"attachment-1\""));
+
+    let _ = std::fs::remove_dir_all(&harness.directory);
+}
+
+#[tokio::test]
+async fn rejects_prompt_when_ticket_metadata_exceeds_the_line_limit() {
+    let node_id = iroh::SecretKey::generate().public().to_string();
+    let prepare: Arc<dyn Fn(&str) -> Result<AttachmentTickets, AppError> + Send + Sync> =
+        Arc::new(|_| {
+            let mut tickets = AttachmentTickets::new();
+            tickets.insert("attachment-1".to_owned(), "ticket-value".to_owned());
+            Ok(tickets)
+        });
+    let cleaned = Arc::new(StdMutex::new(Vec::new()));
+    let cleaned_calls = Arc::clone(&cleaned);
+    let cleanup: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |request_id| {
+        cleaned_calls
+            .lock()
+            .expect("cleanup lock")
+            .push(request_id.to_owned());
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = Arc::clone(&calls);
+    let handler: TransportFn = Arc::new(move |_request| {
+        handler_calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {})
+    });
+    let harness =
+        Harness::new_with_blobs(handler, Some(node_id), Some(prepare), Some(cleanup)).await;
+    let attachment = attachment_payload();
+    let empty_without_attachment = serialize_prompt(&harness.session_id, "", &[]).len();
+    let empty_with_attachment =
+        serialize_prompt(&harness.session_id, "", std::slice::from_ref(&attachment)).len();
+    assert!(empty_with_attachment > empty_without_attachment);
+    let text = "a".repeat(MAX_PROMPT_LINE_BYTES - empty_with_attachment);
+
+    let error = harness
+        .coordinator
+        .send_prompt(PromptSubmission {
+            session_id: harness.session_id.clone(),
+            text,
+            attachments: vec![attachment],
+        })
+        .await
+        .expect_err("ticket metadata pushes the line over the limit");
+    assert_eq!(error.code, ErrorCode::Configuration);
+    assert!(error.message.contains("65536"), "{}", error.message);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        cleaned.lock().expect("cleanup lock").as_slice(),
+        &["request-1".to_owned()]
+    );
+    let snapshot = harness
+        .sessions
+        .get_snapshot(&harness.session_id)
+        .await
+        .expect("snapshot");
+    assert!(snapshot.messages.is_empty());
+
+    let _ = std::fs::remove_dir_all(&harness.directory);
+}
+
+#[tokio::test]
+async fn cancellation_cleans_up_blob_uploads_for_the_request() {
+    let node_id = iroh::SecretKey::generate().public().to_string();
+    let prepare: Arc<dyn Fn(&str) -> Result<AttachmentTickets, AppError> + Send + Sync> =
+        Arc::new(|_| {
+            let mut tickets = AttachmentTickets::new();
+            tickets.insert("attachment-1".to_owned(), "ticket-value".to_owned());
+            Ok(tickets)
+        });
+    let cleaned = Arc::new(StdMutex::new(Vec::new()));
+    let cleaned_calls = Arc::clone(&cleaned);
+    let cleanup: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |request_id| {
+        cleaned_calls
+            .lock()
+            .expect("cleanup lock")
+            .push(request_id.to_owned());
+    });
+    let started = Arc::new(AtomicUsize::new(0));
+    let handler_started = Arc::clone(&started);
+    let handler: TransportFn = Arc::new(move |request| {
+        handler_started.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            (request.emit)(PromptEvent::Start {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+            });
+            request.cancel.cancelled().await;
+        })
+    });
+    let harness =
+        Harness::new_with_blobs(handler, Some(node_id), Some(prepare), Some(cleanup)).await;
+
+    harness
+        .coordinator
+        .send_prompt(PromptSubmission {
+            session_id: harness.session_id.clone(),
+            text: "cancel".to_owned(),
+            attachments: vec![attachment_payload()],
+        })
+        .await
+        .expect("prompt");
+    for _ in 0..100 {
+        if started.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(harness.coordinator.cancel_prompt(None).await);
+    harness.wait_until_idle().await;
+
+    assert_eq!(
+        cleaned.lock().expect("cleanup lock").as_slice(),
+        &["request-1".to_owned()]
+    );
+
+    let _ = std::fs::remove_dir_all(&harness.directory);
+}
+
+#[tokio::test]
+async fn surfaces_attachment_transfer_failed_and_keeps_history_ticket_free() {
+    let node_id = iroh::SecretKey::generate().public().to_string();
+    let prepare: Arc<dyn Fn(&str) -> Result<AttachmentTickets, AppError> + Send + Sync> =
+        Arc::new(|_| {
+            let mut tickets = AttachmentTickets::new();
+            tickets.insert(
+                "attachment-1".to_owned(),
+                "secret-blob-ticket-value".to_owned(),
+            );
+            Ok(tickets)
+        });
+    let handler: TransportFn = Arc::new(|request| {
+        Box::pin(async move {
+            assert_eq!(
+                request.blob_tickets.get("attachment-1").map(String::as_str),
+                Some("secret-blob-ticket-value")
+            );
+            (request.emit)(PromptEvent::Start {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+            });
+            (request.emit)(PromptEvent::Error {
+                request_id: request.request_id,
+                session_id: request.session_id,
+                code: ErrorCode::Server,
+                message: "attachment_transfer_failed".to_owned(),
+            });
+        })
+    });
+    let harness = Harness::new_with_blobs(handler, Some(node_id), Some(prepare), None).await;
+    let attachment = attachment_payload();
+
+    harness
+        .coordinator
+        .send_prompt(PromptSubmission {
+            session_id: harness.session_id.clone(),
+            text: "upload".to_owned(),
+            attachments: vec![attachment],
+        })
+        .await
+        .expect("prompt");
+    harness.wait_until_idle().await;
+    harness
+        .sessions
+        .flush(&harness.session_id)
+        .await
+        .expect("flush history");
+
+    let events = harness.sink.events();
+    let error_event = events
+        .iter()
+        .find(|event| matches!(event, PromptEvent::Error { .. }))
+        .expect("error event");
+    match error_event {
+        PromptEvent::Error { code, message, .. } => {
+            assert_eq!(*code, ErrorCode::Server);
+            assert_eq!(message, "attachment_transfer_failed");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let snapshot = harness
+        .sessions
+        .get_snapshot(&harness.session_id)
+        .await
+        .expect("snapshot");
+    let user = snapshot
+        .messages
+        .iter()
+        .find(|message| message.role == MessageRole::User)
+        .expect("user message");
+    assert_eq!(user.status, crate::protocol::MessageStatus::Failed);
+    assert_eq!(
+        user.error.as_ref().expect("error").message,
+        "attachment_transfer_failed"
+    );
+    let assistant = snapshot
+        .messages
+        .iter()
+        .find(|message| message.role == MessageRole::Assistant)
+        .expect("assistant message");
+    assert_eq!(assistant.status, crate::protocol::MessageStatus::Failed);
+    assert_eq!(
+        assistant.error.as_ref().expect("error").message,
+        "attachment_transfer_failed"
+    );
+    assert!(!harness.coordinator.is_busy().await);
+
+    for entry in std::fs::read_dir(harness.directory.join("history"))
+        .expect("history dir")
+        .flatten()
+    {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("history file");
+        assert!(
+            !text.contains("secret-blob-ticket-value"),
+            "ticket leaked into {}",
+            path.display()
+        );
+        assert!(!text.contains("\"ticket\""), "ticket field persisted");
+    }
 
     let _ = std::fs::remove_dir_all(&harness.directory);
 }
@@ -2288,6 +2832,9 @@ async fn persists_a_tool_call_before_emitting_the_tool_event() {
         Arc::new(FakeTransport {
             handler,
             support: Ok(true),
+            blobs_node_id: None,
+            prepare: None,
+            cleanup: None,
         }),
         sessions.clone(),
         sink.clone(),
