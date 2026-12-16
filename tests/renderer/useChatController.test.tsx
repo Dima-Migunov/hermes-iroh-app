@@ -835,4 +835,55 @@ describe('useChatController model picker', () => {
     expect(controller.state.modelPicker.sessionId).toBeNull()
     expect(controller.state.modelCatalogs['session-a']).toEqual(catalogA)
   })
+
+  it('submits a chosen mode and records the mode the catalog reports', async () => {
+    const withModes: ModelCatalog = {
+      ...catalogA,
+      providers: [
+        {
+          slug: 'openai',
+          name: 'OpenAI',
+          models: ['gpt-5.1'],
+          modes: { 'gpt-5.1': ['instant', 'thinking'] },
+          totalModels: 1,
+          isCurrent: true,
+        },
+      ],
+      currentMode: 'thinking',
+    }
+    await mount()
+    await act(async () => {
+      await controller.openModelPicker('session-a')
+    })
+    api.selectModel.mockResolvedValue('Model switched to gpt-5.1.')
+    api.modelsCatalog.mockResolvedValue(withModes)
+    await act(async () => {
+      await controller.selectModel('session-a', 'gpt-5.1', 'openai', 'thinking')
+    })
+
+    expect(api.selectModel).toHaveBeenCalledWith(
+      'session-a',
+      'gpt-5.1',
+      'openai',
+      'thinking',
+    )
+    expect(controller.state.modelPicker.sessionId).toBeNull()
+    expect(controller.state.modelCatalogs['session-a'].currentMode).toBe('thinking')
+  })
+
+  it('keeps the picker open when the catalog reports a different mode', async () => {
+    await mount()
+    await act(async () => {
+      await controller.openModelPicker('session-a')
+    })
+    api.selectModel.mockResolvedValue('')
+    api.modelsCatalog.mockResolvedValue({ ...catalogA, currentMode: 'instant' })
+    await act(async () => {
+      await controller.selectModel('session-a', 'gpt-5.1', 'openai', 'thinking')
+    })
+
+    expect(controller.state.modelPicker.sessionId).toBe('session-a')
+    expect(controller.state.modelPicker.error).toBe('The gateway did not switch models.')
+    expect(controller.state.modelCatalogs['session-a']).toEqual(catalogA)
+  })
 })

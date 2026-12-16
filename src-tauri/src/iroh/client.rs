@@ -233,6 +233,7 @@ fn parse_server_features_response(line: &str) -> Result<ServerFeatures, AppError
                 blobs_in: blobs_node_id.is_some(),
                 blobs_node_id,
                 models: has("models"),
+                model_modes: has("model_modes"),
                 session_delete: has("session-delete"),
                 commands: parse_command_catalog(response.get("commands")),
             })
@@ -630,7 +631,16 @@ impl IrohClient {
             }
         };
         let _ = recv.stop(0u32.into());
-        result
+        result.map(|mut catalog| {
+            // Mode fields are licensed by the `model_modes` feature only.
+            if !features.model_modes {
+                catalog.current_mode = None;
+                for provider in &mut catalog.providers {
+                    provider.modes = None;
+                }
+            }
+            catalog
+        })
     }
 
     /// Deletes the matching Hermes session when the gateway supports it.

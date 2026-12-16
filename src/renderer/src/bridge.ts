@@ -308,11 +308,12 @@ const api: IpcApi = {
       sessionId: requireNonEmptyString(sessionId, 'session id'),
     }),
 
-  selectModel: async (sessionId: string, model: string, provider: string) =>
+  selectModel: async (sessionId: string, model: string, provider: string, mode?: string) =>
     call<string>('model_select', {
       sessionId: requireNonEmptyString(sessionId, 'session id'),
       model: requireNonEmptyString(model, 'model id'),
       provider: requireNonEmptyString(provider, 'provider slug'),
+      mode: mode === undefined ? null : requireNonEmptyString(mode, 'model mode'),
     }),
 
   attachmentRead: async (sessionId: string, attachmentId: string) => {

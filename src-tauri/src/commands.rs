@@ -30,6 +30,7 @@ use crate::updater::UpdaterState;
 const SESSION_ID_LIMIT: usize = 128;
 const MODEL_ID_LIMIT: usize = 256;
 const MODEL_PROVIDER_LIMIT: usize = 128;
+const MODEL_MODE_LIMIT: usize = 32;
 const PROMPT_TEXT_LIMIT: usize = 200_000;
 const CONFIG_FIELD_LIMIT: usize = 4_096;
 const CLIPBOARD_TEXT_LIMIT: usize = 2_000_000;
@@ -267,6 +268,26 @@ fn parse_model_provider(value: Value) -> Result<String, AppError> {
         ));
     }
     Ok(provider.to_owned())
+}
+
+fn parse_model_mode(value: Value) -> Result<Option<String>, AppError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let mode = value.as_str().ok_or_else(|| {
+        AppError::configuration("Invalid request: the model mode must be a string.")
+    })?;
+    let length = mode.chars().count();
+    if length == 0
+        || length > MODEL_MODE_LIMIT
+        || mode.trim().is_empty()
+        || mode.chars().any(char::is_control)
+    {
+        return Err(AppError::configuration(
+            "Invalid request: the model mode is invalid.",
+        ));
+    }
+    Ok(Some(mode.to_owned()))
 }
 
 fn parse_session_title(value: Value) -> Result<String, AppError> {
@@ -733,14 +754,16 @@ pub async fn model_select(
     session_id: Value,
     model: Value,
     provider: Value,
+    mode: Value,
 ) -> Result<String, AppError> {
     ensure_main_window(&window)?;
     let session_id = parse_session_id(session_id)?;
     let model = parse_model_id(model)?;
     let provider = parse_model_provider(provider)?;
+    let mode = parse_model_mode(mode)?;
     state
         .coordinator
-        .select_model(&session_id, &model, &provider)
+        .select_model(&session_id, &model, &provider, mode.as_deref())
         .await
 }
 
@@ -1287,6 +1310,24 @@ mod tests {
                 parse_model_provider(value)
                     .expect_err("invalid provider")
                     .code,
+                ErrorCode::Configuration
+            );
+        }
+
+        assert_eq!(
+            parse_model_mode(json!("thinking")).expect("mode"),
+            Some("thinking".to_owned())
+        );
+        assert_eq!(parse_model_mode(Value::Null).expect("absent mode"), None);
+        for value in [
+            json!(42),
+            json!(""),
+            json!("   "),
+            json!("bad\nmode"),
+            json!("x".repeat(MODEL_MODE_LIMIT + 1)),
+        ] {
+            assert_eq!(
+                parse_model_mode(value).expect_err("invalid mode").code,
                 ErrorCode::Configuration
             );
         }

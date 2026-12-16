@@ -49,6 +49,26 @@ describe('Composer model control', () => {
     expect(html).toContain('>qwen</span>')
   })
 
+  it('shows the active mode next to the model name', () => {
+    const html = render({
+      model: 'gpt-5.1',
+      modelProvider: 'openai',
+      modelMode: 'thinking',
+    })
+
+    expect(html).toContain('composer-model-mode')
+    expect(html).toContain('>thinking</span>')
+    expect(html).toContain(
+      'Select model, current gpt-5.1 (thinking) from openai',
+    )
+  })
+
+  it('omits the mode label when no mode is reported', () => {
+    const html = render({ model: 'gpt-5.1', modelProvider: 'openai' })
+
+    expect(html).not.toContain('composer-model-mode')
+  })
+
   it('sits after the plus control in the field footer', () => {
     const html = render({
       model: 'hy4-flash',

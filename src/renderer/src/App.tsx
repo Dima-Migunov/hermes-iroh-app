@@ -380,9 +380,9 @@ export default function App() {
         error={state.modelPicker.error}
         selecting={state.modelPicker.selecting}
         onClose={chat.closeModelPicker}
-        onSelect={(model, provider) => {
+        onSelect={(model, provider, mode) => {
           const sessionId = state.modelPicker.sessionId
-          if (sessionId) void chat.selectModel(sessionId, model, provider)
+          if (sessionId) void chat.selectModel(sessionId, model, provider, mode)
         }}
       />
     </div>

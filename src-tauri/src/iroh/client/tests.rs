@@ -648,6 +648,87 @@ fn parses_the_session_delete_feature() {
     assert!(!old.session_delete);
 }
 
+#[test]
+fn parses_the_model_modes_feature() {
+    let advertised = parse_server_features_response(
+        r#"{"type":"hello","protocol":4,"features":["models","model_modes"]}"#,
+    )
+    .expect("hello");
+    assert!(advertised.model_modes);
+
+    let absent =
+        parse_server_features_response(r#"{"type":"hello","protocol":4,"features":["models"]}"#)
+            .expect("hello");
+    assert!(!absent.model_modes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strips_mode_fields_unless_the_hello_advertises_model_modes() {
+    for (features, expect_modes) in [
+        (serde_json::json!(["attachments", "models"]), false),
+        (
+            serde_json::json!(["attachments", "models", "model_modes"]),
+            true,
+        ),
+    ] {
+        let hello_features = features.clone();
+        let (server, ticket) =
+            start_mock_server(move |connection, mut send, mut recv| async move {
+                let _ = read_prompt_line(&mut recv).await;
+                write_line(
+                    &mut send,
+                    serde_json::json!({
+                        "type": "hello",
+                        "protocol": 4,
+                        "features": hello_features
+                    }),
+                )
+                .await;
+                let _ = send.finish();
+
+                let Ok((mut catalog_send, mut catalog_recv)) = connection.accept_bi().await else {
+                    return;
+                };
+                let _ = read_prompt_line(&mut catalog_recv).await;
+                write_line(
+                    &mut catalog_send,
+                    serde_json::json!({
+                        "type": "models",
+                        "providers": [{
+                            "slug": "openai",
+                            "name": "OpenAI",
+                            "models": ["gpt-5.1"],
+                            "modes": {"gpt-5.1": ["instant", "thinking"]},
+                            "total_models": 1,
+                            "is_current": true
+                        }],
+                        "current_model": "gpt-5.1",
+                        "current_provider": "openai",
+                        "current_mode": "thinking"
+                    }),
+                )
+                .await;
+                let _ = catalog_send.finish();
+            })
+            .await;
+
+        let client = create_client(ticket, None);
+        let catalog = client.server_models("session-1").await.expect("catalog");
+        if expect_modes {
+            assert_eq!(
+                catalog.providers[0].modes.as_ref().expect("modes")["gpt-5.1"],
+                vec!["instant", "thinking"]
+            );
+            assert_eq!(catalog.current_mode.as_deref(), Some("thinking"));
+        } else {
+            assert_eq!(catalog.providers[0].modes, None);
+            assert_eq!(catalog.current_mode, None);
+        }
+        client.close().await;
+        server.close().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deletes_the_agent_session_after_a_fresh_hello() {
     let (server, ticket) = start_mock_server(|connection, mut send, mut recv| async move {

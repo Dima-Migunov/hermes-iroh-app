@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
@@ -84,6 +84,8 @@ pub const MAX_MODEL_PROVIDER_NAME_CHARS: usize = 200;
 pub const MAX_MODEL_ID_CHARS: usize = 256;
 pub const MAX_MODEL_CURRENT_CHARS: usize = 256;
 pub const MAX_MODEL_TOTAL: u64 = 1_000_000;
+pub const MAX_MODEL_MODE_NAME_CHARS: usize = 32;
+pub const MAX_MODES_PER_MODEL: usize = 8;
 
 /// One provider row of the gateway model catalog, exposed to the renderer.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +94,9 @@ pub struct ModelProvider {
     pub slug: String,
     pub name: String,
     pub models: Vec<String>,
+    /// Mode names per model id; absent when the gateway provides none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modes: Option<BTreeMap<String, Vec<String>>>,
     pub total_models: u64,
     pub is_current: bool,
 }
@@ -103,6 +108,9 @@ pub struct ModelCatalog {
     pub providers: Vec<ModelProvider>,
     pub current_model: String,
     pub current_provider: String,
+    /// The session's current mode; absent when the gateway provides none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_mode: Option<String>,
 }
 
 /// Capabilities the server advertises in its hello response.
@@ -113,6 +121,7 @@ pub struct ServerFeatures {
     pub blobs_in: bool,
     pub blobs_node_id: Option<String>,
     pub models: bool,
+    pub model_modes: bool,
     pub session_delete: bool,
     pub commands: Vec<SlashCommand>,
 }
@@ -973,7 +982,7 @@ fn parse_model_provider(value: &Value) -> Option<ModelProvider> {
         return None;
     }
     let is_current = record.get("is_current")?.as_bool()?;
-    let models = models
+    let models: Vec<String> = models
         .iter()
         .filter_map(|model| {
             let id = model.as_str()?;
@@ -983,10 +992,42 @@ fn parse_model_provider(value: &Value) -> Option<ModelProvider> {
                 .then(|| id.to_owned())
         })
         .collect();
+    let modes = record
+        .get("modes")
+        .and_then(Value::as_object)
+        .map(|mapping| {
+            let listed: HashSet<&str> = models.iter().map(String::as_str).collect();
+            let mut cleaned = BTreeMap::new();
+            for (model, names) in mapping {
+                if !listed.contains(model.as_str()) {
+                    continue;
+                }
+                let Some(names) = names.as_array() else {
+                    continue;
+                };
+                let cleaned_names: Vec<String> = names
+                    .iter()
+                    .filter_map(|name| {
+                        let text = name.as_str()?;
+                        let length = text.chars().count();
+                        (1..=MAX_MODEL_MODE_NAME_CHARS)
+                            .contains(&length)
+                            .then(|| text.to_owned())
+                    })
+                    .take(MAX_MODES_PER_MODEL)
+                    .collect();
+                if !cleaned_names.is_empty() {
+                    cleaned.insert(model.clone(), cleaned_names);
+                }
+            }
+            cleaned
+        })
+        .filter(|cleaned| !cleaned.is_empty());
     Some(ModelProvider {
         slug: slug.to_owned(),
         name: name.to_owned(),
         models,
+        modes,
         total_models,
         is_current,
     })
@@ -1036,10 +1077,21 @@ pub fn parse_model_catalog(line: &str) -> Result<ModelCatalog, crate::errors::Ap
         providers.push(provider);
     }
 
+    let current_mode = response
+        .get("current_mode")
+        .and_then(Value::as_str)
+        .map(|text| {
+            text.chars()
+                .take(MAX_MODEL_MODE_NAME_CHARS)
+                .collect::<String>()
+        })
+        .filter(|text| !text.is_empty());
+
     Ok(ModelCatalog {
         providers,
         current_model: bounded_model_current(response.get("current_model")),
         current_provider: bounded_model_current(response.get("current_provider")),
+        current_mode,
     })
 }
 
@@ -2774,12 +2826,90 @@ mod tests {
         assert_eq!(catalog.providers[0].models, vec!["gpt-5.1".to_owned()]);
         assert_eq!(catalog.providers[0].total_models, 2);
         assert!(catalog.providers[0].is_current);
+        assert_eq!(catalog.providers[0].modes, None);
         assert_eq!(catalog.current_model, "gpt-5.1");
         assert_eq!(catalog.current_provider, "openai");
+        assert_eq!(catalog.current_mode, None);
         assert_eq!(
             serde_json::to_value(&catalog).expect("serialize")["providers"][0].get("base_url"),
             None
         );
+    }
+
+    #[test]
+    fn parses_and_bounds_model_modes() {
+        let long = "m".repeat(MAX_MODEL_MODE_NAME_CHARS + 1);
+        let mut mode_list: Vec<Value> = vec![
+            serde_json::json!("ok"),
+            serde_json::json!(""),
+            serde_json::json!(3),
+            Value::Null,
+            serde_json::json!(long),
+        ];
+        mode_list.extend(std::iter::repeat(serde_json::json!("x")).take(MAX_MODES_PER_MODEL + 4));
+        let line = serde_json::json!({
+            "type": "models",
+            "providers": [
+                {
+                    "slug": "openai",
+                    "name": "OpenAI",
+                    "models": ["gpt-5.1", "gpt-4"],
+                    "total_models": 2,
+                    "is_current": true,
+                    "modes": {
+                        "gpt-5.1": Value::Array(mode_list.clone()),
+                        "gpt-4": "not-a-list",
+                        "ghost": ["sneaky"]
+                    }
+                }
+            ],
+            "current_model": "gpt-5.1",
+            "current_provider": "openai",
+            "current_mode": "thinking"
+        })
+        .to_string();
+
+        let catalog = parse_model_catalog(&line).expect("catalog");
+        let modes = catalog.providers[0].modes.as_ref().expect("modes");
+        let expected: Vec<String> = std::iter::once("ok".to_owned())
+            .chain(std::iter::repeat("x".to_owned()).take(MAX_MODES_PER_MODEL - 1))
+            .collect();
+        assert_eq!(modes.get("gpt-5.1"), Some(&expected));
+        assert!(!modes.contains_key("gpt-4"));
+        assert!(!modes.contains_key("ghost"));
+        assert_eq!(catalog.current_mode.as_deref(), Some("thinking"));
+    }
+
+    #[test]
+    fn bounds_the_current_mode() {
+        let long = serde_json::json!("m".repeat(MAX_MODEL_MODE_NAME_CHARS + 5));
+        let line = serde_json::json!({
+            "type": "models",
+            "providers": [],
+            "current_model": "",
+            "current_provider": "",
+            "current_mode": long
+        })
+        .to_string();
+        let catalog = parse_model_catalog(&line).expect("catalog");
+        assert_eq!(
+            catalog
+                .current_mode
+                .as_deref()
+                .map(|mode| mode.chars().count()),
+            Some(MAX_MODEL_MODE_NAME_CHARS)
+        );
+
+        let line = serde_json::json!({
+            "type": "models",
+            "providers": [],
+            "current_model": "",
+            "current_provider": "",
+            "current_mode": 7
+        })
+        .to_string();
+        let catalog = parse_model_catalog(&line).expect("catalog");
+        assert_eq!(catalog.current_mode, None);
     }
 
     #[test]

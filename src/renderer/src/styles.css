@@ -3014,6 +3014,11 @@ textarea:disabled {
   color: var(--text-muted);
 }
 
+.composer-model-mode {
+  flex: none;
+  color: var(--text-muted);
+}
+
 .model-picker-dialog {
   max-width: min(560px, calc(100vw - 2rem));
 }
@@ -3046,6 +3051,12 @@ textarea:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.model-picker-mode-name {
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--text-muted);
 }
 
 .model-picker-hint {

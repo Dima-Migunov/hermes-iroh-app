@@ -115,6 +115,7 @@ describe('renderer bridge', () => {
 
     await bridge.modelsCatalog('session-1')
     await bridge.selectModel('session-1', 'gpt-5.1', 'openai')
+    await bridge.selectModel('session-1', 'gpt-5.1', 'openai', 'thinking')
 
     expect(vi.mocked(invoke)).toHaveBeenNthCalledWith(1, 'models_catalog', {
       sessionId: 'session-1',
@@ -123,7 +124,23 @@ describe('renderer bridge', () => {
       sessionId: 'session-1',
       model: 'gpt-5.1',
       provider: 'openai',
+      mode: null,
     })
+    expect(vi.mocked(invoke)).toHaveBeenNthCalledWith(3, 'model_select', {
+      sessionId: 'session-1',
+      model: 'gpt-5.1',
+      provider: 'openai',
+      mode: 'thinking',
+    })
+  })
+
+  it('rejects an empty model mode before dispatch', async () => {
+    vi.mocked(invoke).mockClear()
+
+    await expect(
+      bridge.selectModel('session-1', 'gpt-5.1', 'openai', ''),
+    ).rejects.toBeInstanceOf(TypeError)
+    expect(vi.mocked(invoke)).not.toHaveBeenCalled()
   })
 
   it('rejects empty model catalog and selection arguments before dispatch', async () => {

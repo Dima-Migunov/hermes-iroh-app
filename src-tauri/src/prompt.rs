@@ -425,14 +425,16 @@ impl PromptCoordinator {
         Ok(result)
     }
 
-    /// Runs `/model <model> --provider <slug>` through the normal prompt stream
-    /// without touching the transcript or prompt events, and returns the
-    /// gateway's reply text only when the turn completes successfully.
+    /// Runs `/model <model> --provider <slug>` (with `--reasoning <mode>` when
+    /// a mode is chosen) through the normal prompt stream without touching the
+    /// transcript or prompt events, and returns the gateway's reply text only
+    /// when the turn completes successfully.
     pub async fn select_model(
         &self,
         session_id: &str,
         model: &str,
         provider: &str,
+        mode: Option<&str>,
     ) -> Result<String, AppError> {
         if session_id.is_empty() {
             return Err(AppError::configuration(
@@ -455,10 +457,13 @@ impl PromptCoordinator {
 
         let reply = Arc::new(std::sync::Mutex::new(ControlReply::default()));
         let emit_reply = Arc::clone(&reply);
+        let mode_suffix = mode
+            .map(|mode| format!(" --reasoning {mode}"))
+            .unwrap_or_default();
         let request = PromptStreamRequest {
             request_id: (self.id_factory)(),
             session_id: session_id.to_owned(),
-            text: format!("/model {model} --provider {provider}"),
+            text: format!("/model {model} --provider {provider}{mode_suffix}"),
             attachments: Vec::new(),
             blob_tickets: AttachmentTickets::new(),
             emit: Arc::new(move |event| {

@@ -56,7 +56,7 @@ export interface IpcApi {
   attachmentSupported(): Promise<boolean>
   serverCommands(): Promise<SlashCommand[]>
   modelsCatalog(sessionId: string): Promise<ModelCatalog>
-  selectModel(sessionId: string, model: string, provider: string): Promise<string>
+  selectModel(sessionId: string, model: string, provider: string, mode?: string): Promise<string>
   attachmentRead(sessionId: string, attachmentId: string): Promise<string>
   listDownloads(): Promise<DownloadState[]>
   startDownload(fileId: string): Promise<DownloadState>

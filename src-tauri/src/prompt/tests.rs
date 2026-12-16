@@ -87,6 +87,7 @@ impl PromptTransport for FakeTransport {
                 blobs_in: self.blobs_node_id.is_some(),
                 blobs_node_id: self.blobs_node_id.clone(),
                 models: false,
+                model_modes: false,
                 session_delete: false,
                 commands: Vec::new(),
             })
@@ -320,7 +321,51 @@ async fn runs_a_model_switch_without_touching_the_transcript_or_events() {
 
     let reply = harness
         .coordinator
-        .select_model(&harness.session_id, "gpt-5.1", "openai")
+        .select_model(&harness.session_id, "gpt-5.1", "openai", None)
+        .await
+        .expect("model switch");
+    assert_eq!(reply, "Model switched to gpt-5.1.");
+    assert!(harness.sink.events().is_empty());
+    let snapshot = harness
+        .sessions
+        .get_snapshot(&harness.session_id)
+        .await
+        .expect("snapshot");
+    assert!(snapshot.messages.is_empty());
+    assert!(!harness.coordinator.is_busy().await);
+
+    let _ = std::fs::remove_dir_all(&harness.directory);
+}
+
+#[tokio::test]
+async fn runs_a_model_switch_with_a_reasoning_mode() {
+    let handler: TransportFn = Arc::new(|request| {
+        assert_eq!(
+            request.text,
+            "/model gpt-5.1 --provider openai --reasoning thinking"
+        );
+        assert!(request.attachments.is_empty());
+        Box::pin(async move {
+            (request.emit)(PromptEvent::Start {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+            });
+            (request.emit)(PromptEvent::Delta {
+                request_id: request.request_id.clone(),
+                content: "Model switched to gpt-5.1.".to_owned(),
+            });
+            (request.emit)(PromptEvent::Done {
+                request_id: request.request_id.clone(),
+                session_id: request.session_id.clone(),
+                metadata: None,
+            });
+        })
+    });
+    let harness = Harness::new(handler).await;
+
+    let reply = harness
+        .coordinator
+        .select_model(&harness.session_id, "gpt-5.1", "openai", Some("thinking"))
         .await
         .expect("model switch");
     assert_eq!(reply, "Model switched to gpt-5.1.");
@@ -356,7 +401,7 @@ async fn returns_a_model_switch_terminal_error_without_persisting() {
 
     let error = harness
         .coordinator
-        .select_model(&harness.session_id, "unknown", "openai")
+        .select_model(&harness.session_id, "unknown", "openai", None)
         .await
         .expect_err("rejected switch");
     assert_eq!(error.code, ErrorCode::Server);
