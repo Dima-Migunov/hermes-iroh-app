@@ -1,15 +1,21 @@
-import { useMemo, type WheelEvent } from 'react'
-import type { StoredMessage } from 'hermes-app-common'
+import { useMemo, type ReactNode, type WheelEvent } from 'react'
+import type { FileActions, StoredMessage } from 'hermes-app-common'
+import { MessageItem } from 'hermes-app-common'
 import type { IpcApi } from '@shared/ipc'
-import type { DownloadMap, FileActions } from '../fileDownloads'
+import type { DownloadMap, DownloadState } from '@shared/protocol'
 import { useTranscriptScroll } from '../useTranscriptScroll'
 import { useUserMessageRail } from '../useUserMessageRail'
 import type { ToolDefinition } from '@assistant-ui/react'
-import { MessageItem } from './MessageItem'
 import { UserMessageRail } from 'hermes-app-common'
 import { Button } from 'hermes-app-common'
 
 const EMPTY_PENDING_UI_IDS: ReadonlySet<string> = new Set()
+
+function renderDownloadPathNote(download: DownloadState): ReactNode {
+  return download.path ? (
+    <span>{download.path === 'direct' ? 'Direct' : 'Relay'}</span>
+  ) : null
+}
 
 interface TranscriptProps {
   messages: StoredMessage[]
@@ -139,6 +145,7 @@ export function Transcript({
                   registerTools={registerTools}
                   downloads={downloads}
                   fileActions={fileActions}
+                  renderDownloadNote={renderDownloadPathNote}
                   onCopy={onCopy}
                 />
               ))}

@@ -3,7 +3,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ConnectionStatus, PromptEvent, SessionSnapshot, SessionSummary, StoredMessage } from 'hermes-app-common'
 import App from '@renderer/App'
-import { toThreadMessages } from '@renderer/threadMessages'
+import { toThreadMessages } from 'hermes-app-common'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -929,8 +929,8 @@ describe('responsive app state', () => {
     expect(element.querySelector('button[aria-label="Stop"]')).not.toBeNull()
     expect(element.querySelector('.sidebar-status-label')?.textContent).toBe('Connecting…')
     expect(api.getActiveSession).toHaveBeenCalledTimes(1)
-    // Only the runtime adapter subscribes; the app reducer no longer tracks previews.
-    expect(api.onPromptEvent).toHaveBeenCalledTimes(1)
+    // The shared controller subscribes for previews, and the runtime adapter subscribes for the run.
+    expect(api.onPromptEvent).toHaveBeenCalledTimes(2)
 
     await act(async () => resize(721))
 
@@ -941,7 +941,7 @@ describe('responsive app state', () => {
     expect(element.querySelector('button[aria-label="Stop"]')).not.toBeNull()
     expect(element.querySelector('.sidebar-status-label')?.textContent).toBe('Connecting…')
     expect(api.getActiveSession).toHaveBeenCalledTimes(1)
-    expect(api.onPromptEvent).toHaveBeenCalledTimes(1)
+    expect(api.onPromptEvent).toHaveBeenCalledTimes(2)
   })
 
   it('keeps a streaming session alive while another session is active', async () => {

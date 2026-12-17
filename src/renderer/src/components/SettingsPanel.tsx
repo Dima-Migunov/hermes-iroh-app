@@ -8,14 +8,14 @@ import { Input } from 'hermes-app-common'
 import { Label } from 'hermes-app-common'
 
 interface SettingsPanelProps {
-  identityNodeId: string | null
+  identity: string | null
   config: ClientConfig | null
   onSaveConnect: (config: ClientConfig) => Promise<ClientConfig>
   onCopy: (text: string) => Promise<void>
 }
 
 export function SettingsPanel({
-  identityNodeId,
+  identity,
   config,
   onSaveConnect,
   onCopy,
@@ -58,13 +58,13 @@ export function SettingsPanel({
       <div className="identity">
         <span className="field-label">Client NodeId</span>
         <output
-          className={identityNodeId ? 'identity-value' : 'identity-value identity-value--pending'}
+          className={identity ? 'identity-value' : 'identity-value identity-value--pending'}
           aria-label="Client NodeId"
         >
-          {identityNodeId ?? 'Loading…'}
+          {identity ?? 'Loading…'}
         </output>
-        {identityNodeId ? (
-          <CopyButton text={identityNodeId} label="Copy NodeId" onCopy={onCopy} />
+        {identity ? (
+          <CopyButton text={identity} label="Copy NodeId" onCopy={onCopy} />
         ) : null}
       </div>
 

@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import type { StoredMessage } from 'hermes-app-common'
-import { answerMessageSummary } from 'hermes-app-common'
+import { answerMessageSummary, previewText } from 'hermes-app-common'
 import type { RailMarker } from 'hermes-app-common'
-import { previewText } from './state/chatReducer'
 import {
   MESSAGE_TOP_INSET_PX,
   markerTopsForDestinations,

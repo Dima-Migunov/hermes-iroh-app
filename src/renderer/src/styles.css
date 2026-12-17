@@ -68,7 +68,6 @@
   --sidebar-bg: #10161c;
   --composer-bg: #0f151a;
   --control-bg: #0b0f13;
-  --brand-version-text: #101010;
   --status-idle: #6e7681;
   --notice-bg: #2a2413;
   --notice-text: #f0d58a;
@@ -124,8 +123,7 @@
     --sidebar-bg: #eef1f5;
     --composer-bg: #f0f3f6;
     --control-bg: #fff;
-    --brand-version-text: #101010;
-    --status-idle: #8b949e;
+      --status-idle: #8b949e;
     --notice-bg: #fff8e1;
     --notice-text: #6b5200;
     --error-bg: #fdecea;
@@ -178,7 +176,6 @@
   --sidebar-bg: #eef1f5;
   --composer-bg: #f0f3f6;
   --control-bg: #fff;
-  --brand-version-text: #101010;
   --status-idle: #8b949e;
   --notice-bg: #fff8e1;
   --notice-text: #6b5200;
@@ -402,26 +399,29 @@ select:focus-visible {
   color: var(--text);
 }
 
-.brand-banner {
-  display: block;
-  width: 100%;
-  height: auto;
+.brand-badge {
+  display: inline-flex;
+  align-items: stretch;
+  max-width: 100%;
+  height: 20px;
+  border-radius: 4px;
+  overflow: hidden;
+  font-family: Verdana, Geneva, 'DejaVu Sans', sans-serif;
+  font-size: 11px;
+  line-height: 20px;
+  white-space: nowrap;
 }
 
-.brand-version {
-  position: absolute;
-  top: 50%;
-  right: 10px;
-  transform: translateY(-50%);
-  color: var(--brand-version-text);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 1.4;
-  letter-spacing: 0.02em;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  pointer-events: none;
+.brand-badge-name {
+  padding: 0 6px;
+  background: #ccff00;
+  color: #111111;
+}
+
+.brand-badge-version {
+  padding: 0 6px;
+  background: #7000ff;
+  color: #ffffff;
 }
 
 .status {

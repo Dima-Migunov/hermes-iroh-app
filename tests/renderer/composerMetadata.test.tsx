@@ -1,14 +1,14 @@
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import type { ResponseMetadata, StoredMessage } from 'hermes-app-common'
-import { Composer } from '@renderer/components/Composer'
-import { ComposerMetadata } from 'hermes-app-common'
-import { MessageItem } from '@renderer/components/MessageItem'
 import {
-  initialChatState,
+  Composer,
+  ComposerMetadata,
+  MessageItem,
+  createInitialChatState,
   selectLatestResponseMetadata,
   type ChatState,
-} from '@renderer/state/chatReducer'
+} from 'hermes-app-common'
 
 const noop = async (): Promise<void> => undefined
 const send = async (): Promise<boolean> => true
@@ -69,7 +69,7 @@ function stateWith(
   activeSessionId: string | null,
   transcripts: Record<string, StoredMessage[]>,
 ): ChatState {
-  return { ...initialChatState, activeSessionId, transcripts }
+  return { ...createInitialChatState(), activeSessionId, transcripts }
 }
 
 function textContent(html: string): string {

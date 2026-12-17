@@ -1,8 +1,7 @@
 import type { ChatModelRunOptions, ChatModelRunResult } from '@assistant-ui/react'
 import type { IpcApi } from '@shared/ipc'
 import type { AttachmentPayload, PromptEvent, StoredFileRef, ToolCall } from 'hermes-app-common'
-import { buildAssistantContent } from './threadMessageContent'
-import { runtimeAttachmentPayloads } from './threadMessages'
+import { buildAssistantContent, runtimeAttachmentPayloads } from 'hermes-app-common'
 
 type PromptBridge = Pick<IpcApi, 'sendPrompt' | 'cancelPrompt' | 'onPromptEvent'>
 type RunMetadata = NonNullable<ChatModelRunResult['metadata']>

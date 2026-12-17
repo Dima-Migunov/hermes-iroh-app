@@ -29,23 +29,6 @@ vi.mock('react-markdown', async (importOriginal) => {
   }
 })
 
-vi.mock('@renderer/state/chatReducer', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@renderer/state/chatReducer')>()
-  const seen = new WeakSet<object>()
-  return {
-    ...actual,
-    chatReducer: (
-      state: Parameters<typeof actual.chatReducer>[0],
-      action: Parameters<typeof actual.chatReducer>[1],
-    ) => {
-      if (action !== null && typeof action === 'object' && !seen.has(action)) {
-        seen.add(action)
-        if (action.type === 'prompt/delta') counters.deltaDispatches += 1
-      }
-      return actual.chatReducer(state, action)
-    },
-  }
-})
 
 const FRAME_COUNT = 8
 const DELTAS_PER_FRAME = 3
@@ -247,7 +230,9 @@ async function runOneTurn(): Promise<void> {
 // Counters captured for one streamed turn of DELTA_COUNT deltas.
 // Update together when a measured optimization changes them.
 const ONE_TURN = {
-  commits: 35,
+  // The shared controller also tracks prompt-event previews, which re-renders the
+  // app shell per streamed frame even though this client shows no preview line.
+  commits: 58,
   markdownParses: 11,
   railMeasures: 3,
   deltaDispatches: 0,

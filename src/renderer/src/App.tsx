@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { getVersion } from '@tauri-apps/api/app'
-import type { StoredMessage } from 'hermes-app-common'
+import type {
+  FileActions,
+  PendingAttachment,
+  PreservedComposerDraft,
+  StoredMessage,
+} from 'hermes-app-common'
 import { CommandPalette } from 'hermes-app-common'
-import type { ComposerDraft } from './components/Composer'
-import type { QueuedDraft } from 'hermes-app-common'
 import { ModelPicker } from 'hermes-app-common'
+import { useChatController } from 'hermes-app-common'
 import { SettingsPage } from './components/SettingsPage'
 import { SessionWorkspace } from './components/SessionWorkspace'
 import { Sidebar } from './components/Sidebar'
@@ -12,9 +16,7 @@ import { UpdateNotice } from './components/UpdateNotice'
 import { Button } from 'hermes-app-common'
 import { formatWindowTitle } from './connection'
 import { bridge } from './bridge'
-import type { FileActions } from './fileDownloads'
 import { isMobileRuntime } from './runtime'
-import { useChatController } from './useChatController'
 import { useMediaQuery } from 'hermes-app-common'
 import { useSidebarState } from 'hermes-app-common'
 import { promotedWorkspaces } from './workspacePool'
@@ -25,14 +27,8 @@ type FocusTarget = 'toggle' | 'composer' | 'settings'
 const COMPACT_BREAKPOINT = '(max-width: 720px)'
 const NO_MESSAGES: StoredMessage[] = []
 
-/** Composer content kept for a workspace that is not mounted. */
-interface PreservedWorkspace {
-  draft?: ComposerDraft
-  queued?: QueuedDraft[]
-}
-
 export default function App() {
-  const chat = useChatController()
+  const chat = useChatController(bridge)
   const { state } = chat
   const {
     startDownload,
@@ -42,12 +38,10 @@ export default function App() {
     deleteDownload,
     openDownload,
     saveDownloadAs,
+    preserveComposer,
   } = chat
   const [mountedSessionIds, setMountedSessionIds] = useState<string[]>([])
   const [workingSessionIds, setWorkingSessionIds] = useState<ReadonlySet<string>>(() => new Set())
-  // Latest draft and queue per session, written by the workspace as they change and read
-  // when it remounts. A ref keeps per-keystroke updates from re-rendering the app.
-  const preserved = useRef(new Map<string, PreservedWorkspace>())
 
   useEffect(() => {
     const sessionId = state.activeSessionId
@@ -66,9 +60,6 @@ export default function App() {
       const next = current.filter((id) => existing.has(id))
       return next.length === current.length ? current : next
     })
-    for (const id of preserved.current.keys()) {
-      if (!existing.has(id)) preserved.current.delete(id)
-    }
   }, [state.sessions])
 
   const fileActions = useMemo<FileActions>(
@@ -99,15 +90,17 @@ export default function App() {
     [cancelDownload, deleteDownload, openDownload, pauseDownload, resumeDownload, saveDownloadAs, startDownload],
   )
 
-  const handleDraftChange = useCallback((sessionId: string, draft: ComposerDraft): void => {
-    const entry = preserved.current.get(sessionId)
-    preserved.current.set(sessionId, { ...entry, draft })
-  }, [])
-
-  const handleQueueChange = useCallback((sessionId: string, queued: QueuedDraft[]): void => {
-    const entry = preserved.current.get(sessionId)
-    preserved.current.set(sessionId, { ...entry, queued })
-  }, [])
+  const handlePreserve = useCallback(
+    (
+      sessionId: string,
+      draft: string,
+      attachments: PendingAttachment[],
+      queued: PreservedComposerDraft[],
+    ) => {
+      preserveComposer(sessionId, draft, attachments, queued)
+    },
+    [preserveComposer],
+  )
 
   const handleWorkingChange = useCallback((sessionId: string, working: boolean): void => {
     setWorkingSessionIds((current) => {
@@ -341,16 +334,16 @@ export default function App() {
             modelCatalog={state.modelCatalogs[sessionId]}
             modelUnsupported={state.modelCatalogUnsupported[sessionId]}
             onOpenModelPicker={chat.openModelPicker}
-            draft={preserved.current.get(sessionId)?.draft}
-            queued={preserved.current.get(sessionId)?.queued}
-            onDraftChange={handleDraftChange}
-            onQueueChange={handleQueueChange}
+            preservedDraft={state.composerPresence[sessionId]?.draft}
+            preservedAttachments={state.composerPresence[sessionId]?.attachments}
+            preservedQueue={state.composerPresence[sessionId]?.queued}
+            onPreserve={handlePreserve}
           />
         ))}
 
         {activeView === 'settings' ? (
           <SettingsPage
-            identityNodeId={state.identityNodeId}
+            identity={state.identity?.nodeId ?? null}
             config={state.config}
             status={state.connection}
             onSaveConnect={chat.saveAndConnect}

@@ -10,16 +10,26 @@ import {
   type RefObject,
 } from 'react'
 import { AssistantRuntimeProvider, AuiConfig, Tools, useLocalRuntime } from '@assistant-ui/react'
-import type { ConnectionState, ModelCatalog, StoredMessage } from 'hermes-app-common'
-import type { PendingAttachment } from 'hermes-app-common'
-import type { DownloadMap, FileActions } from '../fileDownloads'
+import type {
+  ConnectionState,
+  FileActions,
+  ModelCatalog,
+  PendingAttachment,
+  QueuedDraft,
+  StoredMessage,
+} from 'hermes-app-common'
+import type { DownloadMap } from '@shared/protocol'
+import {
+  Composer,
+  PromptQueue,
+  fromThreadMessages,
+  isCancelKey,
+  latestResponseMetadata,
+  toThreadMessages,
+} from 'hermes-app-common'
 import { bridge } from '../bridge'
 import { createChatModelAdapter } from '../chatModelAdapter'
 import { createGenerativeToolkit } from '../generativeUi'
-import { isCancelKey } from 'hermes-app-common'
-import { fromThreadMessages, toThreadMessages } from '../threadMessages'
-import { Composer, type ComposerDraft } from './Composer'
-import { PromptQueue, type QueuedDraft } from 'hermes-app-common'
 import { Transcript } from './Transcript'
 import { Button } from 'hermes-app-common'
 
@@ -36,11 +46,17 @@ interface SessionWorkspaceProps {
   modelCatalog?: ModelCatalog
   modelUnsupported?: boolean
   onOpenModelPicker?: (sessionId: string) => void
-  /** Draft and queue preserved while this workspace was released. */
-  draft?: ComposerDraft
-  queued?: QueuedDraft[]
-  onDraftChange?: (sessionId: string, draft: ComposerDraft) => void
-  onQueueChange?: (sessionId: string, queued: QueuedDraft[]) => void
+  /** Draft, its pending attachments and the queue preserved on release. */
+  preservedDraft?: string
+  preservedAttachments?: PendingAttachment[]
+  preservedQueue?: QueuedDraft[]
+  /** Called on release so the draft, its attachments and the queue survive. */
+  onPreserve?: (
+    sessionId: string,
+    draft: string,
+    attachments: PendingAttachment[],
+    queued: QueuedDraft[],
+  ) => void
 }
 
 export const MAX_QUEUED_DRAFTS = 8
@@ -94,10 +110,10 @@ export const SessionWorkspace = memo(function SessionWorkspace({
   modelCatalog,
   modelUnsupported,
   onOpenModelPicker,
-  draft,
-  queued: restoredQueued,
-  onDraftChange,
-  onQueueChange,
+  preservedDraft,
+  preservedAttachments,
+  preservedQueue,
+  onPreserve,
 }: SessionWorkspaceProps) {
   const pendingUiRef = useRef(new Map<string, { requestId: string; runId: string }>())
   const [pendingUiIds, setPendingUiIds] = useState<ReadonlySet<string>>(() => new Set())
@@ -168,27 +184,42 @@ export const SessionWorkspace = memo(function SessionWorkspace({
   const threadState = useSyncExternalStore(runtime.thread.subscribe, runtime.thread.getState)
   const messages = useMemo(() => fromThreadMessages(threadState.messages), [threadState.messages])
   const generating = threadState.isRunning
-  const [queued, setQueued] = useState<QueuedDraft[]>(() => restoredQueued ?? [])
-  const queuedRef = useRef<QueuedDraft[]>(queued)
+  const [queued, setQueued] = useState<QueuedDraft[]>(() => preservedQueue ?? [])
+  const queuedRef = useRef<QueuedDraft[]>(preservedQueue ?? [])
   const updateQueued = useCallback(
     (updater: (current: QueuedDraft[]) => QueuedDraft[]) => {
       const next = updater(queuedRef.current)
       queuedRef.current = next
       setQueued(next)
-      onQueueChange?.(sessionId, next)
     },
-    [onQueueChange, sessionId],
+    [],
   )
 
-  const latestMetadata = useMemo(() => {
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const message = messages[index]
-      if (message?.role === 'assistant' && message.status === 'complete' && message.metadata) {
-        return message.metadata
-      }
-    }
-    return undefined
-  }, [messages])
+  // The release path reads these refs in its cleanup, so they always hold the
+  // newest draft and queue without re-registering the effect.
+  const draftRef = useRef(preservedDraft ?? '')
+  const pendingAttachmentsRef = useRef<PendingAttachment[]>(preservedAttachments ?? [])
+  const preserveRef = useRef(onPreserve)
+  preserveRef.current = onPreserve
+  useEffect(
+    () => () => {
+      preserveRef.current?.(
+        sessionId,
+        draftRef.current,
+        pendingAttachmentsRef.current,
+        queuedRef.current,
+      )
+    },
+    [],
+  )
+  const handleDraftChange = useCallback((text: string): void => {
+    draftRef.current = text
+  }, [])
+  const handleAttachmentsChange = useCallback((next: PendingAttachment[]): void => {
+    pendingAttachmentsRef.current = next
+  }, [])
+
+  const latestMetadata = useMemo(() => latestResponseMetadata(messages), [messages])
 
   const failedMessage = useMemo(
     () => [...messages].reverse().find((message) => message.status === 'failed'),
@@ -363,8 +394,10 @@ export const SessionWorkspace = memo(function SessionWorkspace({
           inputId={active ? 'composer-input' : `composer-input-${sessionId}`}
           draftFill={draftFill}
           promptHistory={bridge.promptHistory}
-          initialDraft={draft}
-          onDraftChange={(next) => onDraftChange?.(sessionId, next)}
+          initialDraft={preservedDraft}
+          onDraftChange={handleDraftChange}
+          initialAttachments={preservedAttachments}
+          onAttachmentsChange={handleAttachmentsChange}
         />
       </div>
     </AssistantRuntimeProvider>

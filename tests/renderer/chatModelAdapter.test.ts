@@ -8,7 +8,7 @@ import type { IpcApi } from '@shared/ipc'
 import type { PromptEvent } from 'hermes-app-common'
 import { describe, expect, it, vi } from 'vitest'
 import { createChatModelAdapter } from '@renderer/chatModelAdapter'
-import { fromThreadMessages } from '@renderer/threadMessages'
+import { fromThreadMessages } from 'hermes-app-common'
 
 type PromptBridge = Pick<IpcApi, 'sendPrompt' | 'cancelPrompt' | 'onPromptEvent'>
 

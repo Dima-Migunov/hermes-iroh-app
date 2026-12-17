@@ -1,4 +1,4 @@
-import { MAX_CACHED_TRANSCRIPTS } from './state/chatReducer'
+import { MAX_CACHED_TRANSCRIPTS } from 'hermes-app-common'
 
 /**
  * Workspaces stay mounted for the active session plus the recently visited ones, matching

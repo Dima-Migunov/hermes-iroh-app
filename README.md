@@ -269,7 +269,7 @@ enforces the 25 MB budget. macOS Intel is intentionally absent from the build ta
 ### Architecture
 
 ```text
-src/renderer/        React 19 UI, chat state, Markdown and highlighting
+src/renderer/        React 19 UI, screens, chat model adapter, and generative-UI runtime
 src/renderer/src/bridge.ts
                      typed Tauri command/event adapter with the IpcApi shape
 src/shared/          renderer-facing TypeScript protocol and bridge types
@@ -332,11 +332,15 @@ The transport-neutral renderer lives in the library
 [`hermes-app-common`](https://github.com/Dima-Migunov/hermes-app-common): the
 protocol and stored-model types, attachment validation and bounds, transcript
 geometry, composer/model/answer helpers, theme and media hooks, the
-generative-UI registry, and the shared React components (`SessionList`,
-`CommandPalette`, `ModelPicker`, `ComposerMetadata`, `UserMessageRail`,
-`PromptQueue`, `AppearancePanel`, `CopyButton`, `ui/` primitives). This app
-keeps only its transport types (`ClientConfig`, the ALPN/hello block,
-`DownloadState.path`), its screens, and its theme stylesheet.
+generative-UI registry and availability context, the shared Markdown pipeline,
+the generic chat reducer and stored-thread mapping, download helpers and
+preview caches, composer attachment helpers, the injected-port chat controller
+hooks, and the shared React components (`MessageItem`, `MessageAttachments`,
+`ServedFiles`, `ToolProgressLine`, `Composer`, `SessionList`, `CommandPalette`,
+`ModelPicker`, `ComposerMetadata`, `UserMessageRail`, `PromptQueue`,
+`AppearancePanel`, `CopyButton`, `ui/` primitives). This app
+keeps only its transport types (`ClientConfig`, the ALPN/hello block, `DownloadState.path`), its screens (`App`, `Transcript`, `SessionWorkspace`, settings, sidebar, `bridge`, `chatModelAdapter`, `generativeUi.tsx`), its
+workspace-retention and scroll/rail hooks, and its theme stylesheet.
 
 The dependency is pinned to a full commit and never to a branch. Bump it with:
 

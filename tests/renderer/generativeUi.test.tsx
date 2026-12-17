@@ -2,7 +2,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { StoredMessage, ToolCall } from 'hermes-app-common'
-import { MessageItem } from '@renderer/components/MessageItem'
+import { MessageItem } from 'hermes-app-common'
 import { createGenerativeLibrary, createGenerativeToolkit } from '@renderer/generativeUi'
 import { z } from 'zod'
 

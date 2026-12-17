@@ -1,32 +1,24 @@
 import {
   Suspense,
-  createContext,
   createElement,
   lazy,
   useContext,
   type ComponentType,
   type ReactNode,
 } from 'react'
-import ReactMarkdown, { type Options as MarkdownOptions } from 'react-markdown'
-import rehypeHighlight from 'rehype-highlight'
-import rehypeSanitize from 'rehype-sanitize'
-import remarkBreaks from 'remark-breaks'
-import remarkGfm from 'remark-gfm'
 import {
   JSONGenerativeUI,
   createActionRegistry,
   type GenerativeUILibrary,
 } from '@assistant-ui/generative-ui/react'
-import { generativeSchemaLibrary } from 'hermes-app-common'
+import {
+  GenerativeUiAvailabilityContext,
+  Markdown,
+  generativeSchemaLibrary,
+} from 'hermes-app-common'
 import type { ToolDefinition } from '@assistant-ui/react'
 
 const LazySpecTool = lazy(() => import('./spec/SpecTool'))
-
-/** Tool call ids whose controls can still reach the active request. */
-export const GenerativeUiAvailabilityContext = createContext<ReadonlySet<string> | null>(null)
-
-const REMARK_PLUGINS: MarkdownOptions['remarkPlugins'] = [remarkGfm, remarkBreaks]
-const REHYPE_PLUGINS: MarkdownOptions['rehypePlugins'] = [rehypeSanitize, rehypeHighlight]
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -34,13 +26,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function SanitizedMarkdown({ value }: { value?: unknown; children?: ReactNode }) {
   if (typeof value !== 'string') return null
-  return (
-    <div className="markdown" data-aui="markdown">
-      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS}>
-        {value}
-      </ReactMarkdown>
-    </div>
-  )
+  return <Markdown text={value} attributes={{ 'data-aui': 'markdown' }} plain />
 }
 
 function OfflineImage({ src, alt }: { src?: unknown; alt?: unknown }) {

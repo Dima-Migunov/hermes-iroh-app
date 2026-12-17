@@ -34,3 +34,5 @@ export interface HelloResponseFrame {
 export interface DownloadState extends SharedDownloadState {
   path?: 'direct' | 'relay'
 }
+
+export type DownloadMap = Record<string, DownloadState>

@@ -36,7 +36,7 @@ afterEach(() => {
 function page(status: ConnectionStatus = { state: 'disconnected' }): ReactElement {
   return (
     <SettingsPage
-      identityNodeId="client-node-id"
+      identity="client-node-id"
       config={config}
       status={status}
       onSaveConnect={saveConfig}

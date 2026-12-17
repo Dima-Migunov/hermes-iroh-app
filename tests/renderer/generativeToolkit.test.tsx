@@ -2,7 +2,8 @@ import { act, createElement, type ComponentType } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ToolCallMessagePartProps } from '@assistant-ui/react'
-import { createGenerativeToolkit, GenerativeUiAvailabilityContext } from '@renderer/generativeUi'
+import { GenerativeUiAvailabilityContext } from 'hermes-app-common'
+import { createGenerativeToolkit } from '@renderer/generativeUi'
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 

@@ -1,10 +1,11 @@
 import { useRef, type KeyboardEvent, type RefObject } from 'react'
 import type { ConnectionStatus, SessionDeletionResult, SessionSummary } from 'hermes-app-common'
-import brandBanner from '../assets/hermes-iroh-banner.png'
 import { connectionStatusLabel } from '../connection'
 import { cyclePreference, THEME_LABELS, useTheme, type ThemePreference } from 'hermes-app-common'
 import { SessionList } from 'hermes-app-common'
 import { Button } from 'hermes-app-common'
+
+const APP_NAME = 'Hermes Agent Iroh'
 
 interface SidebarProps {
   expanded: boolean
@@ -101,6 +102,7 @@ export function Sidebar({
   const { preference } = useTheme()
   const themeLabel = `Theme: ${THEME_LABELS[preference]}`
   const statusLabel = connectionStatusLabel(status)
+  const brandLabel = version ? `${APP_NAME}: v${version}` : APP_NAME
   const drawerRef = useRef<HTMLElement>(null)
   const modal = compact && expanded
 
@@ -159,12 +161,12 @@ export function Sidebar({
             className="brand-banner-wrap"
             aria-hidden={expanded ? undefined : true}
           >
-            <img className="brand-banner" src={brandBanner} alt="Hermes Iroh" />
-            {version ? (
-              <span className="brand-version" title={`Version ${version}`}>
-                {version}
-              </span>
-            ) : null}
+            <div className="brand-badge" role="img" aria-label={brandLabel} title={brandLabel}>
+              <span className="brand-badge-name">{APP_NAME}</span>
+              {version ? (
+                <span className="brand-badge-version">{`v${version}`}</span>
+              ) : null}
+            </div>
           </div>
           <button
             ref={toggleRef}

@@ -66,8 +66,8 @@ describe('Sidebar expanded state', () => {
     const html = render()
 
     expect(html).toContain('class="sidebar sidebar--expanded"')
-    expect(html).toContain('Hermes Iroh')
-    expect(html).toContain('0.7.2')
+    expect(html).toContain('Hermes Agent Iroh')
+    expect(html).toContain('v0.7.2')
     expect(html).toContain('>Sessions</h2>')
     expect(html).toContain('First session')
     expect(html).toContain('Second session')
@@ -91,6 +91,29 @@ describe('Sidebar expanded state', () => {
 
     expect(html).toContain('>Connected 42ms</span>')
     expect(html).toContain('title="Connected 42ms"')
+  })
+})
+
+describe('Sidebar brand badge', () => {
+  it('shows the app name and version as a two-segment badge', () => {
+    const html = render()
+
+    expect(html).toContain('class="brand-badge"')
+    expect(html).toContain('role="img"')
+    expect(html).toContain('aria-label="Hermes Agent Iroh: v0.7.2"')
+    expect(html).toContain('title="Hermes Agent Iroh: v0.7.2"')
+    expect(html).toContain('class="brand-badge-name">Hermes Agent Iroh</span>')
+    expect(html).toContain('class="brand-badge-version">v0.7.2</span>')
+    expect(html).not.toContain('<img')
+  })
+
+  it('omits the version segment until the version is available', () => {
+    const html = render({ version: null })
+
+    expect(html).toContain('class="brand-badge-name">Hermes Agent Iroh</span>')
+    expect(html).toContain('aria-label="Hermes Agent Iroh"')
+    expect(html).not.toContain('brand-badge-version')
+    expect(html).not.toContain('v0.7.2')
   })
 })
 

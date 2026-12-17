@@ -7,7 +7,7 @@ import { StatusIndicator } from './StatusIndicator'
 import { Button } from 'hermes-app-common'
 
 interface SettingsPageProps {
-  identityNodeId: string | null
+  identity: string | null
   config: ClientConfig | null
   status: ConnectionStatus
   onSaveConnect: (config: ClientConfig) => Promise<ClientConfig>
@@ -17,7 +17,7 @@ interface SettingsPageProps {
 }
 
 export function SettingsPage({
-  identityNodeId,
+  identity,
   config,
   status,
   onSaveConnect,
@@ -46,7 +46,7 @@ export function SettingsPage({
         <StatusIndicator status={status} />
 
         <SettingsPanel
-          identityNodeId={identityNodeId}
+          identity={identity}
           config={config}
           onSaveConnect={onSaveConnect}
           onCopy={onCopy}

@@ -26,6 +26,7 @@ export default defineConfig({
           name: 'renderer',
           environment: 'jsdom',
           include: ['tests/renderer/**/*.test.{ts,tsx}'],
+          server: { deps: { inline: ['hermes-app-common'] } },
         },
       },
     ],
