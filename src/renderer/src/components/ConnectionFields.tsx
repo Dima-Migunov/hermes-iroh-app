@@ -1,25 +1,22 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import type { ClientConfig } from '@shared/protocol'
-import { CopyButton } from 'hermes-app-common'
-import { messageOf } from 'hermes-app-common'
-import { Button } from 'hermes-app-common'
-import { Input } from 'hermes-app-common'
-import { Label } from 'hermes-app-common'
+import { CopyButton, Button, Input, Label, messageOf } from 'hermes-app-common'
 
-interface SettingsPanelProps {
+interface ConnectionFieldsProps {
   identity: string | null
   config: ClientConfig | null
   onSaveConnect: (config: ClientConfig) => Promise<ClientConfig>
   onCopy: (text: string) => Promise<void>
 }
 
-export function SettingsPanel({
+/** This app's transport surface inside the shared collapsible Connection block. */
+export function ConnectionFields({
   identity,
   config,
   onSaveConnect,
   onCopy,
-}: SettingsPanelProps) {
+}: ConnectionFieldsProps) {
   const [serverTicket, setServerTicket] = useState(config?.serverTicket ?? '')
   const [serverNodeId, setServerNodeId] = useState(config?.serverNodeId ?? '')
   const [relayUrl, setRelayUrl] = useState(config?.relayUrl ?? '')
@@ -52,9 +49,7 @@ export function SettingsPanel({
   }
 
   return (
-    <section className="panel" aria-labelledby="settings-heading">
-      <h2 id="settings-heading">Connection</h2>
-
+    <>
       <div className="identity">
         <span className="field-label">Client NodeId</span>
         <output
@@ -113,6 +108,6 @@ export function SettingsPanel({
           </p>
         ) : null}
       </form>
-    </section>
+    </>
   )
 }

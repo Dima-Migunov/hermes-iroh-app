@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { getVersion } from '@tauri-apps/api/app'
 import type {
+  DownloadState,
   FileActions,
   PendingAttachment,
   PreservedComposerDraft,
@@ -8,18 +9,28 @@ import type {
 } from 'hermes-app-common'
 import { CommandPalette } from 'hermes-app-common'
 import { ModelPicker } from 'hermes-app-common'
+import { SessionWorkspace } from 'hermes-app-common'
+import { Sidebar } from 'hermes-app-common'
+import { UpdateNotice } from 'hermes-app-common'
 import { useChatController } from 'hermes-app-common'
-import { SettingsPage } from './components/SettingsPage'
-import { SessionWorkspace } from './components/SessionWorkspace'
-import { Sidebar } from './components/Sidebar'
-import { UpdateNotice } from './components/UpdateNotice'
+import { useVisitedSessions } from 'hermes-app-common'
+import { SettingsScreen } from './components/SettingsScreen'
 import { Button } from 'hermes-app-common'
 import { formatWindowTitle } from './connection'
 import { bridge } from './bridge'
 import { isMobileRuntime } from './runtime'
 import { useMediaQuery } from 'hermes-app-common'
 import { useSidebarState } from 'hermes-app-common'
-import { promotedWorkspaces } from './workspacePool'
+import { updaterPort, workspacePort } from './ports'
+import type { DownloadState as AppDownloadState } from '@shared/protocol'
+
+const APP_NAME = 'Hermes Agent Iroh'
+
+/** This app's download states carry the transport path; the badge is app-side. */
+function renderDownloadPathNote(download: DownloadState): ReactNode {
+  const path = (download as AppDownloadState).path
+  return path ? <span>{path === 'direct' ? 'Direct' : 'Relay'}</span> : null
+}
 
 type ActiveView = 'chat' | 'settings'
 type FocusTarget = 'toggle' | 'composer' | 'settings'
@@ -40,27 +51,7 @@ export default function App() {
     saveDownloadAs,
     preserveComposer,
   } = chat
-  const [mountedSessionIds, setMountedSessionIds] = useState<string[]>([])
   const [workingSessionIds, setWorkingSessionIds] = useState<ReadonlySet<string>>(() => new Set())
-
-  useEffect(() => {
-    const sessionId = state.activeSessionId
-    if (!sessionId) return
-    setMountedSessionIds((current) => {
-      const next = promotedWorkspaces(current, sessionId)
-      return next.length === current.length && next.every((id, index) => id === current[index])
-        ? current
-        : next
-    })
-  }, [state.activeSessionId])
-
-  useEffect(() => {
-    const existing = new Set(state.sessions.map((session) => session.id))
-    setMountedSessionIds((current) => {
-      const next = current.filter((id) => existing.has(id))
-      return next.length === current.length ? current : next
-    })
-  }, [state.sessions])
 
   const fileActions = useMemo<FileActions>(
     () => ({
@@ -132,15 +123,11 @@ export default function App() {
   const [focusRequest, setFocusRequest] = useState(0)
   const wasExpandedRef = useRef(sidebar.expanded)
 
-  const existingSessionIds = new Set(state.sessions.map((session) => session.id))
-  const workspaceIds = mountedSessionIds.filter((id) => existingSessionIds.has(id))
-  if (
-    state.activeSessionId &&
-    existingSessionIds.has(state.activeSessionId) &&
-    !workspaceIds.includes(state.activeSessionId)
-  ) {
-    workspaceIds.push(state.activeSessionId)
-  }
+  const existingSessionIds = useMemo(
+    () => new Set(state.sessions.map((session) => session.id)),
+    [state.sessions],
+  )
+  const workspaceIds = useVisitedSessions(state.activeSessionId, existingSessionIds)
 
   const requestFocus = useCallback((target: FocusTarget): void => {
     focusIntentRef.current = target
@@ -283,6 +270,7 @@ export default function App() {
   return (
     <div className={`app${compact ? ' app--compact' : ''}`}>
       <Sidebar
+        appName={APP_NAME}
         expanded={sidebar.expanded}
         compact={compact}
         sessions={state.sessions}
@@ -303,7 +291,7 @@ export default function App() {
 
       <main className="workspace" inert={compact && sidebar.expanded}>
         <div className="notices" hidden={activeView !== 'chat'}>
-          <UpdateNotice />
+          <UpdateNotice updater={updaterPort} />
           {state.notices.map((notice) => (
             <div key={notice.id} className={`notice notice--${notice.level}`} role="status">
               <span>{notice.message}</span>
@@ -326,10 +314,12 @@ export default function App() {
             active={activeView === 'chat' && sessionId === state.activeSessionId}
             connection={state.connection.state}
             history={state.transcripts[sessionId] ?? NO_MESSAGES}
+            port={workspacePort}
             inputRef={sessionId === state.activeSessionId ? composerInputRef : undefined}
             onWorkingChange={handleWorkingChange}
             downloads={state.downloads}
             fileActions={fileActions}
+            renderDownloadNote={renderDownloadPathNote}
             onCopy={chat.copyText}
             modelCatalog={state.modelCatalogs[sessionId]}
             modelUnsupported={state.modelCatalogUnsupported[sessionId]}
@@ -342,7 +332,7 @@ export default function App() {
         ))}
 
         {activeView === 'settings' ? (
-          <SettingsPage
+          <SettingsScreen
             identity={state.identity?.nodeId ?? null}
             config={state.config}
             status={state.connection}

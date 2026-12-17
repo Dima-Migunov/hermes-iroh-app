@@ -234,7 +234,10 @@ const ONE_TURN = {
   // app shell per streamed frame even though this client shows no preview line.
   commits: 58,
   markdownParses: 11,
-  railMeasures: 3,
+  // The converged rail hook reads `offsetTop` from its anchor cache and never
+  // re-measures while the message ids are unchanged, so a streamed turn causes
+  // no rect-based rail reads at all.
+  railMeasures: 0,
   deltaDispatches: 0,
 }
 
