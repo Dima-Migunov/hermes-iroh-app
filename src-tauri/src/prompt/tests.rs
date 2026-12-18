@@ -2067,6 +2067,7 @@ async fn persists_a_file_ref_and_offers_a_download_without_leaking_the_ticket() 
                 name: "backup.tar".to_owned(),
                 mime: "application/x-tar".to_owned(),
                 size: 4096,
+                preview: Some("/9j/AA==".to_owned()),
                 ticket: "secret-ticket".to_owned(),
             });
             (request.emit)(PromptEvent::Done {
@@ -2116,6 +2117,7 @@ async fn persists_a_file_ref_and_offers_a_download_without_leaking_the_ticket() 
             name: "backup.tar".to_owned(),
             mime: "application/x-tar".to_owned(),
             size: 4096,
+            preview: Some("/9j/AA==".to_owned()),
         }])
     );
 
@@ -2125,6 +2127,7 @@ async fn persists_a_file_ref_and_offers_a_download_without_leaking_the_ticket() 
         .find(|event| matches!(event, PromptEvent::FileRef { .. }))
         .expect("file_ref event");
     let value = serde_json::to_value(file_event).expect("serialize");
+    assert_eq!(value["preview"], "/9j/AA==");
     assert!(value.get("ticket").is_none());
     assert!(!value.to_string().contains("secret-ticket"));
 
@@ -2159,6 +2162,7 @@ async fn stopping_a_prompt_cancels_its_offered_download_and_marks_interrupted() 
                 name: "backup.tar".to_owned(),
                 mime: "application/x-tar".to_owned(),
                 size: 4096,
+                preview: None,
                 ticket: "secret-ticket".to_owned(),
             });
             request.cancel.cancelled().await;

@@ -1076,6 +1076,7 @@ async fn run_prompt(run: PromptRun) {
                 name,
                 mime,
                 size,
+                preview,
                 ticket,
                 ..
             } => {
@@ -1088,6 +1089,7 @@ async fn run_prompt(run: PromptRun) {
                     name: name.clone(),
                     mime: mime.clone(),
                     size,
+                    preview: preview.clone(),
                 };
                 sessions
                     .append_file_ref(&request.session_id, message_id, stored)
@@ -1115,6 +1117,7 @@ async fn run_prompt(run: PromptRun) {
                     name,
                     mime,
                     size,
+                    preview,
                     ticket: String::new(),
                 });
             }

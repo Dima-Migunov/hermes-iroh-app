@@ -877,6 +877,36 @@ describe('responsive app state', () => {
     expect(api.startDownload).toHaveBeenCalledWith('file-1')
   })
 
+  it('shows a served image preview before download without starting a transfer', async () => {
+    const element = await mount()
+    type(element, 'send me the image')
+    await pressEnter(element)
+    await flushRuntime()
+    const preview = '/9j/AA=='
+
+    await act(async () => {
+      promptListener?.({ type: 'start', requestId: 'request-a', sessionId: session.id })
+      promptListener?.({
+        type: 'file_ref',
+        requestId: 'request-a',
+        sessionId: session.id,
+        id: 'file-1',
+        toolCallId: 'serve_files',
+        name: 'photo.png',
+        mime: 'image/png',
+        size: 1024,
+        preview,
+      })
+    })
+    await flushRuntime()
+
+    const rendered = element.querySelector<HTMLImageElement>('img.served-file-preview')
+    expect(rendered?.getAttribute('src')).toBe(`data:image/jpeg;base64,${preview}`)
+    expect(element.textContent).toContain('Download')
+    expect(element.querySelector('button.served-file-thumbnail')).toBeNull()
+    expect(api.startDownload).not.toHaveBeenCalled()
+  })
+
   it('shows a rejected submission banner while connected and keeps the user message', async () => {
     api.sendPrompt.mockRejectedValue(
       Object.assign(new Error('connection closed'), { code: 'network' }),

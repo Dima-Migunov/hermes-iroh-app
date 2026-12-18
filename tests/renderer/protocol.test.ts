@@ -1,5 +1,5 @@
 import { describe, expect, expectTypeOf, it } from 'vitest'
-import type { DownloadState } from 'hermes-app-common'
+import type { DownloadState, PromptEvent } from 'hermes-app-common'
 import {
   ALPN_PROTOCOL,
   HELLO_PROTOCOL_VERSION,
@@ -36,5 +36,34 @@ describe('transport protocol types', () => {
 
     expect(shared.status).toBe('complete')
     expect(extended.path).toBe('direct')
+  })
+
+  it('allows a bounded preview on file_ref prompt events', () => {
+    const event: PromptEvent = {
+      requestId: 'request-1',
+      type: 'file_ref',
+      sessionId: 'session-a',
+      id: 'file-1',
+      toolCallId: 'call-1',
+      name: 'photo.png',
+      mime: 'image/png',
+      size: 2048,
+      preview: '/9j/AA==',
+    }
+    expect(event.type).toBe('file_ref')
+    if (event.type === 'file_ref') expect(event.preview).toBe('/9j/AA==')
+
+    const legacy: PromptEvent = {
+      requestId: 'request-2',
+      type: 'file_ref',
+      sessionId: 'session-a',
+      id: 'file-2',
+      toolCallId: 'call-2',
+      name: 'report.txt',
+      mime: 'text/plain',
+      size: 11,
+    }
+    expect(legacy.type).toBe('file_ref')
+    if (legacy.type === 'file_ref') expect(legacy.preview).toBeUndefined()
   })
 })

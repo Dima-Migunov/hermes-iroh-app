@@ -1,6 +1,6 @@
 [package]
 name = "hermes-iroh-app"
-version = "1.1.0"
+version = "1.2.0"
 description = "Desktop client for the Hermes Agent Iroh-channel plugin"
 authors = ["Hermes Iroh App Contributors"]
 license = "MIT"

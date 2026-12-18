@@ -319,6 +319,7 @@ export function createChatModelAdapter(
                   name: event.name,
                   mime: event.mime,
                   size: event.size,
+                  ...(event.preview !== undefined ? { preview: event.preview } : {}),
                 })
               }
               yield {

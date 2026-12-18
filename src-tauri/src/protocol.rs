@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
@@ -430,6 +431,8 @@ pub struct StoredFileRef {
     pub name: String,
     pub mime: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 impl StoredFileRef {
@@ -463,12 +466,18 @@ impl StoredFileRef {
         if size == 0 {
             return None;
         }
+        let preview = record
+            .get("preview")
+            .and_then(Value::as_str)
+            .filter(|value| valid_file_ref_preview(value))
+            .map(str::to_owned);
         Some(Self {
             id: id.to_owned(),
             tool_call_id: tool_call_id.to_owned(),
             name: name.to_owned(),
             mime: mime.to_owned(),
             size,
+            preview,
         })
     }
 }
@@ -579,6 +588,8 @@ pub enum PromptEvent {
         name: String,
         mime: String,
         size: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview: Option<String>,
         /// A bearer credential: used by the download manager and never serialized.
         #[serde(skip)]
         ticket: String,
@@ -761,6 +772,7 @@ pub enum ServerFrame {
         name: String,
         mime: String,
         size: u64,
+        preview: Option<String>,
         ticket: String,
     },
     Done {
@@ -1132,6 +1144,24 @@ const FILE_REF_ID_MAX_CHARS: usize = 64;
 const FILE_REF_TOOL_CALL_ID_MAX_CHARS: usize = 256;
 const FILE_REF_NAME_MAX_CHARS: usize = 255;
 const FILE_REF_MIME_MAX_CHARS: usize = 255;
+pub const FILE_REF_PREVIEW_MAX_CHARS: usize = 32768;
+
+/// Accepts canonical standard base64 (at most 32768 chars) decoding to JPEG.
+fn valid_file_ref_preview(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > FILE_REF_PREVIEW_MAX_CHARS
+        || !value.len().is_multiple_of(4)
+    {
+        return false;
+    }
+    let Ok(decoded) = STANDARD.decode(value) else {
+        return false;
+    };
+    if decoded.is_empty() || STANDARD.encode(&decoded) != value {
+        return false;
+    }
+    decoded.starts_with(&[0xFF, 0xD8, 0xFF])
+}
 
 fn contains_control_characters(value: &str) -> bool {
     value.chars().any(char::is_control)
@@ -1186,12 +1216,18 @@ fn parse_file_ref(record: &serde_json::Map<String, Value>) -> Option<ServerFrame
     if ticket.is_empty() {
         return None;
     }
+    let preview = record
+        .get("preview")
+        .and_then(Value::as_str)
+        .filter(|value| valid_file_ref_preview(value))
+        .map(str::to_owned);
     Some(ServerFrame::FileRef {
         id: id.to_owned(),
         tool_call_id: tool_call_id.to_owned(),
         name: name.to_owned(),
         mime: mime.to_owned(),
         size,
+        preview,
         ticket: ticket.to_owned(),
     })
 }
@@ -1498,6 +1534,7 @@ impl<'a> PromptStateMachine<'a> {
                 name,
                 mime,
                 size,
+                preview,
                 ticket,
             } => {
                 if !self.started {
@@ -1515,6 +1552,7 @@ impl<'a> PromptStateMachine<'a> {
                     name,
                     mime,
                     size,
+                    preview,
                     ticket,
                 });
             }
@@ -2988,6 +3026,7 @@ mod tests {
                 name: "backup.tar".to_owned(),
                 mime: "application/x-tar".to_owned(),
                 size: 4096,
+                preview: None,
                 ticket: "blob-ticket".to_owned(),
             }
         );
@@ -3018,6 +3057,153 @@ mod tests {
     }
 
     #[test]
+    fn parses_valid_file_ref_preview_and_ignores_invalid_previews() {
+        let base = serde_json::json!({
+            "type": "file_ref",
+            "id": "file-1",
+            "tool_call_id": "call-1",
+            "name": "backup.tar",
+            "mime": "application/x-tar",
+            "size": 4096,
+            "ticket": "blob-ticket",
+        });
+
+        let preview = "/9j/AA==";
+        let mut valid = base.clone();
+        valid["preview"] = serde_json::json!(preview);
+        match parse_server_frame(&valid.to_string())
+            .expect("valid json")
+            .expect("frame")
+        {
+            ServerFrame::FileRef {
+                preview: parsed,
+                ticket,
+                name,
+                ..
+            } => {
+                assert_eq!(parsed.as_deref(), Some(preview));
+                assert_eq!(ticket, "blob-ticket");
+                assert_eq!(name, "backup.tar");
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let mut max_raw = vec![0u8; 24576];
+        max_raw[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        let max_preview = STANDARD.encode(&max_raw);
+        assert_eq!(max_preview.len(), FILE_REF_PREVIEW_MAX_CHARS);
+        let mut max_frame = base.clone();
+        max_frame["preview"] = serde_json::json!(max_preview);
+        match parse_server_frame(&max_frame.to_string())
+            .expect("valid json")
+            .expect("frame")
+        {
+            ServerFrame::FileRef { preview, .. } => assert_eq!(preview, Some(max_preview)),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        let mut oversized_raw = vec![0u8; 24577];
+        oversized_raw[..3].copy_from_slice(&[0xFF, 0xD8, 0xFF]);
+        let oversized = STANDARD.encode(&oversized_raw);
+        assert!(oversized.len() > FILE_REF_PREVIEW_MAX_CHARS);
+        let non_jpeg = STANDARD.encode(b"plain text");
+        for bad in [
+            serde_json::json!(""),
+            serde_json::json!("not base64!"),
+            serde_json::json!(42),
+            serde_json::json!(non_jpeg),
+            serde_json::json!(oversized),
+        ] {
+            let mut line = base.clone();
+            line["preview"] = bad;
+            match parse_server_frame(&line.to_string())
+                .expect("valid json")
+                .expect("frame")
+            {
+                ServerFrame::FileRef {
+                    preview,
+                    name,
+                    size,
+                    ticket,
+                    ..
+                } => {
+                    assert_eq!(preview, None);
+                    assert_eq!(name, "backup.tar");
+                    assert_eq!(size, 4096);
+                    assert_eq!(ticket, "blob-ticket");
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn stored_file_refs_validate_and_round_trip_previews() {
+        let valid = "/9j/AA==";
+        let value = serde_json::json!({
+            "id": "file-1",
+            "toolCallId": "call-1",
+            "name": "photo.png",
+            "mime": "image/png",
+            "size": 4096,
+            "preview": valid,
+        });
+        let parsed = StoredFileRef::from_value(&value).expect("valid stored ref");
+        assert_eq!(parsed.preview.as_deref(), Some(valid));
+        let serialized = serde_json::to_value(&parsed).expect("serialize");
+        assert_eq!(serialized["preview"], valid);
+        assert_eq!(
+            serde_json::from_value::<StoredFileRef>(serialized).expect("deserialize"),
+            parsed
+        );
+
+        let legacy = serde_json::json!({
+            "id": "file-1",
+            "toolCallId": "call-1",
+            "name": "photo.png",
+            "mime": "image/png",
+            "size": 4096,
+        });
+        let legacy_parsed = StoredFileRef::from_value(&legacy).expect("legacy ref");
+        assert_eq!(legacy_parsed.preview, None);
+        assert!(serde_json::to_value(&legacy_parsed)
+            .expect("serialize")
+            .get("preview")
+            .is_none());
+        let legacy_message: StoredMessage = serde_json::from_value(serde_json::json!({
+            "id": "m1",
+            "role": "assistant",
+            "content": "x",
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "status": "complete",
+            "files": [legacy],
+        }))
+        .expect("legacy stored message");
+        assert_eq!(legacy_message.files.expect("files")[0].preview, None);
+
+        let invalid_previews = [
+            serde_json::json!(42),
+            serde_json::json!("not base64!"),
+            serde_json::json!(""),
+            serde_json::json!(STANDARD.encode(b"plain text")),
+            serde_json::json!("A".repeat(FILE_REF_PREVIEW_MAX_CHARS + 4)),
+        ];
+        for preview in invalid_previews {
+            let with_invalid = serde_json::json!({
+                "id": "file-1",
+                "toolCallId": "call-1",
+                "name": "photo.png",
+                "mime": "image/png",
+                "size": 4096,
+                "preview": preview,
+            });
+            let parsed = StoredFileRef::from_value(&with_invalid).expect("file retained");
+            assert_eq!(parsed.id, "file-1");
+            assert_eq!(parsed.preview, None);
+        }
+    }
+
+    #[test]
     fn file_ref_event_serializes_without_the_ticket() {
         let event = PromptEvent::FileRef {
             request_id: "request-1".to_owned(),
@@ -3027,6 +3213,7 @@ mod tests {
             name: "backup.tar".to_owned(),
             mime: "application/x-tar".to_owned(),
             size: 4096,
+            preview: Some("/9j/AA==".to_owned()),
             ticket: "secret-ticket".to_owned(),
         };
         let value = serde_json::to_value(event).expect("serialize");
@@ -3040,10 +3227,25 @@ mod tests {
                 "toolCallId": "call-1",
                 "name": "backup.tar",
                 "mime": "application/x-tar",
-                "size": 4096
+                "size": 4096,
+                "preview": "/9j/AA=="
             })
         );
         assert!(!value.to_string().contains("secret-ticket"));
+
+        let without_preview = serde_json::to_value(PromptEvent::FileRef {
+            request_id: "request-2".to_owned(),
+            session_id: "session-2".to_owned(),
+            id: "file-2".to_owned(),
+            tool_call_id: "call-2".to_owned(),
+            name: "backup.tar".to_owned(),
+            mime: "application/x-tar".to_owned(),
+            size: 4096,
+            preview: None,
+            ticket: String::new(),
+        })
+        .expect("serialize");
+        assert!(without_preview.get("preview").is_none());
     }
 
     #[test]
@@ -3056,6 +3258,7 @@ mod tests {
                 name: "backup.tar".to_owned(),
                 mime: "application/x-tar".to_owned(),
                 size: 4096,
+                preview: None,
                 ticket: "ticket".to_owned(),
             });
             machine.handle_frame(ServerFrame::FileRef {
@@ -3064,6 +3267,7 @@ mod tests {
                 name: "backup.tar".to_owned(),
                 mime: "application/x-tar".to_owned(),
                 size: 4096,
+                preview: None,
                 ticket: "ticket".to_owned(),
             });
             machine.handle_frame(ServerFrame::Done { metadata: None });

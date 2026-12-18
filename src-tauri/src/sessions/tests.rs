@@ -99,6 +99,111 @@ async fn restores_the_active_session_and_messages_after_restart() {
 }
 
 #[tokio::test]
+async fn persists_file_ref_previews_and_drops_invalid_stored_previews() {
+    let harness = harness(5);
+    harness.store.initialize().await.expect("initialize");
+    let session_id = harness.store.get_active_session_id().await.expect("active");
+    harness
+        .store
+        .append_user_message(&session_id, "send photo", &[])
+        .await
+        .expect("user");
+    let assistant = harness
+        .store
+        .begin_assistant_message(&session_id)
+        .await
+        .expect("assistant");
+    let valid_preview = "/9j/AA==".to_owned();
+    harness
+        .store
+        .append_file_ref(
+            &session_id,
+            &assistant.id,
+            crate::protocol::StoredFileRef {
+                id: "file-1".to_owned(),
+                tool_call_id: "call-1".to_owned(),
+                name: "photo.png".to_owned(),
+                mime: "image/png".to_owned(),
+                size: 4096,
+                preview: Some(valid_preview.clone()),
+            },
+        )
+        .await;
+    harness.store.flush(&session_id).await.expect("flush");
+
+    let reopened = reopen(&harness.directory).await;
+    let snapshot = reopened.get_snapshot(&session_id).await.expect("snapshot");
+    let files = snapshot
+        .messages
+        .iter()
+        .find(|message| message.id == assistant.id)
+        .expect("assistant")
+        .files
+        .clone()
+        .expect("files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].preview.as_deref(), Some(valid_preview.as_str()));
+
+    let path = HistoryStore::new(harness.directory.join("history")).session_path(&session_id);
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("json");
+    let assistant_raw = raw["messages"]
+        .as_array_mut()
+        .expect("messages")
+        .iter_mut()
+        .find(|message| message["id"] == assistant.id)
+        .expect("assistant raw");
+    let stored_files = assistant_raw["files"].as_array_mut().expect("files");
+    stored_files[0]["preview"] = serde_json::json!("not base64!");
+    stored_files.push(serde_json::json!({
+        "id": "file-2",
+        "toolCallId": "call-2",
+        "name": "legacy.jpg",
+        "mime": "image/jpeg",
+        "size": 2048,
+    }));
+    stored_files.push(serde_json::json!({
+        "id": "file-3",
+        "toolCallId": "call-3",
+        "name": "typed.png",
+        "mime": "image/png",
+        "size": 1024,
+        "preview": 7,
+    }));
+    stored_files.push(serde_json::json!({
+        "id": "file-4",
+        "toolCallId": "call-4",
+        "name": "valid.jpg",
+        "mime": "image/jpeg",
+        "size": 1024,
+        "preview": "/9j/AA==",
+    }));
+    fs::write(&path, raw.to_string()).expect("write");
+
+    let reloaded = reopen(&harness.directory).await;
+    let snapshot = reloaded.get_snapshot(&session_id).await.expect("reloaded");
+    let files = snapshot
+        .messages
+        .iter()
+        .find(|message| message.id == assistant.id)
+        .expect("assistant")
+        .files
+        .clone()
+        .expect("files");
+    assert_eq!(
+        files
+            .iter()
+            .map(|file| file.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["file-1", "file-2", "file-3", "file-4"]
+    );
+    assert!(files[0].preview.is_none());
+    assert!(files[1].preview.is_none());
+    assert!(files[2].preview.is_none());
+    assert_eq!(files[3].preview.as_deref(), Some("/9j/AA=="));
+}
+
+#[tokio::test]
 async fn prompt_history_observes_prompts_from_multiple_sessions() {
     let harness = harness(5);
     harness.store.initialize().await.expect("initialize");
