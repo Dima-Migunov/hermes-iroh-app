@@ -1,6 +1,6 @@
 {
   "name": "hermes-iroh-app",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Desktop client for the Hermes Agent Iroh-channel plugin",
   "type": "module",
   "license": "MIT",
@@ -33,7 +33,7 @@
     "cmdk": "^1.1.1",
     "cn": "^0.5.2",
     "generative-frame": "^0.0.13",
-    "hermes-app-common": "github:Dima-Migunov/hermes-app-common#7dba1134a68f3c69e5842bf259fd88d058699058",
+    "hermes-app-common": "github:Dima-Migunov/hermes-app-common#d6fa7d9c410e269474a739f27b21dbedbfc5ca03",
     "highlight.js": "^11.12.0",
     "lucide-react": "^1.88.0",
     "react": "^19.3.1",

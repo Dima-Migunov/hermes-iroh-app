@@ -103,6 +103,18 @@ export default function App() {
     })
   }, [])
 
+  const handleSelectModelMode = useCallback(
+    (
+      targetSessionId: string,
+      model: string,
+      provider: string,
+      mode: string,
+    ): void => {
+      void chat.selectModel(targetSessionId, model, provider, mode)
+    },
+    [chat.selectModel],
+  )
+
   const [activeView, setActiveView] = useState<ActiveView>('chat')
   const [version, setVersion] = useState<string | null>(() =>
     isMobileRuntime() && typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : null,
@@ -323,7 +335,9 @@ export default function App() {
             onCopy={chat.copyText}
             modelCatalog={state.modelCatalogs[sessionId]}
             modelUnsupported={state.modelCatalogUnsupported[sessionId]}
+            modelSwitching={state.modelSwitching[sessionId]}
             onOpenModelPicker={chat.openModelPicker}
+            onSelectModelMode={handleSelectModelMode}
             preservedDraft={state.composerPresence[sessionId]?.draft}
             preservedAttachments={state.composerPresence[sessionId]?.attachments}
             preservedQueue={state.composerPresence[sessionId]?.queued}
