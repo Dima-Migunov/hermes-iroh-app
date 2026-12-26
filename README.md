@@ -1058,21 +1058,21 @@ rustfmt, and the version-manifest check. The Linux build dependencies live in th
 `.github/actions/install-linux-deps` composite action, shared by both callers, so quality gates
 no longer depend on a release tag.
 
-The release workflow (`.github/workflows/release.yml`) runs on any tag matching `v*`:
+The release workflow (`.github/workflows/release.yml`) runs on pushes to `main` and on tags
+matching `v*`. On a `main` push it computes the tag `v<package.json version>` and skips the run
+when that tag or GitHub Release already exists, so ordinary commits do not build installers. A
+new version is published automatically:
 
 1. Bump `version` in `package.json` and run `npm run tauri:sync`. It updates
    `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `package-lock.json`, and the root entry
    of `src-tauri/Cargo.lock`; `npm run tauri:check` is the read-only counterpart. Commit all of
    them.
-2. Create and push a matching tag:
-
-   ```bash
-   git tag v0.2.1
-   git push origin v0.2.1
-   ```
-
-3. The workflow fails before packaging when `npm run tauri:check` finds that the tag and any of
-   those five files disagree. On success it runs the same reusable verification workflow, builds
+2. Push to `main`. The workflow publishes the release under the matching `v<version>` tag (the
+   tag is created automatically). A `v*` tag can still be pushed explicitly to run or refresh a
+   release.
+3. The workflow fails before packaging when `npm run tauri:check` finds that any of those five
+   files disagree; on a tag push it also requires the tag to match `package.json`. On success it
+   runs the same reusable verification workflow, builds
    Windows x64/arm64, macOS arm64, Linux x64/arm64, and the Android arm64 APK, builds the minimal
    Linux AppImages with `scripts/build-appimage.sh`, renames every artifact into the release
    contract, zips the macOS application with `ditto`, and enforces the 25 MB installer budget.
@@ -1129,15 +1129,17 @@ when either secret is missing rather than publishing an unsigned update.
 If the key is lost, installed apps cannot verify a new updater manifest and must be reinstalled
 manually once; rotating the key has the same one-time cost.
 
-For a prerelease, use a semver prerelease suffix; the GitHub Release is marked as a prerelease:
+For a prerelease, use a semver prerelease suffix in `package.json` and push to `main`; the
+generated GitHub Release is marked as a prerelease. Pushing the matching tag explicitly does the
+same:
 
 ```bash
 git tag v0.2.1-rc.1
 git push origin v0.2.1-rc.1
 ```
 
-Re-run a failed workflow from the Actions page for the same tag. The draft-first flow reuses an
-existing draft or published release and re-uploads assets with `--clobber`.
+Re-run a failed workflow from the Actions page. The draft-first flow reuses an existing draft or
+published release and re-uploads assets with `--clobber`.
 
 To roll back a release, delete the GitHub Release and the tag:
 

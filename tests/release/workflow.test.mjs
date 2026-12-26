@@ -30,11 +30,25 @@ describe('reusable verification workflow', () => {
     expect(workflow).toContain('uses: ./.github/workflows/verify.yml')
   })
 
-  it('is called by the tag release before packaging', async () => {
+  it('is called by the release workflow before packaging', async () => {
     const workflow = await text('.github/workflows/release.yml')
 
-    expect(workflow).toMatch(/verify:\s*\n\s+uses: \.\/\.github\/workflows\/verify\.yml/)
+    expect(workflow).toMatch(
+      /verify:\s*\n\s+needs: check\n\s+if: needs\.check\.outputs\.should_release == 'true'\n\s+uses: \.\/\.github\/workflows\/verify\.yml/,
+    )
     expect(workflow).toMatch(/build:\s*\n\s+needs: verify/)
+  })
+
+  it('publishes new versions pushed to main and skips existing tags or releases', async () => {
+    const workflow = await text('.github/workflows/release.yml')
+
+    expect(workflow).toContain('branches: [main]')
+    expect(workflow).toContain('tags:')
+    expect(workflow).toContain('v*')
+    expect(workflow).toContain('gh release view "$tag"')
+    expect(workflow).toContain('refs/tags/$tag')
+    expect(workflow).toContain('should_release=false')
+    expect(workflow).toContain('--target "$GITHUB_SHA"')
   })
 
   it('no longer duplicates the Linux dependency install inline', async () => {

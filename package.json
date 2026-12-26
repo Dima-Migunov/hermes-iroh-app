@@ -1,6 +1,6 @@
 {
   "name": "hermes-iroh-app",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Desktop client for the Hermes Agent Iroh-channel plugin",
   "type": "module",
   "license": "MIT",
