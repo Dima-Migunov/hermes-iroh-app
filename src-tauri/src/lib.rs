@@ -6,6 +6,7 @@ pub mod errors;
 pub mod events;
 pub mod iroh;
 pub mod line_decoder;
+pub mod managed_files;
 pub mod metadata;
 pub mod prompt;
 pub mod protocol;
@@ -35,6 +36,7 @@ use crate::events::{EventSink, TauriEventSink};
 use crate::iroh::client::{ConfigProvider, IrohClient, StatusCallback};
 use crate::iroh::retry::RetryPolicy;
 use crate::iroh::supervisor::ConnectionSupervisor;
+use crate::managed_files::UploadRegistry;
 use crate::prompt::PromptCoordinator;
 use crate::protocol::AppNotice;
 #[cfg(desktop)]
@@ -88,6 +90,14 @@ pub fn run() {
             commands::models_catalog,
             commands::model_select,
             commands::attachment_read,
+            commands::files_list,
+            commands::files_create_directory,
+            commands::files_delete,
+            commands::files_download,
+            commands::files_upload_begin,
+            commands::files_upload_chunk,
+            commands::files_upload_finish,
+            commands::files_upload_cancel,
             commands::downloads_list,
             commands::download_start,
             commands::download_pause,
@@ -225,6 +235,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         })
     };
 
+    let uploads = Arc::new(UploadRegistry::new());
     let client = Arc::new(
         IrohClient::new(
             identity.secret_key.clone(),
@@ -232,7 +243,11 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
             Some(on_status),
             None,
         )
-        .with_blob_upload_dir(blob_uploads_dir(&directory)),
+        .with_blob_upload_dir(blob_uploads_dir(&directory))
+        .with_connection_reset_hook({
+            let uploads = Arc::clone(&uploads);
+            Arc::new(move || uploads.clear())
+        }),
     );
     let supervisor = Arc::new(ConnectionSupervisor::new(
         Arc::clone(&client),
@@ -277,6 +292,7 @@ fn setup_app(app: &mut tauri::App) -> Result<(), AppError> {
         sessions,
         coordinator,
         downloads,
+        uploads,
         events: Arc::clone(&events),
         updater: Arc::clone(&updater),
         notices,
@@ -475,6 +491,7 @@ fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
             if state.shutdown_started.swap(true, Ordering::SeqCst) {
                 return;
             }
+            state.uploads.clear();
             (
                 Arc::clone(&state.coordinator),
                 Arc::clone(&state.supervisor),
@@ -513,6 +530,9 @@ fn handle_run_event(app_handle: &AppHandle, event: RunEvent) {
     let Some(state) = app_handle.try_state::<AppState>() else {
         return;
     };
+    if matches!(lifecycle, Lifecycle::Suspend) {
+        state.uploads.clear();
+    }
     let coordinator = Arc::clone(&state.coordinator);
     let supervisor = Arc::clone(&state.supervisor);
     let has_target = state.has_server_target();

@@ -12,7 +12,10 @@ WebView), and the privileged backend is a Rust process that links the `iroh` cra
 browser engine or Node.js runtime is bundled in the installers.
 
 The composer accepts images and files from the picker, drag-and-drop, and clipboard, shows a
-pending tray with previews, and renders attachments in the transcript. A prompt submitted while
+pending tray with previews, and renders attachments in the transcript. The sidebar **Files**
+view lists, downloads, uploads, creates folders in, and deletes files on the Hermes host when
+the server advertises the negotiated `managed-files` feature; older servers show a clear
+unsupported message. A prompt submitted while
 a response is generating joins that session's in-memory queue and starts automatically after the
 current turn reaches a terminal outcome. Attachments require a server plugin that supports the
 protocol-4 hello; older servers are rejected with an actionable update notice when
@@ -276,11 +279,12 @@ src/shared/          renderer-facing TypeScript protocol and bridge types
 src-tauri/src/       Rust backend:
   iroh/              endpoint, connection supervision, retry policy, and prompt streaming
   protocol.rs        JSON Lines framing, hello/prompt/attachment serialization, response state machine
+  managed_files.rs   managed-files transport, upload sessions, atomic local downloads
   prompt.rs          per-session prompt locks, cancellation, and persistence
   sessions.rs        session and transcript store
   attachments.rs     shared attachment limits, payload validation, and clipboard PNG encoding
   storage/           atomic files, key, config, history, attachment sidecar and byte stores
-  commands.rs        the 38 registered commands and their validation
+  commands.rs        the 46 registered commands and their validation
   events.rs          prompt, connection, history, and notice events
   state.rs, lib.rs   application wiring, window, menu, and shutdown
 src-tauri/gen/android/
@@ -288,17 +292,23 @@ src-tauri/gen/android/
 src-tauri/tests/     Rust unit and integration tests, plus the legacy data fixture
 ```
 
-The 38 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
+The 46 commands are `identity_get`, `config_get`, `config_save`, `connection_status`,
 `connection_connect`, `connection_disconnect`, `sessions_list`, `sessions_create`,
 `sessions_activate`, `sessions_get`, `sessions_get_active`, `prompt_history`, `sessions_rename`,
 `sessions_delete`,
 `prompt_send`, `prompt_cancel`, `prompt_respond`, `clipboard_write`, `attachment_supported`,
-`commands_catalog`, `models_catalog`, `model_select`, `attachment_read`, `downloads_list`,
+`commands_catalog`, `models_catalog`, `model_select`, `attachment_read`, `files_list`,
+`files_create_directory`, `files_delete`, `files_download`, `files_upload_begin`,
+`files_upload_chunk`, `files_upload_finish`, `files_upload_cancel`, `downloads_list`,
 `download_start`, `download_pause`,
 `download_resume`, `download_cancel`, `download_delete`, `download_open`, `download_save_as`,
 `download_preview`, `clipboard_read_image`, `notices_get`, `updater_check`, `updater_install`,
 `updater_restart`, and `updater_open_release_page`. The attachment commands only probe capability, read a stored image,
-or read a PNG clipboard image; none accepts a filesystem path. `commands_catalog` returns the
+or read a PNG clipboard image; none accepts a filesystem path. The managed-files commands accept
+validated server paths (non-empty, at most 4096 bytes, no NUL), bounded base64 upload chunks
+(at most 1 MiB raw), and unguessable UUID upload session ids; downloads stream only to the local
+Downloads folder (falling back to `<app data>/downloads`) and return the saved absolute path
+without sending file bytes to the renderer. `commands_catalog` returns the
 bounded slash-command catalog; it never carries filesystem paths or tickets. `models_catalog`
 returns the bounded per-session model catalog, and `model_select` runs the gateway's `/model`
 switch without adding transcript entries. `sessions_delete` removes the local transcript and,
@@ -337,7 +347,7 @@ the generic chat reducer and stored-thread mapping, download helpers and
 preview caches, composer attachment helpers, the injected-port chat controller
 hooks, and the shared React components (`MessageItem`, `MessageAttachments`,
 `ServedFiles`, `ToolProgressLine`, `Composer`, `SessionList`, `CommandPalette`,
-`ModelPicker`, `ComposerMetadata`, `UserMessageRail`, `PromptQueue`,
+`ModelPicker`, `ComposerMetadata`, `UserMessageRail`, `PromptQueue`, `FilesPage`,
 `AppearancePanel`, `CopyButton`, `ui/` primitives). This app
 keeps only its transport types (`ClientConfig`, the ALPN/hello block, `DownloadState.path`), its screens (`App`, `Transcript`, `SessionWorkspace`, settings, sidebar, `bridge`, `chatModelAdapter`, `generativeUi.tsx`), its
 workspace-retention and scroll/rail hooks, and its theme stylesheet.
@@ -625,7 +635,10 @@ names are prefixed. **Save As** copies to a unique sibling, syncs it, and rename
 chosen path, so a failed copy leaves the destination untouched and a successful copy replaces it
 atomically. **Open** asks for native confirmation showing the full path and refuses executable
 and script extensions, executable MIME types, and executable/script content signatures; the same
-dialog offers **Show in folder** instead.
+dialog offers **Show in folder** instead. Managed-files downloads go to the platform Downloads
+folder (falling back to `<app data>/downloads`) through a sibling `.part` temp file with fsync
+and atomic rename under a sanitized, collision-free name; a failure removes the temp file and
+never overwrites an existing local file, and the bridge returns only the saved absolute path.
 
 ## Security model
 
@@ -634,7 +647,7 @@ dialog offers **Show in folder** instead.
 - The only bridge is one frozen typed object (`src/renderer/src/bridge.ts`) over Tauri
   `invoke`/`listen`. It contains only the documented operations; there is no generic command
   surface, and `window.__TAURI__` is not exposed (`withGlobalTauri: false`).
-- The backend registers exactly 38 commands, checks that the caller is the `main` window, and
+- The backend registers exactly 46 commands, checks that the caller is the `main` window, and
   validates every payload and its length before touching keys, configuration, storage, or the
   network. Invalid requests fail without side effects.
 - Only locally packaged renderer content is loaded. The production CSP disallows remote scripts
@@ -679,11 +692,15 @@ the ALPN stays `iroh-channel/3`, and text-only prompts never probe. The client w
 line and finishes its write side; a protocol-4 server replies with the second line and finishes.
 
 ```json
-{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-out","blobs-in"]}
-{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-in"],"blobs_node_id":"<64-character hexadecimal sidecar node id>"}
-{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-out","blobs-in"],"commands":true}
-{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control"],"commands":[{"name":"model","description":"Switch the active model","category":"core","argument_mode":"options","args_hint":"<model>","aliases":["m"]}]}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-out","blobs-in","managed-files"]}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-in","managed-files"],"blobs_node_id":"<64-character hexadecimal sidecar node id>"}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","blobs-out","blobs-in","managed-files"],"commands":true}
+{"type":"hello","protocol":4,"features":["attachments","generative-ui","ui-control","managed-files"],"commands":[{"name":"model","description":"Switch the active model","category":"core","argument_mode":"options","args_hint":"<model>","aliases":["m"]}]}
 ```
+
+`managed-files` opts in to the managed-files stream operations described below. A server that
+does not advertise it leaves the Files view showing "File management is not supported by this
+server." and never receives a `files_*` request.
 
 `blobs-in` is advertised together with a valid 64-character hexadecimal `blobs_node_id` only
 while the server's blobs sidecar is ready. The client enables temporary blob attachment uploads
@@ -701,6 +718,28 @@ prompts or reports of an old server.
 Only an `error` with `invalid_prompt` means “server too old”. `unauthorized`, `rate_limited`,
 timeouts, and transport failures surface as those failures. The result is cached for the
 application run.
+
+### Managed files
+
+When the server hello advertises `managed-files`, the Files view opens dedicated bidirectional
+streams with one JSON request line (at most 64 KiB, 4096-byte paths) and bounded responses:
+`files_list` (256 KiB / 1000 entries, ordered `roots` metadata), `files_read` (`files_read_start`
+header plus exactly `size` raw bytes in 256 KiB chunks), `files_upload` (positive `size` up to
+100 MiB; `files_upload_ready` then exactly `size` raw bytes, then a `files_upload` result), and
+`files_mkdir`/`files_delete` result frames. Raw transfers use a 30-second idle timeout; short or
+oversized reads, uploads whose accumulated chunks exceed the declared size, and stalled transfers
+abort the stream and remove temporary upload data. Stable error values
+(`managed_files_unavailable`, `invalid_path`, `path_forbidden`, `not_found`, `not_a_file`,
+`not_a_directory`, `conflict`, `directory_not_empty`, `file_too_large`, `io_error`,
+`internal_error`, plus `unauthorized`, `timeout`, `rate_limited`, `invalid_prompt`, and
+`prompt_too_large`) map to fixed user-readable messages without host paths. Upload sessions live
+only in app memory between bridge calls; the registry holds at most four concurrent sessions
+with a two-minute idle expiry, and sessions are cancelled and discarded on finish, cancel,
+transport error, connection loss or reconnect, explicit disconnect, shutdown, or suspend. Upload
+finish requires the result frame followed by end-of-stream, rejecting trailing response bytes.
+Downloads stream to the platform Downloads folder
+(fallback `<app data>/downloads`) into a sibling `.part` file, verify the exact byte count, fsync,
+and atomically rename under a sanitized portable collision-free name.
 
 ### Text prompts
 

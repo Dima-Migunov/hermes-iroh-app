@@ -1097,7 +1097,7 @@ fn trim_records(inner: &mut Inner) -> Vec<String> {
     removed
 }
 
-fn safe_file_name(name: &str) -> String {
+pub(crate) fn safe_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|character| {
@@ -1157,7 +1157,7 @@ fn stored_component(id: &str, name: &str) -> String {
 }
 
 /// Keeps whole UTF-8 characters and fits the platform's single-component byte limit.
-fn truncate_component(component: &str, limit: usize) -> String {
+pub(crate) fn truncate_component(component: &str, limit: usize) -> String {
     if component.len() <= limit {
         return component.to_owned();
     }

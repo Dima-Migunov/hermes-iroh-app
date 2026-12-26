@@ -7,6 +7,7 @@ use crate::downloads::DownloadManager;
 use crate::events::EventSink;
 use crate::iroh::client::IrohClient;
 use crate::iroh::supervisor::ConnectionSupervisor;
+use crate::managed_files::UploadRegistry;
 use crate::prompt::PromptCoordinator;
 use crate::protocol::ClientConfig;
 use crate::sessions::SessionStore;
@@ -22,6 +23,7 @@ pub struct AppState {
     pub sessions: SessionStore,
     pub coordinator: Arc<PromptCoordinator>,
     pub downloads: Arc<DownloadManager>,
+    pub uploads: Arc<UploadRegistry>,
     pub events: Arc<dyn EventSink>,
     pub updater: Arc<UpdaterController>,
     pub notices: Vec<String>,

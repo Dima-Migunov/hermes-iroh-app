@@ -252,7 +252,7 @@ async fn probes_attachment_support_once_per_configured_target() {
         start_mock_server(move |_connection, mut send, mut recv| async move {
             assert_eq!(
                 read_prompt_line(&mut recv).await,
-                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
+                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\",\"managed-files\"]}\n"
             );
             server_probes.fetch_add(1, Ordering::SeqCst);
             write_line(
@@ -341,7 +341,7 @@ async fn fetches_and_caches_the_command_catalog_once_per_configured_target() {
         start_mock_server(move |_connection, mut send, mut recv| async move {
             assert_eq!(
                 read_prompt_line(&mut recv).await,
-                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"],\"commands\":true}\n"
+                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\",\"managed-files\"],\"commands\":true}\n"
             );
             server_probes.fetch_add(1, Ordering::SeqCst);
             write_line(
@@ -425,7 +425,7 @@ async fn fetches_the_model_catalog_for_a_session() {
     let (server, ticket) = start_mock_server(|connection, mut send, mut recv| async move {
         assert_eq!(
             read_prompt_line(&mut recv).await,
-            "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
+            "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\",\"managed-files\"]}\n"
         );
         write_line(
             &mut send,
@@ -649,6 +649,25 @@ fn parses_the_session_delete_feature() {
 }
 
 #[test]
+fn parses_the_managed_files_feature() {
+    let advertised = parse_server_features_response(
+        r#"{"type":"hello","protocol":4,"features":["managed-files"]}"#,
+    )
+    .expect("hello");
+    assert!(advertised.managed_files);
+
+    let absent = parse_server_features_response(
+        r#"{"type":"hello","protocol":4,"features":["attachments"]}"#,
+    )
+    .expect("hello");
+    assert!(!absent.managed_files);
+
+    let old = parse_server_features_response(r#"{"type":"error","message":"invalid_prompt"}"#)
+        .expect("old server");
+    assert!(!old.managed_files);
+}
+
+#[test]
 fn parses_the_model_modes_feature() {
     let advertised = parse_server_features_response(
         r#"{"type":"hello","protocol":4,"features":["models","model_modes"]}"#,
@@ -734,7 +753,7 @@ async fn deletes_the_agent_session_after_a_fresh_hello() {
     let (server, ticket) = start_mock_server(|connection, mut send, mut recv| async move {
         assert_eq!(
             read_prompt_line(&mut recv).await,
-            "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
+            "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\",\"managed-files\"]}\n"
         );
         write_line(
             &mut send,
@@ -1050,7 +1069,7 @@ async fn reports_a_connection_failure_for_the_model_catalog() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serializes_concurrent_control_streams() {
-    let (server, ticket) = start_mock_server(move |connection, mut send, mut recv| async move {
+    let (server, ticket) = start_mock_server(move |connection, send, recv| async move {
         let mut hellos = 0;
         let mut current = Some((send, recv));
         for _ in 0..3 {
@@ -1109,7 +1128,7 @@ async fn negotiates_blobs_out_and_repeats_the_hello_after_a_reconnect() {
         async move {
             assert_eq!(
                 read_prompt_line(&mut recv).await,
-                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
+                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\",\"managed-files\"]}\n"
             );
             probes.fetch_add(1, Ordering::SeqCst);
             write_line(
@@ -1152,7 +1171,7 @@ async fn treats_invalid_prompt_as_an_old_server_and_caches_it() {
         start_mock_server(move |_connection, mut send, mut recv| async move {
             assert_eq!(
                 read_prompt_line(&mut recv).await,
-                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
+                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\",\"managed-files\"]}\n"
             );
             server_probes.fetch_add(1, Ordering::SeqCst);
             write_line(
@@ -1296,7 +1315,7 @@ async fn retries_a_failed_probe_after_reconnecting() {
         start_mock_server_with_rounds(2, |round, _connection, mut send, mut recv| async move {
             assert_eq!(
                 read_prompt_line(&mut recv).await,
-                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\"]}\n"
+                "{\"type\":\"hello\",\"protocol\":4,\"features\":[\"attachments\",\"generative-ui\",\"ui-control\",\"blobs-out\",\"blobs-in\",\"managed-files\"]}\n"
             );
             if round == 0 {
                 write_line(

@@ -16,6 +16,14 @@ export const ALPN_PROTOCOL = 'iroh-channel/3'
 /** Hello probe protocol version (`{"type":"hello","protocol":4}`). */
 export const HELLO_PROTOCOL_VERSION = 4
 
+/** Server hello feature gating managed-files stream operations. */
+export const MANAGED_FILES_FEATURE = 'managed-files'
+
+/** Mirrors the channel's managed-files bounds for renderer-side validation. */
+export const MANAGED_FILE_PATH_MAX_BYTES = 4096
+export const MANAGED_FILE_MAX_BYTES = 100 * 1024 * 1024
+export const FILE_UPLOAD_CHUNK_BYTES = 1024 * 1024
+
 export interface HelloFrame {
   type: 'hello'
   protocol: typeof HELLO_PROTOCOL_VERSION

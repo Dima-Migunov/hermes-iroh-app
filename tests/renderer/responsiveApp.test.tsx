@@ -88,6 +88,14 @@ const api = vi.hoisted(() => ({
   respondToPrompt: vi.fn(),
   attachmentSupported: vi.fn(),
   attachmentRead: vi.fn(),
+  filesList: vi.fn(),
+  filesCreateDirectory: vi.fn(),
+  filesDelete: vi.fn(),
+  filesDownload: vi.fn(),
+  filesUploadBegin: vi.fn(),
+  filesUploadChunk: vi.fn(),
+  filesUploadFinish: vi.fn(),
+  filesUploadCancel: vi.fn(),
   modelsCatalog: vi.fn(),
   selectModel: vi.fn(),
   listDownloads: vi.fn(),
@@ -263,6 +271,44 @@ beforeEach(() => {
   api.respondToPrompt.mockResolvedValue(true)
   api.attachmentSupported.mockResolvedValue(true)
   api.cancelPrompt.mockResolvedValue(true)
+  api.filesList.mockResolvedValue({
+    path: '/home/user',
+    parent: null,
+    canChangePath: true,
+    roots: [
+      { label: 'Home', path: '/home/user' },
+      { label: 'Served files', path: '/srv/hermes-files' },
+    ],
+    entries: [
+      {
+        name: 'report.txt',
+        path: '/home/user/report.txt',
+        isDirectory: false,
+        size: 5,
+        mtime: 1700000000,
+        mimeType: 'text/plain',
+      },
+      {
+        name: 'notes',
+        path: '/home/user/notes',
+        isDirectory: true,
+        size: null,
+        mtime: 1700000000,
+        mimeType: null,
+      },
+    ],
+  })
+  api.filesUploadBegin.mockResolvedValue('11111111-1111-4111-8111-111111111111')
+  api.filesUploadChunk.mockResolvedValue(undefined)
+  api.filesUploadFinish.mockResolvedValue({
+    name: 'new.txt',
+    path: '/home/user/new.txt',
+    isDirectory: false,
+    size: 3,
+    mtime: null,
+    mimeType: 'text/plain',
+  })
+  api.filesUploadCancel.mockResolvedValue(undefined)
   api.createSession.mockResolvedValue(secondSession)
   api.activateSession.mockImplementation(async (id: string) => ({
     session: id === session.id ? session : secondSession,
@@ -1389,5 +1435,193 @@ describe('compact drawer accessibility', () => {
     expect(heading).not.toBeNull()
     expect(document.activeElement).toBe(heading)
     expect(element.querySelector<HTMLElement>('.workspace')?.hasAttribute('inert')).toBe(false)
+    expect(element.querySelector('.session-row--active')).toBeNull()
+  })
+})
+
+describe('files view', () => {
+  async function openFiles(element: HTMLElement): Promise<void> {
+    await act(async () => {
+      element.querySelector<HTMLButtonElement>('.files-action')!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+  }
+
+  it('opens Files without a Back button, clears session selection, and returns to chat via a session', async () => {
+    const element = await mount()
+    type(element, 'unsent draft')
+    await openFiles(element)
+
+    const heading = element.querySelector<HTMLHeadingElement>('#files-page-heading')!
+    expect(heading).not.toBeNull()
+    expect(document.activeElement).toBe(heading)
+    const action = element.querySelector<HTMLButtonElement>('.files-action')!
+    expect(action.getAttribute('aria-current')).toBe('page')
+    expect(
+      [...element.querySelectorAll<HTMLButtonElement>('button')].some(
+        (button) => button.textContent === 'Back',
+      ),
+    ).toBe(false)
+    expect(element.querySelector('.session-row--active')).toBeNull()
+    expect(element.querySelector('.session-button--active')).toBeNull()
+    expect(element.querySelector('.session-button[aria-current="true"]')).toBeNull()
+    expect(api.filesList).toHaveBeenCalledWith(undefined)
+    expect(element.textContent).toContain('report.txt')
+    expect(element.textContent).toContain('notes')
+
+    await selectSession(element, 'Session A')
+
+    expect(element.querySelector('#files-page-heading')).toBeNull()
+    expect(action.getAttribute('aria-current')).toBeNull()
+    expect(element.querySelector('.session-row--active')?.textContent).toContain('Session A')
+    expect(textarea(element).value).toBe('unsent draft')
+    expect(document.activeElement).toBe(textarea(element))
+  })
+
+  it('switches roots using the listing roots metadata', async () => {
+    const servedListing = {
+      path: '/srv/hermes-files',
+      parent: null,
+      canChangePath: false,
+      roots: [
+        { label: 'Home', path: '/home/user' },
+        { label: 'Served files', path: '/srv/hermes-files' },
+      ],
+      entries: [
+        {
+          name: 'shared.pdf',
+          path: '/srv/hermes-files/shared.pdf',
+          isDirectory: false,
+          size: 10,
+          mtime: null,
+          mimeType: 'application/pdf',
+        },
+      ],
+    }
+    api.filesList.mockResolvedValueOnce(await api.filesList.getMockImplementation()!.call(undefined))
+    api.filesList.mockResolvedValueOnce(servedListing)
+    const element = await mount()
+    await openFiles(element)
+
+    const rootButton = [...element.querySelectorAll<HTMLButtonElement>('.files-root-button')].find(
+      (button) => button.textContent === 'Served files',
+    )!
+    expect(rootButton).not.toBeUndefined()
+    await act(async () => {
+      rootButton.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(api.filesList).toHaveBeenLastCalledWith('/srv/hermes-files')
+    expect(element.querySelector<HTMLInputElement>('.files-path-input')).toBeNull()
+    expect(element.textContent).toContain('shared.pdf')
+  })
+
+  it('leaves Files on session select, new chat, and Settings', async () => {
+    const element = await mount()
+    await openFiles(element)
+    await selectSession(element, 'Session B')
+    expect(api.activateSession).toHaveBeenCalledWith('session-b')
+    expect(element.querySelector('#files-page-heading')).toBeNull()
+    expect(element.querySelector('.session-row--active')?.textContent).toContain('Session B')
+
+    await openFiles(element)
+    expect(element.querySelector('.session-row--active')).toBeNull()
+    await act(async () => {
+      element.querySelector<HTMLButtonElement>('.new-chat-button')!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(api.createSession).toHaveBeenCalled()
+    expect(element.querySelector('#files-page-heading')).toBeNull()
+
+    await openFiles(element)
+    await act(async () => {
+      element.querySelector<HTMLButtonElement>('.settings-action')!.click()
+      await Promise.resolve()
+    })
+    expect(element.querySelector('#settings-page-heading')).not.toBeNull()
+    expect(element.querySelector('#files-page-heading')).toBeNull()
+    expect(element.querySelector('.session-row--active')).toBeNull()
+    await act(async () => {
+      const back = [...element.querySelectorAll<HTMLButtonElement>('button')].find(
+        (button) => button.textContent === 'Back',
+      )!
+      back.click()
+      await Promise.resolve()
+    })
+    expect(element.querySelector('#settings-page-heading')).toBeNull()
+    expect(element.querySelector('#files-page-heading')).toBeNull()
+    expect(element.querySelector('.session-row--active')).not.toBeNull()
+    expect(element.querySelector('textarea')).not.toBeNull()
+  })
+
+  it('closes the compact drawer and focuses the heading when opening Files', async () => {
+    const element = await mount()
+    await act(async () => resize(720))
+    await act(async () => {
+      element.querySelector<HTMLButtonElement>('.sidebar-toggle')!.click()
+      await Promise.resolve()
+    })
+    expect(element.querySelector<HTMLElement>('.workspace')?.hasAttribute('inert')).toBe(true)
+
+    await openFiles(element)
+
+    expect(element.querySelector<HTMLElement>('.workspace')?.hasAttribute('inert')).toBe(false)
+    expect(element.querySelector('#app-sidebar')?.classList.contains('sidebar--rail')).toBe(true)
+    const heading = element.querySelector<HTMLHeadingElement>('#files-page-heading')!
+    expect(document.activeElement).toBe(heading)
+  })
+
+  it('shows the unsupported-server error without crashing chat', async () => {
+    api.filesList.mockRejectedValueOnce(new Error('File management is not supported by this server.'))
+    const element = await mount()
+    await openFiles(element)
+
+    const alert = element.querySelector<HTMLElement>('[role="alert"]')
+    expect(alert?.textContent).toContain('File management is not supported by this server.')
+    await selectSession(element, 'Session A')
+    expect(element.querySelector('#files-page-heading')).toBeNull()
+    expect(element.querySelector('.session-row--active')?.textContent).toContain('Session A')
+    expect(element.querySelector('textarea')).not.toBeNull()
+  })
+
+  it('uploads a selected file through sequential chunk commands and reloads', async () => {
+    const element = await mount()
+    await openFiles(element)
+    const input = element.querySelector<HTMLInputElement>('.files-file-input')!
+    const file = new File([new Uint8Array([1, 2, 3])], 'new.txt')
+    Object.defineProperty(input, 'files', { value: [file], configurable: true })
+    await act(async () => {
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+      for (let index = 0; index < 20 && api.filesUploadFinish.mock.calls.length === 0; index += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      }
+    })
+
+    expect(api.filesUploadBegin).toHaveBeenCalledWith('/home/user/new.txt', 3)
+    expect(api.filesUploadChunk).toHaveBeenCalledWith(
+      '11111111-1111-4111-8111-111111111111',
+      'AQID',
+    )
+    expect(api.filesUploadFinish).toHaveBeenCalledWith('11111111-1111-4111-8111-111111111111')
+    expect(api.filesList.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(element.textContent).toContain('Uploaded new.txt.')
+  })
+
+  it('downloads a file and shows the saved local path without bytes', async () => {
+    api.filesDownload.mockResolvedValue('/home/user/Downloads/report.txt')
+    const element = await mount()
+    await openFiles(element)
+    await act(async () => {
+      element.querySelector<HTMLButtonElement>('button[aria-label="Download report.txt"]')!.click()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(api.filesDownload).toHaveBeenCalledWith('/home/user/report.txt')
+    expect(element.textContent).toContain('Saved report.txt to /home/user/Downloads/report.txt')
   })
 })

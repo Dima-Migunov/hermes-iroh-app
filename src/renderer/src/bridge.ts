@@ -1,12 +1,18 @@
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import type { IpcApi, PromptResponse, PromptSubmission } from '@shared/ipc'
-import type { AttachmentPayload, AppNotice, ConnectionStatus, ModelCatalog, PromptEvent, SessionDeletionResult, SessionSnapshot, SessionSummary, SlashCommand, UpdaterState } from 'hermes-app-common'
+import type { AttachmentPayload, AppNotice, ConnectionStatus, ManagedFileEntry, ModelCatalog, PromptEvent, SessionDeletionResult, SessionSnapshot, SessionSummary, SlashCommand, UpdaterState } from 'hermes-app-common'
 import type { ClientConfig, DownloadState } from '@shared/protocol'
+import {
+  FILE_UPLOAD_CHUNK_BYTES,
+  MANAGED_FILE_MAX_BYTES,
+  MANAGED_FILE_PATH_MAX_BYTES,
+} from '@shared/protocol'
 import {
   isValidAttachmentCount,
   isValidTotalAttachmentSize,
   isValidAttachmentId,
+  parseManagedFileListing,
   readAttachmentFields,
 } from 'hermes-app-common'
 import { isRecord, toError } from 'hermes-app-common'
@@ -97,6 +103,70 @@ function requireAttachments(value: unknown): AttachmentPayload[] {
 
     return { ...fields, data }
   })
+}
+
+function requireFilePath(value: unknown, name: string): string {
+  const path = requireNonEmptyString(value, name)
+  if (
+    path.includes('\0') ||
+    new TextEncoder().encode(path).byteLength > MANAGED_FILE_PATH_MAX_BYTES
+  ) {
+    throw new TypeError(`${name} is invalid.`)
+  }
+  return path
+}
+
+function requireFileBoolean(value: unknown, name: string): boolean {
+  if (typeof value !== 'boolean') throw new TypeError(`${name} must be a boolean.`)
+  return value
+}
+
+function requireFileUploadSize(value: unknown): number {
+  if (
+    typeof value !== 'number' ||
+    !Number.isSafeInteger(value) ||
+    value <= 0 ||
+    value > MANAGED_FILE_MAX_BYTES
+  ) {
+    throw new TypeError('upload size is invalid.')
+  }
+  return value
+}
+
+function requireFileUploadId(value: unknown): string {
+  const id = requireNonEmptyString(value, 'upload id')
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+    throw new TypeError('upload id is invalid.')
+  }
+  return id
+}
+
+function requireFileUploadChunk(value: unknown): string {
+  if (typeof value !== 'string') throw new TypeError('upload chunk must be a string.')
+  if (value.length === 0 || value.length % 4 !== 0) {
+    throw new TypeError('upload chunk is invalid.')
+  }
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(value)) {
+    throw new TypeError('upload chunk is invalid.')
+  }
+  const padding = value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0
+  const decodedLength = (value.length / 4) * 3 - padding
+  if (decodedLength <= 0 || decodedLength > FILE_UPLOAD_CHUNK_BYTES) {
+    throw new TypeError('upload chunk exceeds the size limit.')
+  }
+  return value
+}
+
+function parseFileEntry(value: unknown): ManagedFileEntry {
+  const listing = parseManagedFileListing({
+    path: '/',
+    parent: null,
+    canChangePath: false,
+    roots: [],
+    entries: [value],
+  })
+  if (listing.entries.length !== 1) throw new TypeError('file entry is invalid.')
+  return listing.entries[0]
 }
 
 const DOWNLOAD_STATUSES = new Set([
@@ -321,6 +391,64 @@ const api: IpcApi = {
     const attachment = requireNonEmptyString(attachmentId, 'attachment id')
     if (!isValidAttachmentId(attachment)) throw new TypeError('attachment id is invalid.')
     return call<string>('attachment_read', { sessionId: session, attachmentId: attachment })
+  },
+
+  filesList: async (path?: string) => {
+    const target = path === undefined ? null : requireFilePath(path, 'file path')
+    const value = await call<unknown>('files_list', { path: target })
+    return parseManagedFileListing(value)
+  },
+
+  filesCreateDirectory: async (path: string) => {
+    const value = await call<unknown>('files_create_directory', {
+      path: requireFilePath(path, 'file path'),
+    })
+    return parseFileEntry(value)
+  },
+
+  filesDelete: async (path: string, recursive: boolean) => {
+    await call('files_delete', {
+      path: requireFilePath(path, 'file path'),
+      recursive: requireFileBoolean(recursive, 'recursive'),
+    })
+  },
+
+  filesDownload: async (path: string) => {
+    const saved = await call<unknown>('files_download', {
+      path: requireFilePath(path, 'file path'),
+    })
+    if (typeof saved !== 'string' || saved.length === 0) {
+      throw new TypeError('file download path is invalid.')
+    }
+    return saved
+  },
+
+  filesUploadBegin: async (path: string, size: number) => {
+    const id = await call<unknown>('files_upload_begin', {
+      path: requireFilePath(path, 'file path'),
+      size: requireFileUploadSize(size),
+    })
+    return requireFileUploadId(id)
+  },
+
+  filesUploadChunk: async (uploadId: string, data: string) => {
+    await call('files_upload_chunk', {
+      uploadId: requireFileUploadId(uploadId),
+      data: requireFileUploadChunk(data),
+    })
+  },
+
+  filesUploadFinish: async (uploadId: string) => {
+    const value = await call<unknown>('files_upload_finish', {
+      uploadId: requireFileUploadId(uploadId),
+    })
+    return parseFileEntry(value)
+  },
+
+  filesUploadCancel: async (uploadId: string) => {
+    await call('files_upload_cancel', {
+      uploadId: requireFileUploadId(uploadId),
+    })
   },
 
   listDownloads: async () => call<DownloadState[]>('downloads_list'),

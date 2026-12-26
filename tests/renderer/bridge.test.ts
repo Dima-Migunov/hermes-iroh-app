@@ -25,6 +25,14 @@ const DOCUMENTED_MEMBERS = [
   'deleteDownload',
   'deleteSession',
   'disconnect',
+  'filesCreateDirectory',
+  'filesDelete',
+  'filesDownload',
+  'filesList',
+  'filesUploadBegin',
+  'filesUploadCancel',
+  'filesUploadChunk',
+  'filesUploadFinish',
   'getActiveSession',
   'getConfig',
   'getConnectionStatus',
@@ -552,5 +560,201 @@ describe('renderer bridge', () => {
     }
 
     expect(promptHandler.mock.calls.map((call) => call[0])).toEqual(events)
+  })
+
+  it('lists files through the validated shared listing parser with roots', async () => {
+    vi.mocked(invoke).mockReset()
+    const wireListing = {
+      type: 'files_list',
+      path: '/home/user',
+      parent: null,
+      can_change_path: true,
+      roots: [
+        { label: 'Home', path: '/home/user' },
+        { label: 'Served files', path: '/srv/hermes-files' },
+        { label: '', path: '/bad' },
+      ],
+      entries: [
+        {
+          name: 'docs',
+          path: '/home/user/docs',
+          is_directory: true,
+          size: null,
+          mtime: 1700000000,
+          mime_type: null,
+        },
+        {
+          name: 'report.txt',
+          path: '/home/user/report.txt',
+          is_directory: false,
+          broken_link: true,
+          size: 5,
+          mtime: 1700000000,
+          mime_type: 'text/plain',
+        },
+        { name: 'broken-entry', path: '/bad', is_directory: 'no' },
+      ],
+      truncated: true,
+    }
+    vi.mocked(invoke).mockResolvedValueOnce(wireListing)
+
+    const listing = await bridge.filesList()
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('files_list', { path: null })
+    expect(listing).toEqual({
+      path: '/home/user',
+      parent: null,
+      canChangePath: true,
+      roots: [
+        { label: 'Home', path: '/home/user' },
+        { label: 'Served files', path: '/srv/hermes-files' },
+      ],
+      entries: [
+        {
+          name: 'docs',
+          path: '/home/user/docs',
+          isDirectory: true,
+          size: null,
+          mtime: 1700000000,
+          mimeType: null,
+        },
+        {
+          name: 'report.txt',
+          path: '/home/user/report.txt',
+          isDirectory: false,
+          brokenLink: true,
+          size: 5,
+          mtime: 1700000000,
+          mimeType: 'text/plain',
+        },
+      ],
+      truncated: true,
+    })
+
+    vi.mocked(invoke).mockClear()
+    vi.mocked(invoke).mockResolvedValueOnce({
+      path: '/srv',
+      parent: '/',
+      canChangePath: false,
+      roots: [{ label: 'Served files', path: '/srv' }],
+      entries: [],
+    })
+    await expect(bridge.filesList('/srv')).resolves.toMatchObject({ path: '/srv', parent: '/' })
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('files_list', { path: '/srv' })
+  })
+
+  it('rejects malformed file listings and invalid file arguments before dispatch', async () => {
+    vi.mocked(invoke).mockReset()
+    vi.mocked(invoke).mockResolvedValueOnce({ path: 5, entries: [], roots: [] })
+    await expect(bridge.filesList()).rejects.toBeInstanceOf(TypeError)
+
+    vi.mocked(invoke).mockClear()
+    for (const invalid of ['', 'bad\0path', 'x'.repeat(4097), 5]) {
+      await expect(
+        bridge.filesList(invalid as unknown as string | undefined),
+      ).rejects.toBeInstanceOf(TypeError)
+    }
+    await expect(
+      bridge.filesCreateDirectory(''),
+    ).rejects.toBeInstanceOf(TypeError)
+    await expect(bridge.filesDelete('', true)).rejects.toBeInstanceOf(TypeError)
+    await expect(bridge.filesDownload('')).rejects.toBeInstanceOf(TypeError)
+    await expect(
+      bridge.filesDelete('/a', 'yes' as unknown as boolean),
+    ).rejects.toBeInstanceOf(TypeError)
+    expect(vi.mocked(invoke)).not.toHaveBeenCalled()
+  })
+
+  it('validates directory creation, deletion, and download replies', async () => {
+    vi.mocked(invoke).mockReset()
+    const entry = {
+      name: 'notes',
+      path: '/home/user/notes',
+      isDirectory: true,
+      size: null,
+      mtime: null,
+      mimeType: null,
+    }
+    vi.mocked(invoke).mockResolvedValueOnce(entry)
+    await expect(bridge.filesCreateDirectory('/home/user/notes')).resolves.toEqual(entry)
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('files_create_directory', {
+      path: '/home/user/notes',
+    })
+
+    vi.mocked(invoke).mockResolvedValueOnce(undefined)
+    await expect(bridge.filesDelete('/home/user/notes', true)).resolves.toBeUndefined()
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('files_delete', {
+      path: '/home/user/notes',
+      recursive: true,
+    })
+
+    vi.mocked(invoke).mockResolvedValueOnce('/home/user/Downloads/report.txt')
+    await expect(bridge.filesDownload('/home/user/report.txt')).resolves.toBe(
+      '/home/user/Downloads/report.txt',
+    )
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('files_download', {
+      path: '/home/user/report.txt',
+    })
+
+    vi.mocked(invoke).mockResolvedValueOnce({ name: 'broken' })
+    await expect(bridge.filesCreateDirectory('/x')).rejects.toBeInstanceOf(TypeError)
+    vi.mocked(invoke).mockResolvedValueOnce(null)
+    await expect(bridge.filesDownload('/x')).rejects.toBeInstanceOf(TypeError)
+  })
+
+  it('dispatches bounded upload chunks and validates upload sessions', async () => {
+    vi.mocked(invoke).mockReset()
+    const uploadId = '11111111-1111-4111-8111-111111111111'
+    vi.mocked(invoke).mockResolvedValueOnce(uploadId)
+    await expect(bridge.filesUploadBegin('/home/user/new.txt', 5)).resolves.toBe(uploadId)
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('files_upload_begin', {
+      path: '/home/user/new.txt',
+      size: 5,
+    })
+
+    vi.mocked(invoke).mockResolvedValueOnce(undefined)
+    await expect(bridge.filesUploadChunk(uploadId, 'aGVsbG8=')).resolves.toBeUndefined()
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('files_upload_chunk', {
+      uploadId,
+      data: 'aGVsbG8=',
+    })
+
+    vi.mocked(invoke).mockResolvedValueOnce({
+      name: 'new.txt',
+      path: '/home/user/new.txt',
+      isDirectory: false,
+      size: 5,
+      mtime: null,
+      mimeType: 'text/plain',
+    })
+    await expect(bridge.filesUploadFinish(uploadId)).resolves.toMatchObject({ name: 'new.txt' })
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('files_upload_finish', { uploadId })
+
+    vi.mocked(invoke).mockResolvedValueOnce(undefined)
+    await expect(bridge.filesUploadCancel(uploadId)).resolves.toBeUndefined()
+    expect(vi.mocked(invoke)).toHaveBeenLastCalledWith('files_upload_cancel', { uploadId })
+
+    vi.mocked(invoke).mockClear()
+    for (const size of [0, -1, 1.5, true, '5', 100 * 1024 * 1024 + 1]) {
+      await expect(
+        bridge.filesUploadBegin('/a', size as unknown as number),
+      ).rejects.toBeInstanceOf(TypeError)
+    }
+    for (const id of ['', 'not-a-uuid', 'f'.repeat(65)]) {
+      await expect(bridge.filesUploadChunk(id, 'aGVsbG8=')).rejects.toBeInstanceOf(TypeError)
+      await expect(bridge.filesUploadFinish(id)).rejects.toBeInstanceOf(TypeError)
+      await expect(bridge.filesUploadCancel(id)).rejects.toBeInstanceOf(TypeError)
+    }
+    for (const data of [
+      '',
+      'aGVsbG8',
+      'aGVs bG8=',
+      'aGVsbG8-',
+      'A===',
+      'AAAA====',
+      'A'.repeat(4 * Math.ceil((1024 * 1024 + 1) / 3)),
+    ]) {
+      await expect(bridge.filesUploadChunk(uploadId, data)).rejects.toBeInstanceOf(TypeError)
+    }
+    expect(vi.mocked(invoke)).not.toHaveBeenCalled()
   })
 })

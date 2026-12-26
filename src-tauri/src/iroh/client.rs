@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use iroh::endpoint::{Connection, Endpoint};
+use iroh::endpoint::{Connection, Endpoint, RecvStream, SendStream};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::SecretKey;
 use tokio::sync::{watch, Mutex, OnceCell};
@@ -143,6 +143,8 @@ fn connection_rtt_ms(connection: &Connection) -> Option<u64> {
 pub type StatusCallback = Arc<dyn Fn(ConnectionStatus) + Send + Sync>;
 pub type EventEmitter = Arc<dyn Fn(PromptEvent) + Send + Sync>;
 pub type ConfigProvider = Arc<dyn Fn() -> ClientConfig + Send + Sync>;
+/// Invoked whenever the active connection is lost, replaced, or closed.
+pub type ConnectionResetHook = Arc<dyn Fn() + Send + Sync>;
 
 pub struct PromptStreamRequest {
     pub request_id: String,
@@ -235,6 +237,7 @@ fn parse_server_features_response(line: &str) -> Result<ServerFeatures, AppError
                 models: has("models"),
                 model_modes: has("model_modes"),
                 session_delete: has("session-delete"),
+                managed_files: has("managed-files"),
                 commands: parse_command_catalog(response.get("commands")),
             })
         }
@@ -316,6 +319,7 @@ pub struct IrohClient {
     agent_delete_timeout: Duration,
     attachment_upload_timeout: Duration,
     attachment_chunk_idle_timeout: Duration,
+    managed_files_timeout: Duration,
     endpoint: Mutex<Option<Endpoint>>,
     blob_upload_root: Option<PathBuf>,
     blob_uploads: OnceCell<Arc<BlobUploadService>>,
@@ -329,6 +333,7 @@ pub struct IrohClient {
     /// avoids a second stream per prompt and per catalog read.
     features: Mutex<Option<(usize, ServerFeatures)>>,
     shared: Arc<Shared>,
+    connection_reset_hook: Option<ConnectionResetHook>,
     shutting_down: AtomicBool,
     successful_prompts: AtomicUsize,
     connecting: Mutex<Option<CancellationToken>>,
@@ -359,6 +364,7 @@ impl IrohClient {
             agent_delete_timeout: AGENT_DELETE_TIMEOUT,
             attachment_upload_timeout: ATTACHMENT_UPLOAD_TIMEOUT,
             attachment_chunk_idle_timeout: ATTACHMENT_CHUNK_IDLE_TIMEOUT,
+            managed_files_timeout: crate::protocol::MANAGED_FILES_IDLE_TIMEOUT,
             endpoint: Mutex::new(None),
             blob_upload_root: None,
             blob_uploads: OnceCell::new(),
@@ -373,6 +379,7 @@ impl IrohClient {
                 on_status,
                 connection: Mutex::new(None),
             }),
+            connection_reset_hook: None,
             shutting_down: AtomicBool::new(false),
             successful_prompts: AtomicUsize::new(0),
             connecting: Mutex::new(None),
@@ -388,6 +395,17 @@ impl IrohClient {
     pub fn with_blob_upload_dir(mut self, root: PathBuf) -> Self {
         self.blob_upload_root = Some(root);
         self
+    }
+
+    pub fn with_connection_reset_hook(mut self, hook: ConnectionResetHook) -> Self {
+        self.connection_reset_hook = Some(hook);
+        self
+    }
+
+    fn notify_connection_reset(&self) {
+        if let Some(hook) = &self.connection_reset_hook {
+            hook();
+        }
     }
 
     async fn blob_upload_service(&self) -> Arc<BlobUploadService> {
@@ -760,6 +778,45 @@ impl IrohClient {
             .await
     }
 
+    pub(crate) async fn managed_files_features(&self) -> Result<ServerFeatures, AppError> {
+        self.negotiate_features().await
+    }
+
+    pub(crate) fn managed_files_timeout(&self) -> Duration {
+        self.managed_files_timeout
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_managed_files_timeout(&mut self, timeout: Duration) {
+        self.managed_files_timeout = timeout;
+    }
+
+    /// Opens one dedicated bidirectional stream for a managed-files request.
+    pub(crate) async fn open_managed_files_stream(
+        &self,
+    ) -> Result<(SendStream, RecvStream), AppError> {
+        let deadline = tokio::time::Instant::now() + self.managed_files_timeout;
+        let cancel = CancellationToken::new();
+        let opened = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => None,
+            streams = self.open_with_reconnect(&cancel) => Some(streams),
+        };
+        match opened {
+            Some(Ok(streams)) => Ok(streams),
+            Some(Err(OpenError::Cancelled)) => {
+                Err(AppError::internal("The file request was cancelled."))
+            }
+            Some(Err(OpenError::Failed(error))) => Err(error),
+            None => {
+                cancel.cancel();
+                Err(AppError::new(
+                    ErrorCode::Timeout,
+                    "The file request timed out.",
+                ))
+            }
+        }
+    }
+
     /// Like [`negotiate_features`](Self::negotiate_features), but the probe is bounded by
     /// one 30-second overall deadline and stops when `cancel` fires.
     pub async fn negotiate_features_with_cancel(
@@ -944,11 +1001,16 @@ impl IrohClient {
         cancel: Option<CancellationToken>,
     ) -> Result<Connection, AppError> {
         let mut slot = self.shared.connection.lock().await;
+        let mut stale = false;
         if let Some(connection) = slot.as_ref() {
             if !connection.close_reason().is_some() {
                 return Ok(connection.clone());
             }
             *slot = None;
+            stale = true;
+        }
+        if stale {
+            self.notify_connection_reset();
         }
 
         let connection = self.establish_connection(cancel.clone()).await?;
@@ -1000,6 +1062,7 @@ impl IrohClient {
         }
 
         self.shared.set_status(ConnectionStatus::disconnected());
+        self.notify_connection_reset();
     }
 
     pub async fn close(&self) {
@@ -1462,6 +1525,7 @@ impl IrohClient {
 
     fn watch_connection(&self, connection: Connection) {
         let shared = Arc::clone(&self.shared);
+        let hook = self.connection_reset_hook.clone();
         let watched = connection.clone();
 
         tokio::spawn(async move {
@@ -1475,6 +1539,9 @@ impl IrohClient {
                 *slot = None;
                 drop(slot);
                 shared.set_status(ConnectionStatus::disconnected());
+                if let Some(hook) = hook {
+                    hook();
+                }
             }
         });
     }

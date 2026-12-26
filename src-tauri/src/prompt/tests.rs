@@ -89,6 +89,7 @@ impl PromptTransport for FakeTransport {
                 models: false,
                 model_modes: false,
                 session_delete: false,
+                managed_files: false,
                 commands: Vec::new(),
             })
         })

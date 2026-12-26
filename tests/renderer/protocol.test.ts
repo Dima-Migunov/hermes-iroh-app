@@ -2,7 +2,11 @@ import { describe, expect, expectTypeOf, it } from 'vitest'
 import type { DownloadState, PromptEvent } from 'hermes-app-common'
 import {
   ALPN_PROTOCOL,
+  FILE_UPLOAD_CHUNK_BYTES,
   HELLO_PROTOCOL_VERSION,
+  MANAGED_FILE_MAX_BYTES,
+  MANAGED_FILE_PATH_MAX_BYTES,
+  MANAGED_FILES_FEATURE,
   type DownloadState as TransportDownloadState,
   type HelloFrame,
 } from '@shared/protocol'
@@ -17,6 +21,13 @@ describe('transport protocol types', () => {
       features: string[]
       commands?: true
     }>()
+  })
+
+  it('exposes the managed-files feature name and bounds', () => {
+    expect(MANAGED_FILES_FEATURE).toBe('managed-files')
+    expect(MANAGED_FILE_PATH_MAX_BYTES).toBe(4096)
+    expect(MANAGED_FILE_MAX_BYTES).toBe(100 * 1024 * 1024)
+    expect(FILE_UPLOAD_CHUNK_BYTES).toBe(1024 * 1024)
   })
 
   it('extends the shared download state with its transfer path', () => {
