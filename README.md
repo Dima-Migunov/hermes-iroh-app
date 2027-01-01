@@ -29,7 +29,7 @@ client falls back to inline chunks.
 
 Building from source requires:
 
-- **Node.js ≥ 26.14.0** and npm.
+- **Node.js ≥ 26.15.1** and npm.
 - **Rust stable** (1.91 or newer) with `cargo`.
 - On Linux, the WebKitGTK 4.1 development package and the usual Tauri build dependencies.
 - For Android builds, **JDK 21**, the Android SDK with platform 37.2, build-tools 37.0.0,
